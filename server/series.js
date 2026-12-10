@@ -442,7 +442,7 @@ function findLocalBookMatch({ workKey, workKeys = [], isbn, titles, authors, exc
     );
     if (!exact && !prefix) continue;
 
-    const score = (exact ? 1000 : 0) + (row.owned_or_logged ? 100 : 0) + (row.source !== 'wikidata' ? 10 : 0);
+    const score = (exact ? 1000 : 0) + (row.owned_or_logged ? 100 : 0) + (!['wikidata', 'series'].includes(row.source) ? 10 : 0);
     if (score > bestScore) {
       bestScore = score;
       best = row.id;
@@ -463,7 +463,7 @@ function promoteProvisionalBook(provisionalId, doc) {
     db.prepare(`UPDATE books SET
         ol_key = COALESCE(ol_key, ?),
         cover_id = COALESCE(cover_id, ?),
-        source = CASE WHEN source = 'wikidata' THEN 'openlibrary' ELSE source END
+        source = CASE WHEN source IN ('wikidata', 'series') THEN 'openlibrary' ELSE source END
       WHERE id = ?`).run(doc.ol_key ?? null, doc.cover_id ?? null, provisionalId);
     return provisionalId;
   }
@@ -480,7 +480,7 @@ function promoteProvisionalBook(provisionalId, doc) {
       isbn = COALESCE(isbn, ?),
       cover_id = COALESCE(cover_id, ?),
       subjects = CASE WHEN subjects = '[]' THEN ? ELSE subjects END,
-      source = CASE WHEN source = 'wikidata' THEN 'openlibrary' ELSE source END
+      source = CASE WHEN source IN ('wikidata', 'series') THEN 'openlibrary' ELSE source END
     WHERE id = ?`).run(
     doc.ol_key ?? null,
     usePt ? 1 : 0, doc.title,
@@ -652,7 +652,7 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
         const titleIsPt = originalTitle ? 1 : 0;
         db.prepare(`INSERT OR IGNORE INTO books (id, title, title_is_pt, original_title, authors, year, source)
                     VALUES (?, ?, ?, ?, ?, ?, ?)`)
-          .run(provisionalId, item.title, titleIsPt, originalTitle, JSON.stringify(expectedAuthors), item.year ?? null, rawSeries.source || 'wikidata');
+          .run(provisionalId, item.title, titleIsPt, originalTitle, JSON.stringify(expectedAuthors), item.year ?? null, 'series');
         bookId = provisionalId;
       }
     }

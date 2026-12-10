@@ -1007,6 +1007,84 @@ test('repetir salvamento após falha na coleção não gera conflito 409 nem tra
   });
   assert.equal(prog.status, 'synced');
   assert.equal(engine.getState().blockedItem, null);
+
+  // Transição reading(current_page=50) -> want -> reading propagando current_page em onSaved/handleSaved (online e offline)
+  const bReading = await newBook('Livro Lendo Pagina', { pages: 300 });
+  await call('POST', `/books/${bReading.id}/progress`, { page: 50, on_day: '2026-12-10' });
+  let uiBook = lib.presentBook(lib.getBookRow(bReading.id));
+  assert.equal(uiBook.status, 'reading');
+  assert.equal(uiBook.current_page, 50);
+
+  // Online: reading(50) -> want zera current_page no snapshot retornado por onSaved
+  const toWant = await engine.enqueue({
+    kind: 'shelf',
+    book: uiBook,
+    payload: { status: 'want', owned_formats: [], on_day: '2026-12-10' },
+    expected: { status: uiBook.status ?? null, current_page: uiBook.current_page ?? null },
+  });
+  assert.equal(toWant.status, 'synced');
+  uiBook = { ...uiBook, status: toWant.result.status, current_page: toWant.result.current_page ?? null, owned_formats: toWant.result.owned_formats };
+  assert.equal(uiBook.current_page, null);
+
+  const backToReading = await engine.enqueue({
+    kind: 'shelf',
+    book: uiBook,
+    payload: { status: 'reading', owned_formats: [], on_day: '2026-12-10' },
+    expected: { status: uiBook.status ?? null, current_page: uiBook.current_page ?? null },
+  });
+  assert.equal(backToReading.status, 'synced');
+  assert.equal(engine.getState().blockedItem, null);
+
+  // Offline: reading(50) -> want -> reading enfileirados em sequência drenam sem 409
+  const bOffline = await newBook('Livro Offline Pagina', { pages: 300 });
+  await call('POST', `/books/${bOffline.id}/progress`, { page: 50, on_day: '2026-12-10' });
+  let offlineOnline = false;
+  const offEngine = syncMod.createSyncEngine({
+    store: syncMod.createMemoryStore(),
+    transport: async ({ method, path, body }) => {
+      if (!offlineOnline) return { ok: false, kind: 'transient', status: 503, message: 'offline' };
+      const res = await fetch(`${base}/api${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => null);
+      return syncMod.classifyHttpResponse(res, data);
+    },
+  });
+  await offEngine.init();
+
+  let offBook = lib.presentBook(lib.getBookRow(bOffline.id));
+  const q1 = await offEngine.enqueue({
+    kind: 'shelf',
+    book: offBook,
+    payload: { status: 'want', owned_formats: [], on_day: '2026-12-10' },
+    expected: { status: offBook.status ?? null, current_page: offBook.current_page ?? null },
+  });
+  assert.equal(q1.status, 'queued');
+  // Projeção equivalente ao AddBookSheet/handleSaved ao enfileirar
+  offBook = { ...offBook, status: 'want', current_page: null, owned_formats: [] };
+
+  const q2 = await offEngine.enqueue({
+    kind: 'shelf',
+    book: offBook,
+    payload: { status: 'reading', owned_formats: [], on_day: '2026-12-10' },
+    expected: { status: offBook.status ?? null, current_page: offBook.current_page ?? null },
+  });
+  assert.equal(q2.status, 'queued');
+
+  offlineOnline = true;
+  await offEngine.flush();
+  assert.equal(offEngine.getState().blockedItem, null);
+  assert.equal(offEngine.getState().pendingCount, 0);
+  assert.equal(lib.presentBook(lib.getBookRow(bOffline.id)).status, 'reading');
+
+  // Garante que sheets.js e search.js propagam current_page nos caminhos de salvamento
+  const sheetsSrc = readFileSync(join(import.meta.dirname, '..', 'public', 'app', 'sheets.js'), 'utf8');
+  const searchSrc = readFileSync(join(import.meta.dirname, '..', 'public', 'app', 'views', 'search.js'), 'utf8');
+  assert.match(sheetsSrc, /current_page:\s*bookRef\.current\.current_page \?\? null/);
+  assert.match(sheetsSrc, /current_page:\s*\(targetStatus === 'reading' \|\| targetStatus === 'dropped'\)/);
+  assert.match(searchSrc, /current_page:\s*refreshed\.current_page \?\? null/);
 });
 
 test('chaves OL redirecionadas offline preservam livro lido, provisório substituído não duplica na coleção e títulos repetidos na OL não dão 500', async () => {
@@ -1066,15 +1144,38 @@ test('chaves OL redirecionadas offline preservam livro lido, provisório substit
   assert.ok(col2.books.some((x) => x.id === realBook.id));
   assert.ok(!col2.books.some((x) => x.id === provBook.id));
 
+  // 2b) Se o volume salvo já foi lido e tem rótulo personalizado, re-salvar com obra não lida preserva o lido e o rótulo
+  await call('POST', `/books/${realBook.id}/logs`, { rating: 8, finished_on: '2025-05-01' });
+  db.prepare('UPDATE collection_items SET volume_label = ? WHERE collection_id = ? AND book_id = ?')
+    .run('Dois (custom)', col2.id, realBook.id);
+  const unreadAlt = await newBook('Vol Cache Não Lido', { authors: 'Autora Dup' });
+  const col3 = lib.createCollection({
+    title: 'Coleção Sem Duplicata',
+    source: 'wikidata',
+    external_key: 'wd:Q919191',
+    items: [
+      { book_id: resolvedOffline.books[0].id, volume_label: '1', volume_key: 'wd:Q911' },
+      { book_id: unreadAlt.id, volume_label: '2', volume_key: 'wd:Q912' },
+    ],
+    apply_shelf: { primary_book_id: resolvedOffline.books[0].id, status: 'want', collection_status: 'want' },
+  });
+  assert.equal(col3.total, 2);
+  assert.equal(col3.read, 1);
+  const kept = col3.books.find((x) => x.id === realBook.id);
+  assert.ok(kept, 'volume lido preservado na coleção');
+  assert.equal(kept.volume_label, 'Dois (custom)');
+  assert.equal(lib.presentBook(lib.getBookRow(unreadAlt.id)).status, null, 'obra não lida não entrou em Quero ler por engano');
+
   // 3) Série da Open Library com dois volumes de mesmo título sem resposta de fetchWorkDoc não falha com UNIQUE constraint
+  // e provisórios de série OL ficam ocultos enquanto sem vínculo, mas aparecem na busca local quando entram na estante
   const rawSameTitleOl = {
     title: 'Série OL Repetida',
     source: 'openlibrary',
     external_key: 'ol:OL77777L',
     author: 'Autora Repetida',
     items: [
-      { title: 'Mesmo Título', enTitle: 'Mesmo Título', ordinal: '1', olKey: 'OL666001W', volumeKey: 'ol:OL666001W', year: null, authors: [] },
-      { title: 'Mesmo Título', enTitle: 'Mesmo Título', ordinal: '2', olKey: 'OL666002W', volumeKey: 'ol:OL666002W', year: null, authors: [] },
+      { title: 'Mesmo Título OL Único', enTitle: 'Mesmo Título OL Único', ordinal: '1', olKey: 'OL666001W', volumeKey: 'ol:OL666001W', year: null, authors: [] },
+      { title: 'Mesmo Título OL Único', enTitle: 'Mesmo Título OL Único', ordinal: '2', olKey: 'OL666002W', volumeKey: 'ol:OL666002W', year: null, authors: [] },
     ],
   };
   const resolvedSame = await seriesApi.resolveSeriesBooks(rawSameTitleOl, {
@@ -1086,4 +1187,7 @@ test('chaves OL redirecionadas offline preservam livro lido, provisório substit
   });
   assert.equal(resolvedSame.books.length, 2);
   assert.notEqual(resolvedSame.books[0].id, resolvedSame.books[1].id);
+  assert.equal(lib.searchLocal('Mesmo Título OL Único').length, 0);
+  await call('PUT', `/books/${resolvedSame.books[0].id}/shelf`, { status: 'want' });
+  assert.ok(lib.searchLocal('Mesmo Título OL Único').some((x) => x.id === resolvedSame.books[0].id));
 });

@@ -517,7 +517,17 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
           },
         }), `Coleção "${colTitle.trim() || discovered.title}" salva (${plural(items.length, 'livro', 'livros')}).`);
         if (created) {
-          onSaved?.({ status: isRead ? 'read' : status, owned_formats: owned, collection: created });
+          const primaryUpdated = created.books?.find((b) => b.id === book.id);
+          const nextStatus = primaryUpdated ? primaryUpdated.status : (isRead ? 'read' : status);
+          const nextPage = primaryUpdated
+            ? (primaryUpdated.current_page ?? null)
+            : ((nextStatus === 'reading' || nextStatus === 'dropped') ? (bookRef.current.current_page ?? null) : null);
+          onSaved?.({
+            status: nextStatus,
+            current_page: nextPage,
+            owned_formats: primaryUpdated?.owned_formats ? [...primaryUpdated.owned_formats] : [...owned],
+            collection: created,
+          });
           onClose();
         }
         return;
@@ -540,8 +550,19 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
         }
         bookRef.current = shelfRes.status === 'synced' && shelfRes.result
           ? shelfRes.result
-          : { ...currentBook, status: targetStatus, owned_formats: [...owned] };
+          : {
+              ...currentBook,
+              status: targetStatus,
+              current_page: (targetStatus === 'reading' || targetStatus === 'dropped') ? (currentBook.current_page ?? null) : null,
+              owned_formats: [...owned],
+            };
       }
+
+      const savedSnapshot = () => ({
+        status: bookRef.current.status,
+        current_page: bookRef.current.current_page ?? null,
+        owned_formats: [...(bookRef.current.owned_formats || owned)],
+      });
 
       if (targetCollectionId) {
         const addedToCol = await act(() => api(`/collections/${targetCollectionId}/items`, {
@@ -549,7 +570,7 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
           body: { book_id: book.id },
         }));
         if (!addedToCol) {
-          onSaved?.({ status: bookRef.current.status, owned_formats: [...(bookRef.current.owned_formats || owned)] });
+          onSaved?.(savedSnapshot());
           return;
         }
       }
@@ -559,7 +580,7 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
           ? 'Adicionado à coleção.'
           : isRead ? 'Posse atualizada.' : `Guardado em ${STATUS[status] || 'Estante'}.`;
       toast(msg);
-      onSaved?.({ status: bookRef.current.status, owned_formats: [...(bookRef.current.owned_formats || owned)] });
+      onSaved?.(savedSnapshot());
       onClose();
     } finally {
       setSaving(false);

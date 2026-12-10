@@ -109,7 +109,12 @@ export function SearchView({ search }) {
         ? s.results.map((b) => {
             if (colBooks?.has(b.id)) {
               const refreshed = colBooks.get(b.id);
-              return { ...b, status: refreshed.status, owned_formats: refreshed.owned_formats };
+              return {
+                ...b,
+                status: refreshed.status,
+                current_page: refreshed.current_page ?? null,
+                owned_formats: refreshed.owned_formats,
+              };
             }
             return b.id === bookId ? { ...b, ...bookUpdate } : b;
           })
