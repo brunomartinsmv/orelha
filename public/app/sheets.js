@@ -518,14 +518,16 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
         }), `Coleção "${colTitle.trim() || discovered.title}" salva (${plural(items.length, 'livro', 'livros')}).`);
         if (created) {
           const primaryUpdated = created.books?.find((b) => b.id === book.id);
-          const nextStatus = primaryUpdated ? primaryUpdated.status : (isRead ? 'read' : status);
+          const nextStatus = primaryUpdated ? primaryUpdated.status : bookRef.current.status;
           const nextPage = primaryUpdated
             ? (primaryUpdated.current_page ?? null)
-            : ((nextStatus === 'reading' || nextStatus === 'dropped') ? (bookRef.current.current_page ?? null) : null);
+            : (bookRef.current.current_page ?? null);
           onSaved?.({
             status: nextStatus,
             current_page: nextPage,
-            owned_formats: primaryUpdated?.owned_formats ? [...primaryUpdated.owned_formats] : [...owned],
+            owned_formats: primaryUpdated?.owned_formats
+              ? [...primaryUpdated.owned_formats]
+              : [...(bookRef.current.owned_formats || [])],
             collection: created,
           });
           onClose();

@@ -1000,13 +1000,12 @@ export function createCollection(body) {
             WHERE b.id = ? AND (s.status IN ('reading', 'read', 'dropped') OR s.owned_formats != '[]'
               OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
               OR EXISTS (SELECT 1 FROM quotes q WHERE q.book_id = b.id))`).get(item.bookId);
-          if (sameVolume.has_personal && !incomingHasPersonal) {
+          if (sameVolume.has_personal && !incomingHasPersonal && item.bookId !== primaryId) {
             db.prepare(`UPDATE collection_items SET
                 volume_label = COALESCE(volume_label, ?),
                 volume_key = COALESCE(volume_key, ?)
               WHERE collection_id = ? AND book_id = ?`)
               .run(item.label, item.volKey, collectionId, sameVolume.book_id);
-            item.origBookId = item.bookId;
             item.bookId = sameVolume.book_id;
             seenIds.add(sameVolume.book_id);
           } else {
@@ -1050,7 +1049,7 @@ export function createCollection(body) {
     if (apply) {
       const day = today();
       for (const item of normalizedItems) {
-        const isPrimary = primaryId ? (item.bookId === primaryId || item.origBookId === primaryId) : false;
+        const isPrimary = primaryId ? item.bookId === primaryId : false;
         applyShelfRule(item.bookId, {
           status: isPrimary ? applyStatus : applyCollectionStatus,
           owned: applyOwned,

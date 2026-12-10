@@ -1166,6 +1166,47 @@ test('chaves OL redirecionadas offline preservam livro lido, provisório substit
   assert.equal(kept.volume_label, 'Dois (custom)');
   assert.equal(lib.presentBook(lib.getBookRow(unreadAlt.id)).status, null, 'obra não lida não entrou em Quero ler por engano');
 
+  // 2c) Quando a duplicata não lida B É o primary_book_id, o livro A com histórico fica intacto na estante e B recebe a escolha sem 409
+  const readingA = await newBook('Vol Lendo A', { authors: 'Autora Prim', pages: 300 });
+  await call('POST', `/books/${readingA.id}/progress`, { page: 120, on_day: '2026-12-10' });
+  await call('PUT', `/books/${readingA.id}/shelf`, { owned_formats: ['physical'] });
+  const unreadB = await newBook('Vol Duplicata B', { authors: 'Autora Prim', pages: 300 });
+  const colPrim1 = lib.createCollection({
+    title: 'Coleção Primário Duplicado',
+    source: 'wikidata',
+    external_key: 'wd:Q929292',
+    items: [
+      { book_id: resolvedOffline.books[0].id, volume_label: '1', volume_key: 'wd:Q921' },
+      { book_id: readingA.id, volume_label: '2', volume_key: 'wd:Q922' },
+    ],
+  });
+  const colPrim2 = lib.createCollection({
+    title: 'Coleção Primário Duplicado',
+    source: 'wikidata',
+    external_key: 'wd:Q929292',
+    items: [
+      { book_id: resolvedOffline.books[0].id, volume_label: '1', volume_key: 'wd:Q921' },
+      { book_id: unreadB.id, volume_label: '2', volume_key: 'wd:Q922' },
+    ],
+    apply_shelf: { primary_book_id: unreadB.id, status: 'want', collection_status: 'want', owned_formats: [] },
+  });
+  assert.equal(colPrim2.id, colPrim1.id);
+  const afterA = lib.presentBook(lib.getBookRow(readingA.id));
+  assert.equal(afterA.status, 'reading');
+  assert.equal(afterA.current_page, 120);
+  assert.deepEqual(afterA.owned_formats, ['physical']);
+  const afterB = lib.presentBook(lib.getBookRow(unreadB.id));
+  assert.equal(afterB.status, 'want');
+  assert.ok(colPrim2.books.some((x) => x.id === unreadB.id));
+  // Próximo ajuste em B usando o estado retornado pela coleção não gera 409
+  const nextB = await call('PUT', `/books/${unreadB.id}/shelf`, {
+    status: 'reading',
+    owned_formats: ['ebook'],
+    expected: { status: afterB.status, current_page: afterB.current_page ?? null },
+  });
+  assert.equal(nextB.status, 200);
+  assert.equal(nextB.json.status, 'reading');
+
   // 3) Série da Open Library com dois volumes de mesmo título sem resposta de fetchWorkDoc não falha com UNIQUE constraint
   // e provisórios de série OL ficam ocultos enquanto sem vínculo, mas aparecem na busca local quando entram na estante
   const rawSameTitleOl = {
