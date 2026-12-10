@@ -1,5 +1,5 @@
 // Folhas de ação compartilhadas: registrar leitura, página atual, trecho, lista, seletor de livro.
-import { html, useEffect, useState } from '/vendor/htm-preact.js';
+import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
 import {
   act,
   api,
@@ -426,7 +426,12 @@ const ADD_STATUSES = [
 ];
 
 export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
-  const isRead = book.status === 'read';
+  const bookRef = useRef(book);
+  const propOwnedKey = (book.owned_formats || []).join(',');
+  useEffect(() => {
+    bookRef.current = book;
+  }, [book.id, book.status, book.current_page, propOwnedKey]);
+  const isRead = bookRef.current.status === 'read';
   const [status, setStatus] = useState(isRead ? 'read' : (book.status || 'want'));
   const [owned, setOwned] = useState(() => (Array.isArray(book.owned_formats) ? [...book.owned_formats] : []));
   const [mode, setMode] = useState(initialMode);
@@ -487,10 +492,12 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
           volume_label: b.volume_label ?? null,
           volume_key: b.volume_key ?? null,
         }));
-        const dismissedKeys = discovered.books
-          .filter((b) => !(selectedIds ? selectedIds.has(b.id) : true))
-          .map((b) => b.volume_key || (b.ol_key ? `ol:${b.ol_key}` : null))
-          .filter(Boolean);
+        const dismissedKeys = [...new Set(
+          discovered.books
+            .filter((b) => !(selectedIds ? selectedIds.has(b.id) : true))
+            .flatMap((b) => [b.volume_key, b.ol_key ? `ol:${b.ol_key}` : null])
+            .filter(Boolean),
+        )];
         const created = await act(() => api('/collections', {
           method: 'POST',
           body: {
@@ -516,29 +523,43 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
         return;
       }
 
-      const res = await queueShelfUpdate(book, {
-        ...(isRead ? {} : { status }),
-        owned_formats: owned,
-      });
-      if (res.status === 'conflict' || res.status === 'error') {
-        toast(res.error?.message || 'Não foi possível salvar na estante.', 'err');
-        return;
+      const currentBook = bookRef.current;
+      const targetStatus = isRead ? currentBook.status : status;
+      const sameStatus = (currentBook.status ?? null) === (targetStatus ?? null);
+      const sameOwned = (currentBook.owned_formats || []).join(',') === owned.join(',');
+      let shelfRes = { status: 'synced' };
+
+      if (!sameStatus || !sameOwned) {
+        shelfRes = await queueShelfUpdate(currentBook, {
+          ...(isRead ? {} : { status }),
+          owned_formats: owned,
+        });
+        if (shelfRes.status === 'conflict' || shelfRes.status === 'error') {
+          toast(shelfRes.error?.message || 'Não foi possível salvar na estante.', 'err');
+          return;
+        }
+        bookRef.current = shelfRes.status === 'synced' && shelfRes.result
+          ? shelfRes.result
+          : { ...currentBook, status: targetStatus, owned_formats: [...owned] };
       }
+
       if (targetCollectionId) {
         const addedToCol = await act(() => api(`/collections/${targetCollectionId}/items`, {
           method: 'POST',
           body: { book_id: book.id },
         }));
         if (!addedToCol) {
-          onSaved?.({ status: isRead ? 'read' : status, owned_formats: owned });
+          onSaved?.({ status: bookRef.current.status, owned_formats: [...(bookRef.current.owned_formats || owned)] });
           return;
         }
       }
-      const msg = res.status === 'queued'
+      const msg = shelfRes.status === 'queued'
         ? 'Salvo na fila de sincronização.'
-        : isRead ? 'Posse atualizada.' : `Guardado em ${STATUS[status] || 'Estante'}.`;
+        : (sameStatus && sameOwned && targetCollectionId)
+          ? 'Adicionado à coleção.'
+          : isRead ? 'Posse atualizada.' : `Guardado em ${STATUS[status] || 'Estante'}.`;
       toast(msg);
-      onSaved?.({ status: isRead ? 'read' : status, owned_formats: owned });
+      onSaved?.({ status: bookRef.current.status, owned_formats: [...(bookRef.current.owned_formats || owned)] });
       onClose();
     } finally {
       setSaving(false);

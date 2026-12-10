@@ -142,19 +142,28 @@ function presentDocs(docs, { excludeId } = {}) {
   return out;
 }
 
+export function searchLocal(q) {
+  if (!q?.trim()) return [];
+  return db.prepare(`${BOOK_SELECT} WHERE b.source != 'openlibrary' AND b.title LIKE ?
+    AND ((b.source != 'wikidata' AND b.id NOT LIKE 's_%')
+      OR s.status IS NOT NULL OR s.owned_formats != '[]'
+      OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM list_items li WHERE li.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM favorites f WHERE f.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM quotes q WHERE q.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM progress p WHERE p.book_id = b.id))
+    LIMIT 5`).all(`%${q.trim()}%`).map(presentBook);
+}
+
 export async function search(q) {
   if (!q?.trim()) return [];
   const docs = await ol.searchBooks(q);
   const results = transaction(() => presentDocs(docs));
   // O que já está na sua estante também aparece mesmo sem cadastro na Open Library.
-  const local = db.prepare(`${BOOK_SELECT} WHERE b.source != 'openlibrary' AND b.title LIKE ?
-    AND (s.status IS NOT NULL OR s.owned_formats != '[]'
-      OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
-      OR EXISTS (SELECT 1 FROM list_items li WHERE li.book_id = b.id)
-      OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.book_id = b.id))
-    LIMIT 5`).all(`%${q.trim()}%`);
+  const local = searchLocal(q);
   const seen = new Set(results.map((b) => b.id));
-  return [...local.filter((r) => !seen.has(r.id)).map(presentBook), ...results];
+  return [...local.filter((r) => !seen.has(r.id)), ...results];
 }
 
 // ---- Página do livro ----
@@ -972,8 +981,25 @@ export function createCollection(body) {
       if (item.olKey) addedKeys.add(`ol:${item.olKey}`);
       const exists = db.prepare('SELECT 1 FROM collection_items WHERE collection_id = ? AND book_id = ?').get(collectionId, item.bookId);
       if (!exists) {
-        db.prepare('INSERT INTO collection_items (collection_id, book_id, position, volume_label, volume_key) VALUES (?, ?, ?, ?, ?)')
-          .run(collectionId, item.bookId, nextPos++, item.label, item.volKey);
+        // Se a coleção já tinha o mesmo volume sob outro book_id (ex.: provisório s_... substituído pela obra real), atualiza in-place.
+        const itemKeys = [item.volKey, item.olKey ? `ol:${item.olKey}` : null].filter(Boolean);
+        const sameVolume = itemKeys.length
+          ? db.prepare(`SELECT ci.book_id FROM collection_items ci JOIN books b ON b.id = ci.book_id
+              WHERE ci.collection_id = ? AND (ci.volume_key IN (${itemKeys.map(() => '?').join(',')})
+                OR (b.ol_key IS NOT NULL AND ('ol:' || b.ol_key) IN (${itemKeys.map(() => '?').join(',')})))
+              LIMIT 1`).get(collectionId, ...itemKeys, ...itemKeys)
+          : null;
+        if (sameVolume && sameVolume.book_id !== item.bookId) {
+          db.prepare(`UPDATE collection_items SET
+              book_id = ?,
+              volume_label = COALESCE(?, volume_label),
+              volume_key = COALESCE(?, volume_key)
+            WHERE collection_id = ? AND book_id = ?`)
+            .run(item.bookId, item.label, item.volKey, collectionId, sameVolume.book_id);
+        } else {
+          db.prepare('INSERT INTO collection_items (collection_id, book_id, position, volume_label, volume_key) VALUES (?, ?, ?, ?, ?)')
+            .run(collectionId, item.bookId, nextPos++, item.label, item.volKey);
+        }
       } else {
         db.prepare(`UPDATE collection_items SET
             volume_label = COALESCE(volume_label, ?),

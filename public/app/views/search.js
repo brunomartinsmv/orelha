@@ -115,6 +115,7 @@ export function SearchView({ search }) {
           })
         : s.results,
     }));
+    setAdding((cur) => (cur && cur.id === bookId ? { ...cur, ...bookUpdate } : cur));
   };
 
   return html`<main class="page flush-top">

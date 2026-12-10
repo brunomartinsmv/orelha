@@ -212,6 +212,7 @@ function groupWikidataBindings(bindings, { seedOlKey = null } = {}) {
         enTitle: item.enTitle,
         ordinal: item.ordinal,
         olKey,
+        olKeys: keys,
         year: item.year,
         authors: [...item.authors].slice(0, 3),
       };
@@ -386,7 +387,7 @@ async function mapBatched(items, size, fn) {
 }
 
 function stableSeriesBookId(item, fallbackAuthor) {
-  const basis = item.itemId || `${foldTitle(item.title)}|${foldTitle(item.authors?.[0] || fallbackAuthor || '')}`;
+  const basis = item.itemId || item.olKey || `${foldTitle(item.title)}|${foldTitle(item.authors?.[0] || fallbackAuthor || '')}`;
   return `s_${createHash('sha256').update(basis).digest('hex').slice(0, 12)}`;
 }
 
@@ -399,10 +400,11 @@ function exactTitleMatch(a, b) {
 // Reaproveita livros que o leitor já tem no banco (mesmo sem ol_key: manuais, CSV, "Em casa"),
 // dando prioridade a registros com estante ou diário, sem nunca confundir obras com ol_key distinto
 // nem deixar um mesmo livro local engolir múltiplos volumes da mesma série.
-function findLocalBookMatch({ workKey, isbn, titles, authors, excludeIds, allowPrefix = true }) {
+function findLocalBookMatch({ workKey, workKeys = [], isbn, titles, authors, excludeIds, allowPrefix = true, allowRedirectedShelf = false, seriesWorkKeys = null }) {
   const excluded = excludeIds || new Set();
-  if (workKey) {
-    const byOl = db.prepare('SELECT id FROM books WHERE ol_key = ?').get(workKey);
+  const keys = [...new Set([workKey, ...workKeys].filter((k) => k && OL_WORK_RE.test(k)))];
+  for (const k of keys) {
+    const byOl = db.prepare('SELECT id FROM books WHERE ol_key = ?').get(k);
     if (byOl && !excluded.has(byOl.id)) return byOl.id;
   }
   if (isbn) {
@@ -410,7 +412,7 @@ function findLocalBookMatch({ workKey, isbn, titles, authors, excludeIds, allowP
       LEFT JOIN shelf s ON s.book_id = b.id
       WHERE b.isbn = ?
       ORDER BY (s.status IS NOT NULL OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)) DESC, b.created_at`).all(isbn);
-    const hit = byIsbn.find((r) => !excluded.has(r.id) && !(workKey && r.ol_key && r.ol_key !== workKey));
+    const hit = byIsbn.find((r) => !excluded.has(r.id) && !(keys.length && r.ol_key && !keys.includes(r.ol_key)));
     if (hit) return hit.id;
   }
 
@@ -425,12 +427,17 @@ function findLocalBookMatch({ workKey, isbn, titles, authors, excludeIds, allowP
   let bestScore = -1;
   for (const row of candidates) {
     if (excluded.has(row.id)) continue;
-    if (workKey && row.ol_key && row.ol_key !== workKey) continue;
+    const keyDiffers = keys.length > 0 && row.ol_key && !keys.includes(row.ol_key);
+    if (keyDiffers) {
+      // Fallback para chaves redirecionadas na Open Library quando ela está offline:
+      // só aceita livro do leitor com título+autor exatos cuja chave não pertence a outro volume da série.
+      if (!allowRedirectedShelf || !row.owned_or_logged || (seriesWorkKeys && seriesWorkKeys.has(row.ol_key))) continue;
+    }
     const rowAuthors = JSON.parse(row.authors || '[]');
     if (!authorsMatch(rowAuthors, authors)) continue;
 
     const exact = wantedTitles.some((t) => exactTitleMatch(row.title, t) || (row.original_title && exactTitleMatch(row.original_title, t)));
-    const prefix = !exact && allowPrefix && !row.ol_key && wantedTitles.some(
+    const prefix = !exact && !keyDiffers && allowPrefix && !row.ol_key && wantedTitles.some(
       (t) => sameTitle(row.title, t) || (row.original_title && sameTitle(row.original_title, t)),
     );
     if (!exact && !prefix) continue;
@@ -502,11 +509,14 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
     if (!workKey && item.olKey && OL_EDITION_RE.test(item.olKey)) {
       workKey = await resolveEditionToWork(item.olKey, { fetchImpl });
     }
+    const workKeys = [...new Set([workKey, ...(item.olKeys || [])].filter((k) => k && OL_WORK_RE.test(k)))];
     const expectedAuthors = item.authors?.length ? item.authors : (seedAuthor ? [seedAuthor] : []);
     const itemTitles = [item.title, item.enTitle].filter(Boolean);
     const provisionalId = stableSeriesBookId(item, seedAuthor);
-    return { item, workKey, expectedAuthors, itemTitles, provisionalId };
+    return { item, workKey, workKeys, expectedAuthors, itemTitles, provisionalId };
   });
+
+  const seriesWorkKeys = new Set(prepared.flatMap((p) => p.workKeys));
 
   // Conta quantos volumes compartilham o mesmo prefixo de título: se mais de um volume tiver o mesmo
   // prefixo (ex.: "Mistborn: ..."), casamento local por prefixo fica ambíguo e é desabilitado para esse prefixo.
@@ -529,6 +539,7 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
     const p = prepared[i];
     const match = findLocalBookMatch({
       workKey: p.workKey,
+      workKeys: p.workKeys,
       titles: p.itemTitles,
       authors: p.expectedAuthors,
       excludeIds: claimedIds,
@@ -545,6 +556,7 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
     if (!allowsPrefixFor(p.itemTitles)) continue;
     const match = findLocalBookMatch({
       workKey: p.workKey,
+      workKeys: p.workKeys,
       titles: p.itemTitles,
       authors: p.expectedAuthors,
       excludeIds: claimedIds,
@@ -621,14 +633,28 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
     }
 
     if (!bookId) {
-      if (!hasProvisional) {
+      // Último recurso quando a Open Library não responde: casa livro já na estante com título+autor
+      // exatos mesmo se a chave na Wikidata for um redirecionamento antigo da OL.
+      const redirectedLocal = findLocalBookMatch({
+        workKey: prepared[i].workKey,
+        workKeys: prepared[i].workKeys,
+        titles: itemTitles,
+        authors: expectedAuthors,
+        excludeIds: claimedIds,
+        allowPrefix: false,
+        allowRedirectedShelf: true,
+        seriesWorkKeys,
+      });
+      if (redirectedLocal) {
+        bookId = redirectedLocal;
+      } else {
         const originalTitle = item.enTitle && foldTitle(item.enTitle) !== foldTitle(item.title) ? item.enTitle : null;
         const titleIsPt = originalTitle ? 1 : 0;
-        db.prepare(`INSERT INTO books (id, title, title_is_pt, original_title, authors, year, source)
+        db.prepare(`INSERT OR IGNORE INTO books (id, title, title_is_pt, original_title, authors, year, source)
                     VALUES (?, ?, ?, ?, ?, ?, ?)`)
           .run(provisionalId, item.title, titleIsPt, originalTitle, JSON.stringify(expectedAuthors), item.year ?? null, rawSeries.source || 'wikidata');
+        bookId = provisionalId;
       }
-      bookId = provisionalId;
     }
 
     claimedIds.add(bookId);

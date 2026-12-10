@@ -621,14 +621,14 @@ test('série reaproveita livro local sem ol_key, exige autor compatível, preser
   // Volume 3 não latino foi preservado
   assert.equal(resolved.books[2].title, '進撃の巨人');
 
-  // Provisórios sem vínculo com estante/lista/coleção não vazam na busca local
-  const leaked = db.prepare(`SELECT b.id FROM books b LEFT JOIN shelf s ON s.book_id = b.id
-    WHERE b.source != 'openlibrary' AND b.title LIKE ?
-      AND (s.status IS NOT NULL OR s.owned_formats != '[]'
-        OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
-        OR EXISTS (SELECT 1 FROM list_items li WHERE li.book_id = b.id)
-        OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.book_id = b.id))`).all('%Homônimo%');
-  assert.equal(leaked.length, 0);
+  // Provisórios sem vínculo não vazam na busca local, mas livros manuais "Só cadastrar" / favoritados / com trecho continuam buscáveis
+  assert.equal(lib.searchLocal('Homônimo').length, 0);
+  const manualOnly = await newBook('Livro Só Cadastrado Busca', { authors: 'Autora Manual' });
+  assert.ok(lib.searchLocal('Livro Só Cadastrado Busca').some((b) => b.id === manualOnly.id));
+  await call('PUT', '/favorites/1', { book_id: manualOnly.id });
+  assert.ok(lib.searchLocal('Livro Só Cadastrado Busca').some((b) => b.id === manualOnly.id));
+  await call('POST', `/books/${resolved.books[1].id}/quotes`, { text: 'Trecho de teste em provisório' });
+  assert.ok(lib.searchLocal('Homônimo').some((b) => b.id === resolved.books[1].id));
 });
 
 test('série longa (>100 volumes) preserva a semente, modo summary não grava livros e createCollection inclui primary_book_id', async () => {
@@ -954,4 +954,136 @@ test('provisório só em inglês recebe título em português ao ser promovido, 
   assert.equal(resaved.id, saved.id);
   assert.equal(resaved.total, 1);
   assert.deepEqual(resaved.dismissed_keys, ['wd:Q412']);
+});
+
+// ---- Regressões da rodada 3 de revisão ----
+
+test('repetir salvamento após falha na coleção não gera conflito 409 nem trava a fila de sincronização', async () => {
+  const b = await newBook('Livro Retry Coleção', { pages: 250 });
+  const b2 = await newBook('Outro Livro Fila', { pages: 200 });
+  const store = syncMod.createMemoryStore();
+  const engine = syncMod.createSyncEngine({
+    store,
+    transport: async ({ method, path, body }) => {
+      const res = await fetch(`${base}/api${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => null);
+      return syncMod.classifyHttpResponse(res, data);
+    },
+  });
+  await engine.init();
+
+  // Simula o fluxo do AddBookSheet: 1º salvar grava estante (synced), mas POST na coleção falha (404)
+  let currentBook = b;
+  const first = await engine.enqueue({
+    kind: 'shelf',
+    book: currentBook,
+    payload: { status: 'want', owned_formats: ['physical'], on_day: '2026-12-10' },
+    expected: { status: currentBook.status ?? null, current_page: currentBook.current_page ?? null },
+  });
+  assert.equal(first.status, 'synced');
+  currentBook = first.result;
+  assert.equal((await call('POST', '/collections/999999/items', { book_id: b.id })).status, 404);
+
+  // 2º salvar com mudança de status usa `currentBook` atualizado -> não gera 409 e não trava o próximo item
+  const second = await engine.enqueue({
+    kind: 'shelf',
+    book: currentBook,
+    payload: { status: 'reading', owned_formats: ['physical'], on_day: '2026-12-10' },
+    expected: { status: currentBook.status ?? null, current_page: currentBook.current_page ?? null },
+  });
+  assert.equal(second.status, 'synced');
+  assert.equal(second.result.status, 'reading');
+
+  // Progresso de outro livro segue normalmente sem bloqueio
+  const prog = await engine.enqueue({
+    kind: 'progress',
+    book: b2,
+    payload: { page: 50, on_day: '2026-12-10' },
+    expected: { status: b2.status ?? null, current_page: b2.current_page ?? null },
+  });
+  assert.equal(prog.status, 'synced');
+  assert.equal(engine.getState().blockedItem, null);
+});
+
+test('chaves OL redirecionadas offline preservam livro lido, provisório substituído não duplica na coleção e títulos repetidos na OL não dão 500', async () => {
+  // 1) Livro lido na estante com chave OL redirecionada (OL257939W) enquanto Wikidata aponta para OL1955946W com OL offline
+  lib.upsertFromOl({
+    ol_key: 'OL257939W', title: 'A Clash of Kings', title_is_pt: 0, original_title: null,
+    subtitle: null, authors: ['George R. R. Martin'], year: 1998, pages: 768, isbn: null, cover_id: null, subjects: [],
+  });
+  await call('POST', '/books/OL257939W/logs', { rating: 10, finished_on: '2024-03-01' });
+
+  const rawRedirect = {
+    title: 'Gelo e Fogo',
+    source: 'wikidata',
+    external_key: 'wd:Q45875',
+    author: 'George R. R. Martin',
+    items: [
+      { itemId: 'Q185662', title: 'A Game of Thrones', enTitle: 'A Game of Thrones', ordinal: '1', olKey: 'OL257943W', olKeys: ['OL257943W'], year: 1996, authors: ['George R. R. Martin'], volumeKey: 'wd:Q185662' },
+      { itemId: 'Q300370', title: 'A Clash of Kings', enTitle: 'A Clash of Kings', ordinal: '2', olKey: 'OL1955946W', olKeys: ['OL1955946W'], year: 1998, authors: ['George R. R. Martin'], volumeKey: 'wd:Q300370' },
+    ],
+  };
+  const resolvedOffline = await seriesApi.resolveSeriesBooks(rawRedirect, {
+    seedBook: lib.presentBook(lib.getBookRow('OL257939W')),
+    olModule: { fetchWorkDoc: async () => null, searchBooks: async () => [] },
+    upsertFromOl: lib.upsertFromOl,
+    getBookRow: lib.getBookRow,
+    presentBook: lib.presentBook,
+  });
+  assert.equal(resolvedOffline.books.length, 2);
+  assert.equal(resolvedOffline.books[1].id, 'OL257939W');
+  assert.equal(resolvedOffline.books[1].status, 'read');
+
+  // 2) Re-salvar coleção substituindo provisório s_... por obra real com mesmo volume_key não duplica o volume
+  const provBook = await newBook('Vol Provisório', { authors: 'Autora Dup' });
+  const realBook = await newBook('Vol Real', { authors: 'Autora Dup' });
+  const col1 = lib.createCollection({
+    title: 'Coleção Sem Duplicata',
+    source: 'wikidata',
+    external_key: 'wd:Q919191',
+    items: [
+      { book_id: resolvedOffline.books[0].id, volume_label: '1', volume_key: 'wd:Q911' },
+      { book_id: provBook.id, volume_label: '2', volume_key: 'wd:Q912' },
+    ],
+  });
+  assert.equal(col1.total, 2);
+
+  const col2 = lib.createCollection({
+    title: 'Coleção Sem Duplicata',
+    source: 'wikidata',
+    external_key: 'wd:Q919191',
+    items: [
+      { book_id: resolvedOffline.books[0].id, volume_label: '1', volume_key: 'wd:Q911' },
+      { book_id: realBook.id, volume_label: '2', volume_key: 'wd:Q912' },
+    ],
+  });
+  assert.equal(col2.id, col1.id);
+  assert.equal(col2.total, 2);
+  assert.ok(col2.books.some((x) => x.id === realBook.id));
+  assert.ok(!col2.books.some((x) => x.id === provBook.id));
+
+  // 3) Série da Open Library com dois volumes de mesmo título sem resposta de fetchWorkDoc não falha com UNIQUE constraint
+  const rawSameTitleOl = {
+    title: 'Série OL Repetida',
+    source: 'openlibrary',
+    external_key: 'ol:OL77777L',
+    author: 'Autora Repetida',
+    items: [
+      { title: 'Mesmo Título', enTitle: 'Mesmo Título', ordinal: '1', olKey: 'OL666001W', volumeKey: 'ol:OL666001W', year: null, authors: [] },
+      { title: 'Mesmo Título', enTitle: 'Mesmo Título', ordinal: '2', olKey: 'OL666002W', volumeKey: 'ol:OL666002W', year: null, authors: [] },
+    ],
+  };
+  const resolvedSame = await seriesApi.resolveSeriesBooks(rawSameTitleOl, {
+    seedBook: { authors: ['Autora Repetida'] },
+    olModule: { fetchWorkDoc: async () => null, searchBooks: async () => [] },
+    upsertFromOl: lib.upsertFromOl,
+    getBookRow: lib.getBookRow,
+    presentBook: lib.presentBook,
+  });
+  assert.equal(resolvedSame.books.length, 2);
+  assert.notEqual(resolvedSame.books[0].id, resolvedSame.books[1].id);
 });
