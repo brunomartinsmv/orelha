@@ -442,9 +442,24 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
 
   useEffect(() => {
     if (!discovered) return;
-    setColTitle((prev) => prev || discovered.title);
-    setSelectedIds((prev) => prev || new Set(discovered.books.map((b) => b.id)));
-  }, [discovered?.external_key, discovered?.title]);
+    const savedCol = discovered.existing_collection;
+    setColTitle((prev) => prev || savedCol?.title || discovered.title);
+    setSelectedIds((prev) => {
+      if (prev) return prev;
+      if (!savedCol) return new Set(discovered.books.map((b) => b.id));
+      const dismissed = new Set(savedCol.dismissed_keys || []);
+      const savedIds = new Set(savedCol.book_ids || []);
+      return new Set(
+        discovered.books
+          .filter((b) => {
+            if (b.id === book.id || savedIds.has(b.id)) return true;
+            const keys = [b.volume_key, b.ol_key ? `ol:${b.ol_key}` : null].filter(Boolean);
+            return !keys.some((k) => dismissed.has(k));
+          })
+          .map((b) => b.id),
+      );
+    });
+  }, [discovered?.external_key, discovered?.title, discovered?.existing_collection_id]);
 
   const effectiveMode = discovered ? mode : 'book';
   const toggleVol = (id) => {
@@ -510,10 +525,14 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
         return;
       }
       if (targetCollectionId) {
-        await act(() => api(`/collections/${targetCollectionId}/items`, {
+        const addedToCol = await act(() => api(`/collections/${targetCollectionId}/items`, {
           method: 'POST',
           body: { book_id: book.id },
         }));
+        if (!addedToCol) {
+          onSaved?.({ status: isRead ? 'read' : status, owned_formats: owned });
+          return;
+        }
       }
       const msg = res.status === 'queued'
         ? 'Salvo na fila de sincronização.'

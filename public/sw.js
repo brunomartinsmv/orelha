@@ -1,5 +1,5 @@
 // Mantém o app abrindo e mostrando a última cópia dos dados quando o servidor está fora do ar.
-const VERSION = 'orelha-v11';
+const VERSION = 'orelha-v12';
 const SHELL = `${VERSION}-shell`;
 // O shell novo continua lendo os dados guardados antes da atualização.
 const DATA = 'orelha-v9-data';
@@ -63,7 +63,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   if (url.pathname.startsWith('/api/')) {
-    if (url.pathname.startsWith('/api/export') || url.pathname === '/api/search') return;
+    if (url.pathname.startsWith('/api/export') || url.pathname === '/api/search' || /^\/api\/books\/[^/]+\/series$/.test(url.pathname)) return;
     event.respondWith(networkFirst(request, DATA, 3500));
     return;
   }

@@ -91,7 +91,7 @@ function CollectionCard({ collection, pace }) {
       <div class="progress collection-bar"><i style=${{ width: `${pct}%` }}></i></div>
       <div class="collection-card-foot">
         ${unread.length === 0 && collection.total > 0
-          ? html`<span>Coleção concluída</span>`
+          ? html`<span>${collection.read >= collection.total ? 'Coleção concluída' : 'Sem volumes pendentes'}</span>`
           : forecast.totalPages > 0
             ? html`<span>Faltam ${num(forecast.totalPages)} pág. · ${formatReadingTime(forecast.totalMinutes)}</span>`
             : unread.length > 0

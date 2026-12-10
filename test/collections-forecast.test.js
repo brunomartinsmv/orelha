@@ -787,3 +787,171 @@ test('projeção offline e confirmação atualizam /collections e /collections/:
   assert.equal(confirmed.want, 1);
   assert.equal(confirmed.owned, 1);
 });
+
+// ---- Regressões da rodada 2 de revisão ----
+
+test('volumes com mesmo prefixo ("X", "X: B", "X: C") nunca colapsam com ou sem ol_key, inclusive no refresh e em lotes > 4', async () => {
+  // Cenário A: livro local COM ol_key do vol. 1, mais 5 volumes com o mesmo prefixo (testa > 4 no mapBatched)
+  lib.upsertFromOl({
+    ol_key: 'OL300001W', title: 'Bruma', title_is_pt: 1, original_title: 'Bruma',
+    subtitle: null, authors: ['Brandon Teste'], year: 2006, pages: 540, isbn: null, cover_id: null, subjects: [],
+  });
+  await call('PUT', '/books/OL300001W/shelf', { status: 'read' });
+
+  const makeDoc = (k, title, year) => ({
+    ol_key: k, title, title_is_pt: 1, original_title: title, subtitle: null,
+    authors: ['Brandon Teste'], year, pages: 500, isbn: null, cover_id: null, subjects: [],
+  });
+  const olDocs = new Map([
+    ['OL300002W', makeDoc('OL300002W', 'Bruma: O Poço', 2007)],
+    ['OL300003W', makeDoc('OL300003W', 'Bruma: O Herói', 2008)],
+    ['OL300004W', makeDoc('OL300004W', 'Bruma: Liga da Lei', 2011)],
+    ['OL300005W', makeDoc('OL300005W', 'Bruma: Sombras', 2015)],
+    ['OL300006W', makeDoc('OL300006W', 'Bruma: Braçadeiras', 2016)],
+  ]);
+  const mockOl = { fetchWorkDoc: async (k) => olDocs.get(k) || null, searchBooks: async () => [] };
+
+  const rawA = {
+    title: 'Bruma',
+    source: 'wikidata',
+    external_key: 'wd:Q300000',
+    author: 'Brandon Teste',
+    items: [
+      { itemId: 'Q301', title: 'Bruma', enTitle: 'Bruma', ordinal: '1', olKey: 'OL300001W', year: 2006, authors: ['Brandon Teste'], volumeKey: 'wd:Q301' },
+      { itemId: 'Q302', title: 'Bruma: O Poço', enTitle: 'Bruma: O Poço', ordinal: '2', olKey: 'OL300002W', year: 2007, authors: ['Brandon Teste'], volumeKey: 'wd:Q302' },
+      { itemId: 'Q303', title: 'Bruma: O Herói', enTitle: 'Bruma: O Herói', ordinal: '3', olKey: 'OL300003W', year: 2008, authors: ['Brandon Teste'], volumeKey: 'wd:Q303' },
+      { itemId: 'Q304', title: 'Bruma: Liga da Lei', enTitle: 'Bruma: Liga da Lei', ordinal: '4', olKey: 'OL300004W', year: 2011, authors: ['Brandon Teste'], volumeKey: 'wd:Q304' },
+      { itemId: 'Q305', title: 'Bruma: Sombras', enTitle: 'Bruma: Sombras', ordinal: '5', olKey: 'OL300005W', year: 2015, authors: ['Brandon Teste'], volumeKey: 'wd:Q305' },
+      { itemId: 'Q306', title: 'Bruma: Braçadeiras', enTitle: 'Bruma: Braçadeiras', ordinal: '6', olKey: 'OL300006W', year: 2016, authors: ['Brandon Teste'], volumeKey: 'wd:Q306' },
+    ],
+  };
+
+  const resolvedA = await seriesApi.resolveSeriesBooks(rawA, {
+    seedBook: lib.presentBook(lib.getBookRow('OL300001W')),
+    olModule: mockOl,
+    upsertFromOl: lib.upsertFromOl,
+    getBookRow: lib.getBookRow,
+    presentBook: lib.presentBook,
+  });
+  assert.equal(resolvedA.books.length, 6);
+  assert.deepEqual(resolvedA.books.map((b) => b.id), ['OL300001W', 'OL300002W', 'OL300003W', 'OL300004W', 'OL300005W', 'OL300006W']);
+
+  // Refresh adiciona o 3º volume quando só 1 e 2 estavam na coleção (não colapsa no vol. 1)
+  const colBruma = lib.createCollection({
+    title: 'Bruma',
+    source: 'wikidata',
+    external_key: 'wd:Q300000',
+    author: 'Brandon Teste',
+    items: resolvedA.books.slice(0, 2).map((b) => ({ book_id: b.id, volume_label: b.volume_label, volume_key: b.volume_key })),
+  });
+  const mockWd = async () => new Response(JSON.stringify({
+    results: {
+      bindings: rawA.items.slice(0, 3).map((i) => ({
+        series: { value: 'http://www.wikidata.org/entity/Q300000' },
+        seriesLabel: { value: 'Bruma' },
+        item: { value: `http://www.wikidata.org/entity/${i.itemId}` },
+        itemLabel: { value: i.title },
+        itemEn: { value: i.enTitle },
+        ordinal: { value: i.ordinal },
+        ol: { value: i.olKey },
+        pubYear: { value: String(i.year) },
+        authorLabel: { value: 'Brandon Teste' },
+      })),
+    },
+  }), { status: 200 });
+  const ref = await lib.refreshCollection(colBruma.id, { fetchImpl: mockWd, olModule: mockOl });
+  assert.equal(ref.added.length, 1);
+  assert.equal(ref.added[0].id, 'OL300003W');
+
+  // Cenário B: livro manual SEM ol_key ("Saga") e vol. 3 lido ("Saga: C") não engolem os outros volumes
+  const manualVol1 = await newBook('Saga', { authors: 'Autora Prefixo' });
+  const manualVol3 = await newBook('Saga: C', { authors: 'Autora Prefixo' });
+  await call('POST', `/books/${manualVol3.id}/logs`, { rating: 9, finished_on: '2025-02-01' });
+
+  const rawB = {
+    title: 'Saga',
+    source: 'wikidata',
+    external_key: 'wd:Q300009',
+    author: 'Autora Prefixo',
+    items: [
+      { itemId: 'Q311', title: 'Saga', enTitle: 'Saga', ordinal: '1', olKey: null, year: 2010, authors: ['Autora Prefixo'], volumeKey: 'wd:Q311' },
+      { itemId: 'Q312', title: 'Saga: B', enTitle: 'Saga: B', ordinal: '2', olKey: null, year: 2011, authors: ['Autora Prefixo'], volumeKey: 'wd:Q312' },
+      { itemId: 'Q313', title: 'Saga: C', enTitle: 'Saga: C', ordinal: '3', olKey: null, year: 2012, authors: ['Autora Prefixo'], volumeKey: 'wd:Q313' },
+    ],
+  };
+  const resolvedB = await seriesApi.resolveSeriesBooks(rawB, {
+    seedBook: manualVol1,
+    olModule: { fetchWorkDoc: async () => null, searchBooks: async () => [] },
+    upsertFromOl: lib.upsertFromOl,
+    getBookRow: lib.getBookRow,
+    presentBook: lib.presentBook,
+  });
+  assert.equal(resolvedB.books.length, 3);
+  assert.equal(resolvedB.books[0].id, manualVol1.id);
+  assert.equal(resolvedB.books[0].volume_key, 'wd:Q311');
+  assert.notEqual(resolvedB.books[1].id, manualVol1.id);
+  assert.notEqual(resolvedB.books[1].id, manualVol3.id);
+  assert.equal(resolvedB.books[2].id, manualVol3.id);
+  assert.equal(resolvedB.books[2].volume_key, 'wd:Q313');
+});
+
+test('provisório só em inglês recebe título em português ao ser promovido, e re-salvar coleção remove desmarcados', async () => {
+  const raw = {
+    title: 'Série Tradução',
+    source: 'wikidata',
+    external_key: 'wd:Q400001',
+    author: 'Autora Tradução',
+    items: [
+      { itemId: 'Q411', title: 'Original English', enTitle: 'Original English', ordinal: '1', olKey: 'OL411001W', year: 2021, authors: ['Autora Tradução'], volumeKey: 'wd:Q411' },
+      { itemId: 'Q412', title: 'Second Book', enTitle: 'Second Book', ordinal: '2', olKey: 'OL411002W', year: 2022, authors: ['Autora Tradução'], volumeKey: 'wd:Q412' },
+    ],
+  };
+
+  // Primeira resolução sem OL -> cria provisório com title_is_pt = 0
+  const first = await seriesApi.resolveSeriesBooks(raw, {
+    seedBook: { authors: ['Autora Tradução'] },
+    olModule: { fetchWorkDoc: async () => null, searchBooks: async () => [] },
+    upsertFromOl: lib.upsertFromOl,
+    getBookRow: lib.getBookRow,
+    presentBook: lib.presentBook,
+  });
+  const prov = first.books[0];
+  assert.equal(db.prepare('SELECT title_is_pt FROM books WHERE id = ?').get(prov.id).title_is_pt, 0);
+
+  // Segunda resolução com OL devolvendo tradução em português -> promove e atualiza o título!
+  const second = await seriesApi.resolveSeriesBooks(raw, {
+    seedBook: { authors: ['Autora Tradução'] },
+    olModule: {
+      fetchWorkDoc: async (k) => (k === 'OL411001W' ? {
+        ol_key: k, title: 'Edição Brasileira', title_is_pt: 1, original_title: 'Original English',
+        subtitle: null, authors: ['Autora Tradução'], year: 2021, pages: 310, isbn: null, cover_id: 77, subjects: [],
+      } : null),
+      searchBooks: async () => [],
+    },
+    upsertFromOl: lib.upsertFromOl,
+    getBookRow: lib.getBookRow,
+    presentBook: lib.presentBook,
+  });
+  assert.equal(second.books[0].id, prov.id);
+  assert.equal(second.books[0].title, 'Edição Brasileira');
+
+  // Salva coleção com 2 volumes, depois re-salva desmarcando o 2º -> remove o 2º de collection_items
+  const saved = lib.createCollection({
+    title: 'Meu Título Customizado',
+    source: 'wikidata',
+    external_key: 'wd:Q400001',
+    items: second.books.map((b) => ({ book_id: b.id, volume_label: b.volume_label, volume_key: b.volume_key })),
+  });
+  assert.equal(saved.total, 2);
+
+  const resaved = lib.createCollection({
+    title: 'Meu Título Customizado',
+    source: 'wikidata',
+    external_key: 'wd:Q400001',
+    items: [{ book_id: second.books[0].id, volume_label: '1', volume_key: 'wd:Q411' }],
+    dismissed_keys: ['wd:Q412'],
+  });
+  assert.equal(resaved.id, saved.id);
+  assert.equal(resaved.total, 1);
+  assert.deepEqual(resaved.dismissed_keys, ['wd:Q412']);
+});

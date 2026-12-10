@@ -829,7 +829,15 @@ export async function bookSeries(bookId, { summary = false, forceRefresh = false
   if (!raw) return { saved, discovered: null };
 
   const existingByKey = raw.external_key
-    ? db.prepare('SELECT id, title FROM collections WHERE external_key = ?').get(raw.external_key)
+    ? db.prepare('SELECT id, title, dismissed_keys FROM collections WHERE external_key = ?').get(raw.external_key)
+    : null;
+  const existingCollection = existingByKey
+    ? {
+        id: existingByKey.id,
+        title: existingByKey.title,
+        book_ids: db.prepare('SELECT book_id FROM collection_items WHERE collection_id = ?').all(existingByKey.id).map((r) => r.book_id),
+        dismissed_keys: parseDismissedKeys(existingByKey.dismissed_keys),
+      }
     : null;
 
   if (summary) {
@@ -857,7 +865,9 @@ export async function bookSeries(bookId, { summary = false, forceRefresh = false
   });
   return {
     saved,
-    discovered: discovered ? { ...discovered, existing_collection_id: existingByKey?.id ?? null } : null,
+    discovered: discovered
+      ? { ...discovered, existing_collection_id: existingByKey?.id ?? null, existing_collection: existingCollection }
+      : null,
   };
 }
 
@@ -975,6 +985,20 @@ export function createCollection(body) {
 
     const mergedDismissed = [...new Set([...existingDismissed, ...incomingDismissed])].filter((k) => !addedKeys.has(k));
     db.prepare('UPDATE collections SET dismissed_keys = ? WHERE id = ?').run(JSON.stringify(mergedDismissed), collectionId);
+
+    // Se o usuário desmarcou volumes que já pertenciam a uma coleção existente, remove-os da coleção.
+    if (incomingDismissed.length > 0) {
+      const dismissedSet = new Set(incomingDismissed);
+      const currentItems = db.prepare(`SELECT ci.book_id, ci.volume_key, b.ol_key FROM collection_items ci
+        JOIN books b ON b.id = ci.book_id WHERE ci.collection_id = ?`).all(collectionId);
+      for (const cur of currentItems) {
+        if (seenIds.has(cur.book_id)) continue;
+        const keys = [cur.volume_key, cur.ol_key ? `ol:${cur.ol_key}` : null].filter(Boolean);
+        if (keys.some((k) => dismissedSet.has(k))) {
+          db.prepare('DELETE FROM collection_items WHERE collection_id = ? AND book_id = ?').run(collectionId, cur.book_id);
+        }
+      }
+    }
 
     if (apply) {
       const day = today();

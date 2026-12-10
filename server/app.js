@@ -208,9 +208,11 @@ export function createApp(config) {
       const status = err.status || (err.upstream ? 502 : 500);
       if (status >= 500) console.error(`${req.method} ${url.pathname}:`, err);
       if (res.headersSent) return res.end();
-      const message = status === 502
-        ? 'Não consegui falar com a Open Library agora. Tente de novo em instantes.'
-        : err.status ? err.message : 'Algo deu errado aqui no servidor.';
+      const message = err.status
+        ? err.message
+        : status === 502
+          ? 'Não consegui falar com a Open Library agora. Tente de novo em instantes.'
+          : 'Algo deu errado aqui no servidor.';
       sendJson(res, status, { error: message, ...(err.extra || {}) });
     }
   });
