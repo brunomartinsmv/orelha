@@ -7,6 +7,8 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
+## [1.2.0] - 2026-12-10
+
 ### Adicionado
 
 - Posse por formato na estante (`Físico`, `E-book`, `PDF`, `Áudio`, com múltipla escolha e "Ainda não tenho" quando nenhum estiver marcado), migração automática dos livros da lista "Em casa" para posse física, filtros por posse em Estante (com suporte na fila offline e backup/importação CSV e JSON).
@@ -14,6 +16,10 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 - Previsão de leitura na fila de Quero ler (e nas coleções), com ritmo manual configurável (minutos por página e minutos por dia, padrão 2 min/pág. e 30 min/dia), recálculo dinâmico com os filtros de posse, ordenação por Mais curtos, Ano de lançamento e Tema, e alerta com preenchimento rápido para livros sem número de páginas cadastrado.
 - Calendário mensal no Diário, com capas de livros terminados e marcações nos dias com progresso registrado.
 - Histórico da leitura atual na página do livro e previsão de término na Home e no livro. O ritmo usa os registros dos 14 dias anteriores à última anotação. Quando há só um dia anotado nesse intervalo, aceita uma referência de até 28 dias. A previsão some após 14 dias sem novos registros.
+
+### Modificado
+
+- Landing page redesenhada e vídeo de demonstração regravado em modo escuro, com cache-busting automático no deploy do GitHub Pages.
 
 ## [1.1.0] - 2026-11-22
 
@@ -60,6 +66,7 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 - Acesso pela tailnet com `tailscale serve`, lista de aparelhos permitidos e proteção contra DNS rebinding.
 - Serviço em segundo plano no macOS via LaunchAgent (`scripts/servico.sh`).
 
-[Não publicado]: https://github.com/brunomartinsmv/orelha/compare/v1.1.0...HEAD
+[Não publicado]: https://github.com/brunomartinsmv/orelha/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/brunomartinsmv/orelha/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/brunomartinsmv/orelha/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/brunomartinsmv/orelha/releases/tag/v1.0.0
