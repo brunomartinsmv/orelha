@@ -10,6 +10,7 @@ import { DiscoverView } from './views/discover.js';
 import { YouView, QuotesView } from './views/you.js';
 import { StatsView } from './views/stats.js';
 import { ListsView, ListView } from './views/lists.js';
+import { CollectionsView, CollectionView } from './views/collections.js';
 import { SettingsView } from './views/settings.js';
 
 function match(path) {
@@ -26,6 +27,8 @@ function match(path) {
   if (path === '/trechos') return { view: QuotesView, tab: 'you' };
   if (path === '/listas') return { view: ListsView, tab: 'you' };
   if ((r = m(/^\/listas\/(\d+)$/))) return { view: ListView, props: { id: r[1] }, tab: 'you', key: r[1] };
+  if (path === '/colecoes') return { view: CollectionsView, tab: 'shelf' };
+  if ((r = m(/^\/colecoes\/(\d+)$/))) return { view: CollectionView, props: { id: r[1] }, tab: 'shelf', key: `col:${r[1]}` };
   if (path === '/ajustes') return { view: SettingsView, tab: 'you' };
   return { view: NotFound };
 }

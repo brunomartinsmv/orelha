@@ -271,6 +271,20 @@ export function queueShelfStatus(book, status) {
   });
 }
 
+export function queueShelfUpdate(book, { status, owned_formats } = {}) {
+  backoffStep = 0;
+  const payload = { on_day: localDate() };
+  if (status !== undefined) payload.status = status;
+  if (owned_formats !== undefined) payload.owned_formats = owned_formats;
+  return sync.enqueue({
+    kind: 'shelf',
+    book,
+    payload,
+    expected: status !== undefined ? { status: book.status ?? null, current_page: book.current_page ?? null } : null,
+    waitMs: fastWait(),
+  });
+}
+
 export function syncNow() {
   backoffStep = 0;
   clearRetryTimer();
@@ -448,6 +462,20 @@ export const STATUS = {
   read: 'Lido',
   dropped: 'Abandonei',
 };
+
+export const OWNED_FORMATS = [
+  ['physical', 'Físico'],
+  ['ebook', 'E-book'],
+  ['pdf', 'PDF'],
+  ['audio', 'Áudio'],
+];
+
+export const OWNED_LABEL = Object.fromEntries(OWNED_FORMATS);
+
+export function ownedSummary(formats) {
+  if (!formats?.length) return 'Ainda não tenho';
+  return formats.map((f) => OWNED_LABEL[f] || f).join(' · ');
+}
 
 // ---------- Cor ----------
 

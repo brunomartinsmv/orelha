@@ -1,13 +1,15 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, navigate, queueShelfStatus, STATUS, toast, useFetch } from '../lib.js';
+import { act, api, authorLine, navigate, ownedSummary, STATUS, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, Sheet, Stars } from '../ui.js';
-import { GenrePicker } from '../sheets.js';
+import { AddBookSheet, GenrePicker, OwnedPicker } from '../sheets.js';
 
 function ManualSheet({ initialTitle, onClose }) {
   const { data: allGenres } = useFetch('/genres');
   const [form, setForm] = useState({ title: initialTitle, authors: '', year: '', pages: '', isbn: '', description: '' });
   const [genres, setGenres] = useState([]);
   const [otherSubjects, setOtherSubjects] = useState('');
+  const [status, setStatus] = useState('want');
+  const [owned, setOwned] = useState([]);
   const [saving, setSaving] = useState(false);
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
   const toggleGenre = (id) => setGenres((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -19,7 +21,7 @@ function ManualSheet({ initialTitle, onClose }) {
       ...otherSubjects.split(/[,;]/).map((s) => s.trim()).filter(Boolean),
     ];
     setSaving(true);
-    const book = await act(() => api('/books', { method: 'POST', body: { ...form, subjects } }), 'Livro criado.');
+    const book = await act(() => api('/books', { method: 'POST', body: { ...form, subjects, status, owned_formats: owned } }), 'Livro criado.');
     setSaving(false);
     if (book) { onClose(); navigate(`/livro/${encodeURIComponent(book.id)}`); }
   };
@@ -31,6 +33,13 @@ function ManualSheet({ initialTitle, onClose }) {
         <label class="field"><span>Páginas</span><input class="input" type="number" inputmode="numeric" min="1" value=${form.pages} onInput=${set('pages')} /></label>
         <label class="field"><span>Ano</span><input class="input" type="number" inputmode="numeric" min="0" value=${form.year} onInput=${set('year')} /></label>
       </div>
+      <div class="field">
+        <span class="field-label">Onde entra</span>
+        <div class="seg" role="group" aria-label="Status inicial">
+          ${[['want', 'Quero ler'], ['reading', 'Lendo'], [null, 'Só cadastrar']].map(([id, label]) => html`<button key=${label} type="button" class=${status === id ? 'on' : ''} onClick=${() => setStatus(id)}>${label}</button>`)}
+        </div>
+      </div>
+      <${OwnedPicker} value=${owned} onChange=${setOwned} />
       <label class="field"><span>ISBN (opcional)</span><input class="input" placeholder="10 ou 13 dígitos" value=${form.isbn} onInput=${set('isbn')} /></label>
       <label class="field"><span>Sinopse (opcional)</span><textarea class="input" rows="3" value=${form.description} onInput=${set('description')}></textarea></label>
       <${GenrePicker} genres=${allGenres} selected=${genres} onToggle=${toggleGenre} other=${otherSubjects} onOther=${setOtherSubjects} />
@@ -42,31 +51,24 @@ function ManualSheet({ initialTitle, onClose }) {
   <//>`;
 }
 
-function Result({ book }) {
-  const [saved, setSaved] = useState(book.status);
-  const [saving, setSaving] = useState(false);
+function Result({ book, onAdd }) {
   const href = `/livro/${encodeURIComponent(book.id)}`;
-  const want = async () => {
-    if (saving) return;
-    setSaving(true);
-    const res = await queueShelfStatus(book, 'want');
-    setSaving(false);
-    if (res.status === 'synced' || res.status === 'queued') {
-      setSaved('want');
-      toast(res.status === 'synced' ? 'Guardado em Quero ler.' : 'Salvo na fila de sincronização.');
-    } else {
-      toast(res.error?.message || 'Não foi possível guardar em Quero ler.', 'err');
-    }
-  };
+  const hasOwned = book.owned_formats?.length > 0;
   return html`<div class="result">
     <a href=${href} aria-hidden="true" tabindex="-1"><${Cover} book=${book} /></a>
     <a href=${href} style="min-width:0">
       <div class="result-title">${book.title}</div>
       <div class="result-meta">${authorLine(book)}${book.year ? ` · ${book.year}` : ''}</div>
       ${book.original_title && html`<div class="result-orig">${book.original_title}</div>`}
-      ${saved && html`<div class="status-tag"><${Icon.check} /> ${STATUS[saved]}${book.rating ? html` · <${Stars} value=${book.rating} size=${11} />` : ''}</div>`}
+      ${(book.status || hasOwned) && html`<div class="status-tag">
+        ${book.status && html`<${Icon.check} /> ${STATUS[book.status]}`}
+        ${book.rating ? html` · <${Stars} value=${book.rating} size=${11} />` : ''}
+        ${hasOwned && html`${book.status ? ' · ' : ''}${ownedSummary(book.owned_formats)}`}
+      </div>`}
     </a>
-    ${!saved && html`<button class="icon-btn" disabled=${saving} onClick=${want} aria-label=${`Quero ler ${book.title}`} title="Quero ler"><${Icon.bookmark} /></button>`}
+    <button class="icon-btn" onClick=${() => onAdd(book)} aria-label=${book.status ? `Ajustar ${book.title} ou adicionar coleção` : `Adicionar ${book.title}`} title=${book.status ? 'Posse / coleção' : 'Adicionar à estante'}>
+      ${book.status ? html`<${Icon.collection} />` : html`<${Icon.plus} />`}
+    </button>
   </div>`;
 }
 
@@ -74,6 +76,7 @@ export function SearchView({ search }) {
   const [q, setQ] = useState(search.get('q') || '');
   const [state, setState] = useState({ results: null, loading: false, error: null, query: '' });
   const [manual, setManual] = useState(false);
+  const [adding, setAdding] = useState(null);
   const input = useRef(null);
 
   useEffect(() => { input.current?.focus(); }, []);
@@ -95,6 +98,13 @@ export function SearchView({ search }) {
     return () => { clearTimeout(timer); controller.abort(); };
   }, [q]);
 
+  const handleSaved = (bookId, update) => {
+    setState((s) => ({
+      ...s,
+      results: s.results ? s.results.map((b) => (b.id === bookId ? { ...b, ...update } : b)) : s.results,
+    }));
+  };
+
   return html`<main class="page flush-top">
     <div class="search-box">
       <div class="search-input-wrap">
@@ -112,7 +122,7 @@ export function SearchView({ search }) {
       <p>Títulos em português aparecem com a edição brasileira quando existe. Procure também pelo ISBN do verso.</p>
     </div>`}
 
-    ${state.results && state.results.map((book) => html`<${Result} key=${book.id} book=${book} />`)}
+    ${state.results && state.results.map((book) => html`<${Result} key=${book.id} book=${book} onAdd=${setAdding} />`)}
 
     ${state.results && !state.loading && html`<div class=${state.results.length ? '' : 'empty'} style=${state.results.length ? 'padding:20px 0;text-align:center' : 'margin-top:12px'}>
       ${!state.results.length && html`<h3>Não achei “${state.query}”</h3><p>A Open Library não conhece todo livro brasileiro. Você pode cadastrar este.</p>`}
@@ -120,5 +130,6 @@ export function SearchView({ search }) {
     </div>`}
 
     ${manual && html`<${ManualSheet} initialTitle=${state.query} onClose=${() => setManual(false)} />`}
+    ${adding && html`<${AddBookSheet} book=${adding} onClose=${() => setAdding(null)} onSaved=${(u) => handleSaved(adding.id, u)} />`}
   </main>`;
 }

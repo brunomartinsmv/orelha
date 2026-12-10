@@ -3,7 +3,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { COVERS_DIR, db, transaction } from './db.js';
-import { HttpError } from './library.js';
+import { HttpError, OWNED_FORMATS, parseOwnedFormats } from './library.js';
 import * as ol from './openlibrary.js';
 
 function detectDelimiter(input) {
@@ -168,6 +168,28 @@ const FORMAT_MAP = {
 };
 
 const parseFormat = (v) => FORMAT_MAP[norm(v)] || null;
+const OWNED_MAP = {
+  physical: 'physical',
+  fisico: 'physical',
+  papel: 'physical',
+  paper: 'physical',
+  ebook: 'ebook',
+  'e book': 'ebook',
+  kindle: 'ebook',
+  epub: 'ebook',
+  pdf: 'pdf',
+  audio: 'audio',
+  audiobook: 'audio',
+  audiolivro: 'audio',
+};
+function parseOwnedCell(v) {
+  if (!v) return [];
+  const set = new Set();
+  for (const token of String(v).split(/[,;|]/).map(norm).filter(Boolean)) {
+    if (OWNED_MAP[token]) set.add(OWNED_MAP[token]);
+  }
+  return OWNED_FORMATS.filter((f) => set.has(f));
+}
 const parseBool = (v) => ['1', 'true', 'sim', 'yes', 's'].includes(norm(v)) ? 1 : 0;
 const parsePositiveInt = (v) => {
   const n = Number(String(v ?? '').trim());
@@ -267,6 +289,7 @@ function fromPortugueseCsv(r) {
     reread: parseBool(get('releitura')) || shelf.reread,
     liked: parseBool(get('marcou', 'favorito', 'curtiu')) || shelf.liked,
     format: parseFormat(get('formato', 'tipo', 'midia')),
+    owned_formats: parseOwnedCell(get('posse', 'tenho', 'owned', 'owned formats')),
   };
 }
 
@@ -380,6 +403,12 @@ export function importCsv(text) {
         result.books_added++;
       }
       db.prepare('INSERT INTO shelf (book_id) VALUES (?) ON CONFLICT(book_id) DO NOTHING').run(bookId);
+      if (item.owned_formats?.length) {
+        const curShelf = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
+        const existingOwned = parseOwnedFormats(curShelf?.owned_formats);
+        const merged = OWNED_FORMATS.filter((f) => existingOwned.includes(f) || item.owned_formats.includes(f));
+        db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(merged), bookId);
+      }
       if (effectiveStatus || item.liked) {
         // Quando a linha tem um registro de diário, startedOn pertence a esse registro e não à leitura em andamento.
         const shelfStartedOn = effectiveStatus === 'reading'
@@ -640,24 +669,28 @@ export function importOrelhaJson(data) {
       const liked = s.liked ? 1 : 0;
       const currentPage = safeInt(s.current_page);
       const startedOn = normalizeDate(s.started_on);
+      const owned = parseOwnedFormats(s.owned_formats);
       const demo = s.demo ? 1 : 0;
       const updatedAt = safeTimestamp(s.updated_at);
       const cur = db.prepare('SELECT * FROM shelf WHERE book_id = ?').get(bookId);
       if (!cur) {
         const allowRunning = status === 'reading' || status === 'dropped';
-        db.prepare(`INSERT INTO shelf (book_id, status, liked, current_page, started_on, demo, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`)
-          .run(bookId, status, liked, allowRunning ? currentPage : null, allowRunning ? startedOn : null, demo, updatedAt);
+        db.prepare(`INSERT INTO shelf (book_id, status, liked, current_page, started_on, owned_formats, demo, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`)
+          .run(bookId, status, liked, allowRunning ? currentPage : null, allowRunning ? startedOn : null, JSON.stringify(owned), demo, updatedAt);
       } else {
         const finalStatus = cur.status ?? status;
         const allowRunning = finalStatus === 'reading' || finalStatus === 'dropped';
+        const curOwned = parseOwnedFormats(cur.owned_formats);
+        const mergedOwned = OWNED_FORMATS.filter((f) => curOwned.includes(f) || owned.includes(f));
         db.prepare(`UPDATE shelf SET
             status = ?,
             liked = MAX(liked, ?),
             current_page = CASE WHEN ? THEN COALESCE(current_page, ?) ELSE current_page END,
-            started_on = CASE WHEN ? THEN COALESCE(started_on, ?) ELSE started_on END
+            started_on = CASE WHEN ? THEN COALESCE(started_on, ?) ELSE started_on END,
+            owned_formats = ?
           WHERE book_id = ?`)
-          .run(finalStatus, liked, allowRunning ? 1 : 0, currentPage, allowRunning ? 1 : 0, startedOn, bookId);
+          .run(finalStatus, liked, allowRunning ? 1 : 0, currentPage, allowRunning ? 1 : 0, startedOn, JSON.stringify(mergedOwned), bookId);
       }
       // Backups sem a coleção `drops` (formato anterior com `shelf[].dropped_on` ou legados sem data)
       // e backups com `drops` onde uma estante `dropped` ainda não tinha evento materializado.
@@ -905,6 +938,68 @@ export function importOrelhaJson(data) {
       if (!slotTaken && !bookTaken) {
         db.prepare('INSERT INTO favorites (slot, book_id, demo) VALUES (?, ?, ?)').run(slot, bookId, demo);
       }
+    }
+
+    const preexistingCollections = db.prepare('SELECT * FROM collections').all();
+    const usedColIds = new Set();
+    const colIdMap = new Map();
+    const mergedColIds = new Set();
+    for (const c of Array.isArray(data.collections) ? data.collections : []) {
+      const title = c?.title ? String(c.title).trim().slice(0, 120) : '';
+      if (!title) { result.skipped++; continue; }
+      const desc = c.description ? String(c.description).trim().slice(0, 1000) : null;
+      const author = c.author ? String(c.author).trim().slice(0, 120) : null;
+      const source = ['manual', 'wikidata', 'openlibrary'].includes(c.source) ? c.source : 'manual';
+      const externalKey = typeof c.external_key === 'string' && c.external_key.trim() ? c.external_key.trim().slice(0, 80) : null;
+      const demo = c.demo ? 1 : 0;
+      const checkedAt = safeTimestamp(c.checked_at);
+      const createdAt = safeTimestamp(c.created_at);
+      const srcKey = listKey(c.id);
+      const srcInt = safeInt(c.id, { min: 1 });
+
+      let match = (externalKey && preexistingCollections.find((x) => !usedColIds.has(x.id) && x.external_key === externalKey))
+        || preexistingCollections.find((x) => !usedColIds.has(x.id) && x.title.toLowerCase() === title.toLowerCase() && (x.author ?? null) === author)
+        || null;
+      if (match) {
+        usedColIds.add(match.id);
+        mergedColIds.add(match.id);
+        if (srcKey !== null) colIdMap.set(srcKey, match.id);
+      } else {
+        const idFree = srcInt && !db.prepare('SELECT 1 FROM collections WHERE id = ?').get(srcInt);
+        const safeExt = externalKey && !db.prepare('SELECT 1 FROM collections WHERE external_key = ?').get(externalKey) ? externalKey : null;
+        const { lastInsertRowid } = idFree
+          ? db.prepare(`INSERT INTO collections (id, title, description, source, external_key, author, demo, checked_at, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`).run(srcInt, title, desc, source, safeExt, author, demo, checkedAt, createdAt)
+          : db.prepare(`INSERT INTO collections (title, description, source, external_key, author, demo, checked_at, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`).run(title, desc, source, safeExt, author, demo, checkedAt, createdAt);
+        const newId = Number(lastInsertRowid);
+        usedColIds.add(newId);
+        if (srcKey !== null) colIdMap.set(srcKey, newId);
+      }
+    }
+
+    const nextPosByCol = new Map();
+    for (const colId of mergedColIds) {
+      const maxPos = db.prepare('SELECT COALESCE(MAX(position), -1) AS m FROM collection_items WHERE collection_id = ?').get(colId).m;
+      nextPosByCol.set(colId, maxPos + 1);
+    }
+    const rawColItems = Array.isArray(data.collection_items) ? [...data.collection_items] : [];
+    rawColItems.sort((a, b) => (safeInt(a?.position) ?? 0) - (safeInt(b?.position) ?? 0));
+    for (const item of rawColItems) {
+      const srcCol = listKey(item?.collection_id);
+      const colId = srcCol !== null ? colIdMap.get(srcCol) : null;
+      const bookId = bookIdMap.get(safeBookId(item?.book_id));
+      if (!colId || !bookId) { result.skipped++; continue; }
+      const volLabel = item.volume_label ? String(item.volume_label).trim().slice(0, 24) : null;
+      let pos = safeInt(item.position) ?? 0;
+      if (mergedColIds.has(colId)) {
+        const exists = db.prepare('SELECT 1 FROM collection_items WHERE collection_id = ? AND book_id = ?').get(colId, bookId);
+        if (exists) continue;
+        pos = nextPosByCol.get(colId);
+        nextPosByCol.set(colId, pos + 1);
+      }
+      db.prepare('INSERT INTO collection_items (collection_id, book_id, position, volume_label) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING')
+        .run(colId, bookId, pos, volLabel);
     }
   });
 

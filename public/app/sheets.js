@@ -7,9 +7,12 @@ import {
   discardSyncItem,
   localDate,
   num,
+  OWNED_FORMATS,
+  ownedSummary,
   plural,
   queueProgress,
   queueQuote,
+  queueShelfUpdate,
   retrySyncItem,
   STATUS,
   syncNow,
@@ -17,9 +20,19 @@ import {
   useFetch,
   useSyncState,
 } from './lib.js';
+import { formatDailyPace, formatMinutesPerPage } from './forecast.js';
 import { Cover, Icon, Sheet, StarInput, Toggle } from './ui.js';
 
 const FORMATS = [['paper', 'Papel'], ['ebook', 'E-book'], ['audio', 'Áudio']];
+
+function suggestedLogFormat(book) {
+  const owned = book?.owned_formats;
+  if (!Array.isArray(owned) || owned.length !== 1) return null;
+  if (owned[0] === 'physical') return 'paper';
+  if (owned[0] === 'ebook' || owned[0] === 'pdf') return 'ebook';
+  if (owned[0] === 'audio') return 'audio';
+  return null;
+}
 
 export function LogSheet({ book, log, onClose, onSaved }) {
   const editing = !!log;
@@ -29,7 +42,7 @@ export function LogSheet({ book, log, onClose, onSaved }) {
   const [review, setReview] = useState(log?.review ?? '');
   const [spoilers, setSpoilers] = useState(!!log?.spoilers);
   const [reread, setReread] = useState(log ? !!log.reread : book.status === 'read');
-  const [format, setFormat] = useState(log?.format ?? null);
+  const [format, setFormat] = useState(editing ? (log?.format ?? null) : suggestedLogFormat(book));
   const [saving, setSaving] = useState(false);
 
   const today = localDate();
@@ -238,9 +251,19 @@ function describeOp(item) {
     const prefix = item.payload.page != null ? `Trecho (p. ${num(item.payload.page)}): ` : 'Trecho: ';
     return `${prefix}“${preview}”`;
   }
-  return item.payload.status
-    ? `Status: ${STATUS[item.payload.status] || item.payload.status}`
-    : 'Remover status da estante';
+  if (item.payload.status !== undefined) {
+    const statusText = item.payload.status
+      ? `Status: ${STATUS[item.payload.status] || item.payload.status}`
+      : 'Remover status da estante';
+    if (item.payload.owned_formats !== undefined) {
+      return `${statusText} · Posse: ${ownedSummary(item.payload.owned_formats)}`;
+    }
+    return statusText;
+  }
+  if (item.payload.owned_formats !== undefined) {
+    return `Posse: ${ownedSummary(item.payload.owned_formats)}`;
+  }
+  return 'Atualizar estante';
 }
 
 function describeServerState(current) {
@@ -372,5 +395,309 @@ export function BookPickerSheet({ title, onPick, onClose }) {
     </button>`)}
     ${loading && debounced.length >= 2 && html`<p class="muted" style="padding:12px 0;font-size:14px">Procurando no catálogo…</p>`}
     ${!loading && !rows.length && html`<p class="muted" style="padding:12px 0;font-size:14px">${debounced ? 'Nada encontrado.' : 'Digite para buscar.'}</p>`}
+  <//>`;
+}
+
+export function OwnedPicker({ value = [], onChange, label = 'Você já tem este livro?' }) {
+  const set = new Set(value);
+  const toggle = (id) => {
+    const next = new Set(set);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    onChange(OWNED_FORMATS.map(([f]) => f).filter((f) => next.has(f)));
+  };
+  return html`<div class="field">
+    <span class="field-label">${label}</span>
+    <div class="genre-picker" role="group" aria-label=${label}>
+      ${OWNED_FORMATS.map(([id, text]) => {
+        const on = set.has(id);
+        return html`<button key=${id} type="button" class=${`chip ${on ? 'on' : ''}`} aria-pressed=${on} onClick=${() => toggle(id)}>${text}</button>`;
+      })}
+    </div>
+    <p class="owned-hint">${value.length ? `Marcado como: ${ownedSummary(value)}.` : 'Nenhum marcado: entra como Ainda não tenho.'}</p>
+  </div>`;
+}
+
+const ADD_STATUSES = [
+  ['want', 'Quero ler'],
+  ['reading', 'Lendo'],
+  ['dropped', 'Abandonei'],
+];
+
+export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
+  const isRead = book.status === 'read';
+  const [status, setStatus] = useState(isRead ? 'read' : (book.status || 'want'));
+  const [owned, setOwned] = useState(() => (Array.isArray(book.owned_formats) ? [...book.owned_formats] : []));
+  const [mode, setMode] = useState(initialMode);
+  const [colTitle, setColTitle] = useState('');
+  const [selectedIds, setSelectedIds] = useState(null);
+  const [applyOwnedToAll, setApplyOwnedToAll] = useState(false);
+  const [targetCollectionId, setTargetCollectionId] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const { data: series, loading: seriesLoading } = useFetch(`/books/${encodeURIComponent(book.id)}/series`);
+  const { data: existingCollections } = useFetch('/collections');
+  const discovered = series?.discovered?.books?.length >= 2 ? series.discovered : null;
+
+  useEffect(() => {
+    if (!discovered) return;
+    setColTitle((prev) => prev || discovered.title);
+    setSelectedIds((prev) => prev || new Set(discovered.books.map((b) => b.id)));
+  }, [discovered?.external_key, discovered?.title]);
+
+  const effectiveMode = discovered ? mode : 'book';
+  const toggleVol = (id) => {
+    if (id === book.id) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev || []);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const selectedBooks = discovered
+    ? discovered.books.filter((b) => (selectedIds ? selectedIds.has(b.id) : true))
+    : [];
+
+  const save = async (e) => {
+    e.preventDefault();
+    if (saving) return;
+    setSaving(true);
+    try {
+      if (effectiveMode === 'collection' && discovered) {
+        const items = selectedBooks.map((b) => ({ book_id: b.id, volume_label: b.volume_label ?? null }));
+        const created = await act(() => api('/collections', {
+          method: 'POST',
+          body: {
+            title: colTitle.trim() || discovered.title,
+            source: discovered.source,
+            external_key: discovered.external_key,
+            author: discovered.author,
+            items,
+            apply_shelf: {
+              primary_book_id: book.id,
+              status: isRead ? 'read' : status,
+              collection_status: 'want',
+              owned_formats: owned,
+              apply_ownership_to_all: applyOwnedToAll,
+            },
+          },
+        }), `Coleção "${colTitle.trim() || discovered.title}" salva (${plural(items.length, 'livro', 'livros')}).`);
+        if (created) {
+          onSaved?.({ status: isRead ? 'read' : status, owned_formats: owned, collection: created });
+          onClose();
+        }
+        return;
+      }
+
+      const res = await queueShelfUpdate(book, {
+        ...(isRead ? {} : { status }),
+        owned_formats: owned,
+      });
+      if (res.status === 'conflict' || res.status === 'error') {
+        toast(res.error?.message || 'Não foi possível salvar na estante.', 'err');
+        return;
+      }
+      if (targetCollectionId) {
+        await act(() => api(`/collections/${targetCollectionId}/items`, {
+          method: 'POST',
+          body: { book_id: book.id },
+        }));
+      }
+      const msg = res.status === 'queued'
+        ? 'Salvo na fila de sincronização.'
+        : isRead ? 'Posse atualizada.' : `Guardado em ${STATUS[status] || 'Estante'}.`;
+      toast(msg);
+      onSaved?.({ status: isRead ? 'read' : status, owned_formats: owned });
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return html`<${Sheet} title=${book.status ? 'Ajustar na estante' : 'Adicionar à estante'} onClose=${onClose}>
+    <form onSubmit=${save}>
+      <div class="sheet-log-book">
+        <${Cover} book=${book} />
+        <div style="min-width:0">
+          <div class="t">${book.title}</div>
+          <div class="muted" style="font-size:14px">${authorLine(book)}</div>
+          <div class="muted" style="font-size:13px;margin-top:2px">
+            ${[book.year, book.pages ? `${num(book.pages)} pág.` : 'sem páginas'].filter(Boolean).join(' · ')}
+          </div>
+        </div>
+      </div>
+
+      ${isRead
+        ? html`<p class="muted" style="font-size:13px;margin-top:10px">Este livro já está em Lidos. O status dele será mantido.</p>`
+        : html`<div class="field">
+            <span class="field-label">Onde entra</span>
+            <div class="seg" role="group" aria-label="Status na estante">
+              ${ADD_STATUSES.map(([id, label]) => html`<button key=${id} type="button" class=${status === id ? 'on' : ''} onClick=${() => setStatus(id)}>${label}</button>`)}
+            </div>
+          </div>`}
+
+      <${OwnedPicker} value=${owned} onChange=${setOwned} />
+
+      <div class="field">
+        <span class="field-label">Coleção</span>
+        ${seriesLoading && !discovered && html`<p class="muted" style="font-size:13px">Verificando se faz parte de uma série…</p>`}
+        ${discovered && html`
+          <div class="seg" role="group" aria-label="Escopo da adição">
+            <button type="button" class=${effectiveMode === 'book' ? 'on' : ''} onClick=${() => setMode('book')}>Só este livro</button>
+            <button type="button" class=${effectiveMode === 'collection' ? 'on' : ''} onClick=${() => setMode('collection')}>Livro + coleção (${discovered.books.length})</button>
+          </div>
+          ${effectiveMode === 'collection' && html`<div class="series-box">
+            <label class="field" style="margin-top:10px">
+              <span>Nome da coleção</span>
+              <input class="input" value=${colTitle} onInput=${(e) => setColTitle(e.target.value)} />
+            </label>
+            <p class="muted" style="font-size:13px;margin-top:10px">Volumes marcados entram em Quero ler (livros já lidos ou em leitura não mudam de status).</p>
+            <div class="series-checklist">
+              ${discovered.books.map((vol, i) => {
+                const checked = selectedIds ? selectedIds.has(vol.id) : true;
+                const isSeed = vol.id === book.id;
+                const keepStatus = !isSeed && (vol.status === 'read' || vol.status === 'reading');
+                return html`<label key=${vol.id} class=${`series-check-row ${checked ? 'on' : ''}`}>
+                  <input type="checkbox" checked=${checked} disabled=${isSeed} onChange=${() => toggleVol(vol.id)} />
+                  <span class="series-vol-num">${vol.volume_label ? `#${vol.volume_label}` : `${i + 1}`}</span>
+                  <span class="series-vol-cover"><${Cover} book=${vol} /></span>
+                  <span class="series-vol-info">
+                    <span class="series-vol-title">${vol.title}</span>
+                    <span class="series-vol-meta">
+                      ${[vol.year, vol.pages ? `${num(vol.pages)} pág.` : 'sem pág.'].filter(Boolean).join(' · ')}
+                      ${keepStatus ? ` · ${STATUS[vol.status]} (mantido)` : vol.status === 'want' && !isSeed ? ' · já em Quero ler' : ''}
+                    </span>
+                  </span>
+                </label>`;
+              })}
+            </div>
+            ${owned.length > 0 && html`<div style="margin-top:8px">
+              <${Toggle} label="Aplicar essa posse a todos os volumes marcados" checked=${applyOwnedToAll} onChange=${setApplyOwnedToAll} />
+            </div>`}
+          </div>`}
+        `}
+        ${!seriesLoading && !discovered && (existingCollections?.length > 0
+          ? html`<select class="input" aria-label="Incluir em coleção existente" value=${targetCollectionId} onChange=${(e) => setTargetCollectionId(e.target.value)}>
+              <option value="">Não incluir em nenhuma coleção</option>
+              ${existingCollections.map((c) => html`<option key=${c.id} value=${c.id}>${c.title} (${plural(c.total, 'livro', 'livros')})</option>`)}
+            </select>`
+          : html`<p class="muted" style="font-size:13px">Nenhuma série encontrada no catálogo para este livro. Você pode criar coleções na aba Quero ler.</p>`)}
+      </div>
+
+      <div class="sticky-save">
+        <button class="btn primary block" disabled=${saving}>
+          ${saving
+            ? 'Salvando…'
+            : effectiveMode === 'collection' && discovered
+              ? `Adicionar coleção (${plural(selectedBooks.length, 'livro', 'livros')})`
+              : book.status ? 'Salvar alterações' : 'Adicionar à estante'}
+        </button>
+      </div>
+    </form>
+  <//>`;
+}
+
+export function ReadingPaceSheet({ pace, onClose }) {
+  const [mpp, setMpp] = useState(String(pace?.minutes_per_page ?? 2).replace('.', ','));
+  const [daily, setDaily] = useState(String(pace?.daily_minutes ?? 30));
+  const [saving, setSaving] = useState(false);
+
+  const parsedMpp = Number(String(mpp).replace(',', '.'));
+  const parsedDaily = Number(daily);
+  const pagesPerDay = Number.isFinite(parsedMpp) && parsedMpp > 0 && Number.isFinite(parsedDaily) && parsedDaily > 0
+    ? Math.round((parsedDaily / parsedMpp) * 10) / 10
+    : null;
+
+  const save = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    const ok = await act(() => api('/settings', {
+      method: 'PUT',
+      body: {
+        minutes_per_page: Number(String(mpp).replace(',', '.')),
+        daily_minutes: Number(daily),
+      },
+    }), 'Ritmo de leitura salvo.');
+    setSaving(false);
+    if (ok) onClose();
+  };
+
+  return html`<${Sheet} title="Ritmo de leitura" onClose=${onClose}>
+    <form onSubmit=${save}>
+      <p class="muted" style="font-size:14px">Usado para calcular quanto tempo falta na fila de Quero ler e nas coleções.</p>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <label class="field">
+          <span>Minutos por página</span>
+          <input class="input" type="number" inputmode="decimal" step="0.5" min="0.2" max="30" required value=${String(mpp).replace(',', '.')} onInput=${(e) => setMpp(e.target.value)} />
+        </label>
+        <label class="field">
+          <span>Minutos por dia</span>
+          <input class="input" type="number" inputmode="numeric" step="5" min="5" max="720" required value=${daily} onInput=${(e) => setDaily(e.target.value)} />
+        </label>
+      </div>
+      <div class="pace-presets" role="group" aria-label="Atalhos de tempo por dia">
+        ${[15, 30, 45, 60, 90, 120].map((m) => html`<button key=${m} type="button" class=${`chip ${Number(daily) === m ? 'on' : ''}`} onClick=${() => setDaily(String(m))}>${formatDailyPace(m).replace('/dia', '')}</button>`)}
+      </div>
+      ${pagesPerDay !== null && html`<p class="muted" style="font-size:13px;margin-top:12px">
+        Nesse ritmo (${formatMinutesPerPage(parsedMpp)} · ${formatDailyPace(parsedDaily)}), são cerca de <b>${pagesPerDay.toLocaleString('pt-BR')} páginas por dia</b>.
+      </p>`}
+      <div class="sticky-save">
+        <button class="btn primary block" disabled=${saving}>${saving ? 'Salvando…' : 'Salvar ritmo'}</button>
+      </div>
+    </form>
+  <//>`;
+}
+
+export function MissingPagesSheet({ books, onClose }) {
+  const [values, setValues] = useState({});
+  const [saving, setSaving] = useState(false);
+
+  const filledEntries = books
+    .map((b) => ({ book: b, pages: Number(values[b.id]) }))
+    .filter(({ book, pages }) => values[book.id] !== undefined && String(values[book.id]).trim() !== '' && Number.isInteger(pages) && pages > 0);
+
+  const saveAll = async (e) => {
+    e.preventDefault();
+    if (!filledEntries.length || saving) return;
+    setSaving(true);
+    let saved = 0;
+    try {
+      for (const { book, pages } of filledEntries) {
+        const ok = await act(() => api(`/books/${encodeURIComponent(book.id)}`, { method: 'PATCH', body: { pages } }));
+        if (ok) saved++;
+      }
+      if (saved > 0) {
+        toast(`${plural(saved, 'livro atualizado', 'livros atualizados')}.`);
+        onClose();
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return html`<${Sheet} title="Livros sem número de páginas" onClose=${onClose}>
+    <form onSubmit=${saveAll}>
+      <p class="muted" style="font-size:14px">Estes livros ficaram fora da previsão. Preencha as páginas para incluí-los no cálculo.</p>
+      <div class="missing-pages-list">
+        ${books.map((b) => html`<div key=${b.id} class="missing-pages-row">
+          <a href=${`/livro/${encodeURIComponent(b.id)}`} onClick=${onClose}><${Cover} book=${b} /></a>
+          <div style="min-width:0">
+            <a href=${`/livro/${encodeURIComponent(b.id)}`} onClick=${onClose} class="result-title" style="font-size:15px">${b.title}</a>
+            <div class="result-meta">${authorLine(b)}</div>
+          </div>
+          <input class="input missing-pages-input" type="number" inputmode="numeric" min="1" max="50000" placeholder="Pág."
+            aria-label=${`Páginas de ${b.title}`}
+            value=${values[b.id] ?? ''}
+            onInput=${(e) => setValues((prev) => ({ ...prev, [b.id]: e.target.value }))} />
+        </div>`)}
+      </div>
+      <div class="sticky-save">
+        <button class="btn primary block" disabled=${saving || !filledEntries.length}>
+          ${saving ? 'Salvando…' : filledEntries.length ? `Salvar ${plural(filledEntries.length, 'livro', 'livros')}` : 'Preencha ao menos um livro'}
+        </button>
+      </div>
+    </form>
   <//>`;
 }

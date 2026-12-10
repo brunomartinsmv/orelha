@@ -85,6 +85,7 @@ export function createApp(config) {
   route('POST', '/api/books', ({ body }) => lib.createManualBook(body));
   route('GET', '/api/books/:id', ({ params }) => lib.bookPage(params.id));
   route('GET', '/api/books/:id/related', ({ params }) => lib.relatedRails(params.id));
+  route('GET', '/api/books/:id/series', ({ params, query }) => lib.bookSeries(params.id, { forceRefresh: query.get('refresh') === '1' }));
   route('PATCH', '/api/books/:id', ({ params, body }) => lib.updateBook(params.id, body));
   route('PUT', '/api/books/:id/shelf', ({ params, body }) => lib.updateShelf(params.id, body));
   route('POST', '/api/books/:id/progress', ({ params, body }) => lib.addProgress(params.id, body));
@@ -103,6 +104,16 @@ export function createApp(config) {
   route('POST', '/api/lists/:id/items', ({ params, body }) => lib.addListItem(id(params.id), String(body.book_id)));
   route('DELETE', '/api/lists/:id/items/:bookId', ({ params }) => lib.removeListItem(id(params.id), params.bookId));
 
+  route('GET', '/api/collections', () => lib.allCollections());
+  route('POST', '/api/collections', ({ body }) => lib.createCollection(body));
+  route('GET', '/api/collections/:id', ({ params }) => lib.getCollection(id(params.id)));
+  route('PATCH', '/api/collections/:id', ({ params, body }) => lib.updateCollection(id(params.id), body));
+  route('DELETE', '/api/collections/:id', ({ params }) => lib.deleteCollection(id(params.id)));
+  route('POST', '/api/collections/:id/items', ({ params, body }) => lib.addCollectionItem(id(params.id), body));
+  route('DELETE', '/api/collections/:id/items/:bookId', ({ params }) => lib.removeCollectionItem(id(params.id), params.bookId));
+  route('POST', '/api/collections/:id/want-missing', ({ params }) => lib.addMissingCollectionBooksToWant(id(params.id)));
+  route('POST', '/api/collections/:id/refresh', ({ params }) => lib.refreshCollection(id(params.id)));
+
   route('PUT', '/api/favorites/:slot', ({ params, body }) => lib.setFavorite(id(params.slot), body.book_id ?? null));
   route('PUT', '/api/settings', ({ body }) => {
     if (body.name !== undefined) setSetting('name', String(body.name).trim().slice(0, 60) || null);
@@ -111,6 +122,24 @@ export function createApp(config) {
       if (body.goal !== null && (!Number.isInteger(goal) || goal < 1 || goal > 1000)) throw new HttpError(400, 'Meta inválida.');
       setSetting('goal', body.goal === null ? null : goal);
       setSetting('goal_is_demo', null);
+    }
+    if (body.minutes_per_page !== undefined) {
+      if (body.minutes_per_page === null || body.minutes_per_page === '') {
+        setSetting('reading_min_per_page', null);
+      } else {
+        const mpp = Number(String(body.minutes_per_page).replace(',', '.'));
+        if (!Number.isFinite(mpp) || mpp < 0.2 || mpp > 30) throw new HttpError(400, 'Minutos por página inválidos (use entre 0,2 e 30).');
+        setSetting('reading_min_per_page', Math.round(mpp * 10) / 10);
+      }
+    }
+    if (body.daily_minutes !== undefined) {
+      if (body.daily_minutes === null || body.daily_minutes === '') {
+        setSetting('reading_daily_minutes', null);
+      } else {
+        const daily = Number(body.daily_minutes);
+        if (!Number.isInteger(daily) || daily < 5 || daily > 720) throw new HttpError(400, 'Tempo diário inválido (use entre 5 e 720 minutos).');
+        setSetting('reading_daily_minutes', daily);
+      }
     }
     return lib.profile();
   });

@@ -1,5 +1,5 @@
 // Mantém o app abrindo e mostrando a última cópia dos dados quando o servidor está fora do ar.
-const VERSION = 'orelha-v10';
+const VERSION = 'orelha-v11';
 const SHELL = `${VERSION}-shell`;
 // O shell novo continua lendo os dados guardados antes da atualização.
 const DATA = 'orelha-v9-data';
@@ -7,10 +7,10 @@ const COVERS = 'orelha-covers-v1';
 
 const SHELL_FILES = [
   '/', '/styles.css', '/manifest.webmanifest', '/vendor/htm-preact.js',
-  '/app/main.js', '/app/lib.js', '/app/sync.js', '/app/ui.js', '/app/sheets.js', '/app/peek.js', '/app/spine.js',
+  '/app/main.js', '/app/lib.js', '/app/sync.js', '/app/forecast.js', '/app/ui.js', '/app/sheets.js', '/app/peek.js', '/app/spine.js',
   '/app/views/home.js', '/app/views/search.js', '/app/views/book.js', '/app/views/shelf.js',
   '/app/views/diary.js', '/app/views/discover.js', '/app/views/you.js', '/app/views/stats.js', '/app/views/lists.js',
-  '/app/views/settings.js',
+  '/app/views/collections.js', '/app/views/settings.js',
   '/fonts/young-serif.woff2', '/fonts/literata.woff2', '/fonts/literata-italic.woff2', '/fonts/instrument-sans.woff2',
   '/fonts/bebas-neue.woff2', '/fonts/syncopate-bold.woff2', '/fonts/cinzel.woff', '/fonts/abril-fatface.woff2', '/fonts/playfair-italic.woff',
   '/icons/icon.svg',

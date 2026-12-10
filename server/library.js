@@ -1,9 +1,38 @@
-// Regras de domínio: livros, estante, diário, trechos, listas e números.
+// Regras de domínio: livros, estante, diário, trechos, listas, coleções e números.
 import { randomUUID } from 'node:crypto';
 import { db, getSetting, setSetting, transaction } from './db.js';
 import * as ol from './openlibrary.js';
 import * as rec from './recommend.js';
+import * as seriesApi from './series.js';
 import { dailyQuote } from './quotations.js';
+
+export const OWNED_FORMATS = ['physical', 'ebook', 'pdf', 'audio'];
+const OWNED_SET = new Set(OWNED_FORMATS);
+export const DEFAULT_MINUTES_PER_PAGE = 2;
+export const DEFAULT_DAILY_MINUTES = 30;
+
+export function parseOwnedFormats(raw) {
+  let list = [];
+  if (Array.isArray(raw)) list = raw;
+  else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch { /* ignora */ }
+  }
+  const set = new Set(list.filter((f) => OWNED_SET.has(f)));
+  return OWNED_FORMATS.filter((f) => set.has(f));
+}
+
+function normalizeOwnedFormats(input) {
+  if (!Array.isArray(input)) throw new HttpError(400, 'Formatos de posse inválidos.');
+  const set = new Set();
+  for (const item of input) {
+    if (typeof item !== 'string' || !OWNED_SET.has(item)) throw new HttpError(400, 'Formato de posse inválido.');
+    set.add(item);
+  }
+  return OWNED_FORMATS.filter((f) => set.has(f));
+}
 
 export class HttpError extends Error {
   constructor(status, message, extra = null) {
@@ -41,6 +70,7 @@ export function presentBook(row) {
       liked: !!row.liked,
       current_page: row.current_page,
       started_on: row.started_on,
+      owned_formats: parseOwnedFormats(row.owned_formats),
     } : {}),
     ...(row.my_rating !== undefined ? { rating: row.my_rating } : {}),
     ...(row.last_finished !== undefined ? { last_finished: row.last_finished } : {}),
@@ -49,7 +79,7 @@ export function presentBook(row) {
 
 // Colunas extras usadas em toda listagem: estado da estante + última nota.
 const BOOK_SELECT = `
-  SELECT b.*, s.status, s.liked, s.current_page, s.started_on,
+  SELECT b.*, s.status, s.liked, s.current_page, s.started_on, s.owned_formats,
     (SELECT rating FROM logs l WHERE l.book_id = b.id AND l.rating IS NOT NULL
       ORDER BY COALESCE(l.finished_on, l.created_at) DESC, l.id DESC LIMIT 1) AS my_rating,
     (SELECT MAX(finished_on) FROM logs l WHERE l.book_id = b.id) AS last_finished
@@ -170,6 +200,7 @@ export async function bookPage(id) {
     logs: db.prepare('SELECT * FROM logs WHERE book_id = ? ORDER BY COALESCE(finished_on, created_at) DESC, id DESC').all(id).map(presentLog),
     quotes: db.prepare('SELECT * FROM quotes WHERE book_id = ? ORDER BY COALESCE(page, 999999), id').all(id),
     lists: db.prepare('SELECT l.id, l.title FROM lists l JOIN list_items i ON i.list_id = l.id WHERE i.book_id = ?').all(id),
+    collections: bookCollections(id),
     favorite_slot: db.prepare('SELECT slot FROM favorites WHERE book_id = ?').get(id)?.slot ?? null,
     community: await community,
   };
@@ -268,10 +299,19 @@ export function createManualBook(body) {
   const isbn = asIsbn(body.isbn);
   const description = clampText(body.description, 10_000);
   const subjects = asSubjects(body.subjects);
-  db.prepare(`INSERT INTO books (id, title, title_is_pt, authors, year, pages, isbn, cover_isbn, description, subjects, source, user_edited)
-              VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'manual', 1)`)
-    .run(id, title, JSON.stringify(authors), asInt(body.year), asInt(body.pages), isbn, isbn, description, JSON.stringify(subjects));
-  return presentBook(getBookRow(id));
+  const VALID_STATUS = ['want', 'reading', 'read', 'dropped', null];
+  if (body.status !== undefined && !VALID_STATUS.includes(body.status)) throw new HttpError(400, 'Status inválido.');
+  const owned = body.owned_formats !== undefined ? normalizeOwnedFormats(body.owned_formats) : undefined;
+  return transaction(() => {
+    db.prepare(`INSERT INTO books (id, title, title_is_pt, authors, year, pages, isbn, cover_isbn, description, subjects, source, user_edited)
+                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'manual', 1)`)
+      .run(id, title, JSON.stringify(authors), asInt(body.year), asInt(body.pages), isbn, isbn, description, JSON.stringify(subjects));
+    if (body.status !== undefined || owned !== undefined) {
+      db.prepare('INSERT INTO shelf (book_id, status, owned_formats, started_on) VALUES (?, ?, ?, ?)')
+        .run(id, body.status ?? null, JSON.stringify(owned ?? []), body.status === 'reading' ? today() : null);
+    }
+    return presentBook(getBookRow(id));
+  });
 }
 
 export function updateBook(id, body) {
@@ -378,6 +418,7 @@ export function updateShelf(bookId, body) {
   const onDay = asDate(body.on_day);
   const VALID = ['want', 'reading', 'read', 'dropped', null];
   if (body.status !== undefined && !VALID.includes(body.status)) throw new HttpError(400, 'Status inválido.');
+  const owned = body.owned_formats !== undefined ? normalizeOwnedFormats(body.owned_formats) : undefined;
   const explicitStartedOn = body.started_on !== undefined ? asDate(body.started_on) : undefined;
   const explicitDroppedOn = body.dropped_on !== undefined ? asDate(body.dropped_on) : undefined;
   return transaction(() => {
@@ -401,6 +442,9 @@ export function updateShelf(bookId, body) {
     }
     if (body.liked !== undefined) {
       db.prepare(`UPDATE shelf SET liked = ?, updated_at = datetime('now') WHERE book_id = ?`).run(body.liked ? 1 : 0, bookId);
+    }
+    if (owned !== undefined) {
+      db.prepare(`UPDATE shelf SET owned_formats = ?, updated_at = datetime('now') WHERE book_id = ?`).run(JSON.stringify(owned), bookId);
     }
     if (explicitStartedOn !== undefined) {
       db.prepare('UPDATE shelf SET started_on = ? WHERE book_id = ?').run(explicitStartedOn, bookId);
@@ -579,7 +623,7 @@ export function diaryCalendar(month) {
   end.setUTCMonth(end.getUTCMonth() + 1, 0);
   const last = end.toISOString().slice(0, 10);
   const finishes = db.prepare(`SELECT b.*, l.id AS log_id, l.finished_on, l.rating AS my_rating,
-      s.status, s.liked, s.current_page, s.started_on
+      s.status, s.liked, s.current_page, s.started_on, s.owned_formats
     FROM logs l JOIN books b ON b.id = l.book_id
     LEFT JOIN shelf s ON s.book_id = b.id
     WHERE l.finished_on BETWEEN ? AND ? ORDER BY l.finished_on, l.id`).all(first, last);
@@ -681,6 +725,309 @@ export function removeListItem(listId, bookId) {
   return getList(listId);
 }
 
+// ---- Coleções / Séries ----
+
+function bookCollections(bookId) {
+  return db.prepare(`SELECT c.id, c.title, c.external_key, ci.position, ci.volume_label,
+      (SELECT COUNT(*) FROM collection_items x WHERE x.collection_id = c.id) AS total,
+      (SELECT COUNT(*) FROM collection_items x LEFT JOIN shelf s ON s.book_id = x.book_id
+        WHERE x.collection_id = c.id AND (s.status = 'read' OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = x.book_id))) AS read
+    FROM collections c
+    JOIN collection_items ci ON ci.collection_id = c.id
+    WHERE ci.book_id = ?
+    ORDER BY c.title COLLATE NOCASE`).all(bookId);
+}
+
+function presentCollection(row) {
+  const books = db.prepare(`SELECT b.*, s.status, s.liked, s.current_page, s.started_on, s.owned_formats,
+      (SELECT rating FROM logs l WHERE l.book_id = b.id AND l.rating IS NOT NULL
+        ORDER BY COALESCE(l.finished_on, l.created_at) DESC, l.id DESC LIMIT 1) AS my_rating,
+      (SELECT MAX(finished_on) FROM logs l WHERE l.book_id = b.id) AS last_finished,
+      ci.position, ci.volume_label
+    FROM collection_items ci
+    JOIN books b ON b.id = ci.book_id
+    LEFT JOIN shelf s ON s.book_id = b.id
+    WHERE ci.collection_id = ?
+    ORDER BY ci.position, b.year IS NULL, b.year, b.title`).all(row.id)
+    .map((r) => ({
+      ...presentBook(r),
+      position: r.position,
+      volume_label: r.volume_label ?? null,
+      genres: rec.genresOf(JSON.parse(r.subjects || '[]')),
+    }));
+  let read = 0, reading = 0, want = 0, owned = 0;
+  for (const b of books) {
+    if (b.status === 'read' || b.last_finished) read++;
+    else if (b.status === 'reading') reading++;
+    else if (b.status === 'want') want++;
+    if (b.owned_formats?.length) owned++;
+  }
+  return {
+    id: row.id,
+    title: row.title,
+    description: row.description,
+    source: row.source,
+    external_key: row.external_key,
+    author: row.author,
+    checked_at: row.checked_at,
+    created_at: row.created_at,
+    total: books.length,
+    read,
+    reading,
+    want,
+    owned,
+    books,
+  };
+}
+
+export function allCollections() {
+  return db.prepare('SELECT * FROM collections ORDER BY id DESC').all().map(presentCollection);
+}
+
+export function getCollection(id) {
+  const row = db.prepare('SELECT * FROM collections WHERE id = ?').get(id);
+  if (!row) throw new HttpError(404, 'Coleção não encontrada.');
+  return presentCollection(row);
+}
+
+export async function bookSeries(bookId, { forceRefresh = false, fetchImpl, olModule = ol } = {}) {
+  const row = await ensureDetails(bookId);
+  const saved = bookCollections(bookId);
+  const raw = await seriesApi.discoverRawSeriesForBook(row, { forceRefresh, fetchImpl });
+  const discovered = raw
+    ? await seriesApi.resolveSeriesBooks(raw, {
+        seedBook: presentBook(row),
+        olModule,
+        upsertFromOl,
+        getBookRow,
+        presentBook,
+        fetchImpl,
+      })
+    : null;
+  const existingByKey = discovered?.external_key
+    ? db.prepare('SELECT id, title FROM collections WHERE external_key = ?').get(discovered.external_key)
+    : null;
+  return {
+    saved,
+    discovered: discovered ? { ...discovered, existing_collection_id: existingByKey?.id ?? null } : null,
+  };
+}
+
+function applyShelfRule(bookId, { status, owned, isPrimary, applyOwnershipToAll, day }) {
+  ensureShelf(bookId);
+  const prev = db.prepare('SELECT status, owned_formats FROM shelf WHERE book_id = ?').get(bookId);
+  if (status !== undefined) {
+    const keepExisting = !isPrimary && (prev?.status === 'read' || prev?.status === 'reading');
+    if (!keepExisting) {
+      if (status !== 'dropped') preserveLegacyDrop(bookId, prev?.status);
+      db.prepare(`UPDATE shelf SET status = ?, updated_at = datetime('now'),
+        started_on = CASE WHEN ? = 'reading' THEN COALESCE(CASE WHEN status IS NOT 'read' THEN started_on END, ?)
+          WHEN ? = 'want' OR ? IS NULL THEN NULL ELSE started_on END,
+        current_page = CASE WHEN ? IN ('reading','dropped') THEN current_page ELSE NULL END
+        WHERE book_id = ?`).run(status, status, day, status, status, status, bookId);
+      if (status === 'dropped' && prev?.status !== 'dropped') {
+        db.prepare(`INSERT INTO drops (book_id, dropped_on, created_at) VALUES (?, ?, datetime('now'))`).run(bookId, day);
+      }
+    }
+  }
+  if (owned !== undefined) {
+    if (isPrimary) {
+      db.prepare(`UPDATE shelf SET owned_formats = ?, updated_at = datetime('now') WHERE book_id = ?`)
+        .run(JSON.stringify(owned), bookId);
+    } else if (applyOwnershipToAll && owned.length) {
+      const merged = OWNED_FORMATS.filter((f) => parseOwnedFormats(prev?.owned_formats).includes(f) || owned.includes(f));
+      db.prepare(`UPDATE shelf SET owned_formats = ?, updated_at = datetime('now') WHERE book_id = ?`)
+        .run(JSON.stringify(merged), bookId);
+    }
+  }
+}
+
+export function createCollection(body) {
+  const title = clampText(body.title, 120);
+  if (!title) throw new HttpError(400, 'Dê um nome à coleção.');
+  const description = clampText(body.description, 1000);
+  const author = clampText(body.author, 120);
+  const source = ['manual', 'wikidata', 'openlibrary'].includes(body.source) ? body.source : 'manual';
+  const externalKey = clampText(body.external_key, 80);
+  const rawItems = Array.isArray(body.items) ? body.items : [];
+  const apply = body.apply_shelf && typeof body.apply_shelf === 'object' ? body.apply_shelf : null;
+
+  let applyStatus;
+  let applyCollectionStatus;
+  let applyOwned;
+  if (apply) {
+    const VALID = ['want', 'reading', 'read', 'dropped', null];
+    if (apply.status !== undefined && !VALID.includes(apply.status)) throw new HttpError(400, 'Status inválido.');
+    if (apply.collection_status !== undefined && !VALID.includes(apply.collection_status)) throw new HttpError(400, 'Status inválido.');
+    applyStatus = apply.status;
+    applyCollectionStatus = apply.collection_status !== undefined ? apply.collection_status : (apply.status === 'read' ? 'want' : apply.status);
+    applyOwned = apply.owned_formats !== undefined ? normalizeOwnedFormats(apply.owned_formats) : undefined;
+  }
+
+  return transaction(() => {
+    let collectionId = null;
+    if (externalKey) {
+      const existing = db.prepare('SELECT id FROM collections WHERE external_key = ?').get(externalKey);
+      if (existing) {
+        collectionId = existing.id;
+        db.prepare(`UPDATE collections SET title = COALESCE(title, ?), author = COALESCE(author, ?),
+          checked_at = datetime('now') WHERE id = ?`).run(title, author, collectionId);
+      }
+    }
+    if (!collectionId) {
+      const { lastInsertRowid } = db.prepare(`INSERT INTO collections (title, description, source, external_key, author, checked_at)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(title, description, source, externalKey, author, externalKey ? new Date().toISOString() : null);
+      collectionId = Number(lastInsertRowid);
+    }
+
+    let nextPos = db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS n FROM collection_items WHERE collection_id = ?').get(collectionId).n;
+    const normalizedItems = [];
+    for (const raw of rawItems) {
+      const bookId = typeof raw === 'string' ? raw : String(raw?.book_id || '');
+      if (!bookId) continue;
+      requireBook(bookId);
+      const label = typeof raw === 'object' ? clampText(raw.volume_label, 24) : null;
+      normalizedItems.push({ bookId, label });
+    }
+
+    for (const item of normalizedItems) {
+      const exists = db.prepare('SELECT 1 FROM collection_items WHERE collection_id = ? AND book_id = ?').get(collectionId, item.bookId);
+      if (!exists) {
+        db.prepare('INSERT INTO collection_items (collection_id, book_id, position, volume_label) VALUES (?, ?, ?, ?)')
+          .run(collectionId, item.bookId, nextPos++, item.label);
+      } else if (item.label !== null) {
+        db.prepare('UPDATE collection_items SET volume_label = COALESCE(volume_label, ?) WHERE collection_id = ? AND book_id = ?')
+          .run(item.label, collectionId, item.bookId);
+      }
+    }
+
+    if (apply) {
+      const day = today();
+      const primaryId = apply.primary_book_id ? String(apply.primary_book_id) : null;
+      const selectedIds = new Set(normalizedItems.map((i) => i.bookId));
+      if (primaryId) {
+        requireBook(primaryId);
+        selectedIds.add(primaryId);
+      }
+      for (const bookId of selectedIds) {
+        const isPrimary = primaryId ? bookId === primaryId : false;
+        applyShelfRule(bookId, {
+          status: isPrimary ? applyStatus : applyCollectionStatus,
+          owned: applyOwned,
+          isPrimary,
+          applyOwnershipToAll: !!apply.apply_ownership_to_all,
+          day,
+        });
+      }
+    }
+
+    return getCollection(collectionId);
+  });
+}
+
+export function updateCollection(id, body) {
+  getCollection(id);
+  return transaction(() => {
+    if (body.title !== undefined) {
+      const title = clampText(body.title, 120);
+      if (!title) throw new HttpError(400, 'Dê um nome à coleção.');
+      db.prepare('UPDATE collections SET title = ? WHERE id = ?').run(title, id);
+    }
+    if (body.description !== undefined) {
+      db.prepare('UPDATE collections SET description = ? WHERE id = ?').run(clampText(body.description, 1000), id);
+    }
+    if (body.author !== undefined) {
+      db.prepare('UPDATE collections SET author = ? WHERE id = ?').run(clampText(body.author, 120), id);
+    }
+    if (Array.isArray(body.order)) {
+      body.order.forEach((bookId, i) => {
+        db.prepare('UPDATE collection_items SET position = ? WHERE collection_id = ? AND book_id = ?').run(i, id, String(bookId));
+      });
+    }
+    if (body.volume_labels && typeof body.volume_labels === 'object') {
+      for (const [bookId, label] of Object.entries(body.volume_labels)) {
+        db.prepare('UPDATE collection_items SET volume_label = ? WHERE collection_id = ? AND book_id = ?')
+          .run(clampText(label, 24), id, String(bookId));
+      }
+    }
+    return getCollection(id);
+  });
+}
+
+export function deleteCollection(id) {
+  db.prepare('DELETE FROM collections WHERE id = ?').run(id);
+}
+
+export function addCollectionItem(collectionId, body) {
+  getCollection(collectionId);
+  const bookId = String(body.book_id || '');
+  requireBook(bookId);
+  const label = clampText(body.volume_label, 24);
+  return transaction(() => {
+    const next = db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS n FROM collection_items WHERE collection_id = ?').get(collectionId).n;
+    db.prepare('INSERT INTO collection_items (collection_id, book_id, position, volume_label) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING')
+      .run(collectionId, bookId, next, label);
+    if (body.add_to_want) {
+      ensureShelf(bookId);
+      db.prepare(`UPDATE shelf SET status = COALESCE(status, 'want'), updated_at = datetime('now') WHERE book_id = ?`).run(bookId);
+    }
+    return getCollection(collectionId);
+  });
+}
+
+export function removeCollectionItem(collectionId, bookId) {
+  db.prepare('DELETE FROM collection_items WHERE collection_id = ? AND book_id = ?').run(collectionId, bookId);
+  return getCollection(collectionId);
+}
+
+export function addMissingCollectionBooksToWant(collectionId) {
+  const col = getCollection(collectionId);
+  return transaction(() => {
+    let addedCount = 0;
+    for (const book of col.books) {
+      if (!book.status) {
+        ensureShelf(book.id);
+        db.prepare(`UPDATE shelf SET status = 'want', updated_at = datetime('now') WHERE book_id = ? AND status IS NULL`).run(book.id);
+        addedCount++;
+      }
+    }
+    return { collection: getCollection(collectionId), added_count: addedCount };
+  });
+}
+
+export async function refreshCollection(collectionId, { fetchImpl, olModule = ol } = {}) {
+  const row = db.prepare('SELECT * FROM collections WHERE id = ?').get(collectionId);
+  if (!row) throw new HttpError(404, 'Coleção não encontrada.');
+  if (!row.external_key) throw new HttpError(400, 'Esta coleção é manual e não possui vínculo externo para verificar novos volumes.');
+
+  const raw = await seriesApi.fetchRawSeriesByExternalKey(row.external_key, { forceRefresh: true, fetchImpl });
+  if (!raw) throw new HttpError(502, 'Não foi possível consultar novos volumes agora.');
+  const resolved = await seriesApi.resolveSeriesBooks(raw, {
+    seedBook: row.author ? { authors: [row.author] } : null,
+    olModule,
+    upsertFromOl,
+    getBookRow,
+    presentBook,
+    fetchImpl,
+  });
+  const added = [];
+  transaction(() => {
+    db.prepare(`UPDATE collections SET checked_at = datetime('now') WHERE id = ?`).run(collectionId);
+    let nextPos = db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS n FROM collection_items WHERE collection_id = ?').get(collectionId).n;
+    for (const book of resolved?.books || []) {
+      const exists = db.prepare('SELECT 1 FROM collection_items WHERE collection_id = ? AND book_id = ?').get(collectionId, book.id);
+      if (!exists) {
+        db.prepare('INSERT INTO collection_items (collection_id, book_id, position, volume_label) VALUES (?, ?, ?, ?)')
+          .run(collectionId, book.id, nextPos++, book.volume_label ?? null);
+        ensureShelf(book.id);
+        db.prepare(`UPDATE shelf SET status = COALESCE(status, 'want'), updated_at = datetime('now') WHERE book_id = ?`).run(book.id);
+        added.push(presentBook(getBookRow(book.id)));
+      }
+    }
+  });
+  return { collection: getCollection(collectionId), added };
+}
+
 // ---- Perfil, início, descoberta ----
 
 export function setFavorite(slot, bookId) {
@@ -710,15 +1057,32 @@ function goal() {
   return { year, target, done };
 }
 
+export function readingPace() {
+  const mpp = Number(getSetting('reading_min_per_page', DEFAULT_MINUTES_PER_PAGE));
+  const daily = Number(getSetting('reading_daily_minutes', DEFAULT_DAILY_MINUTES));
+  return {
+    minutes_per_page: Number.isFinite(mpp) && mpp >= 0.2 && mpp <= 30 ? mpp : DEFAULT_MINUTES_PER_PAGE,
+    daily_minutes: Number.isInteger(daily) && daily >= 5 && daily <= 720 ? daily : DEFAULT_DAILY_MINUTES,
+  };
+}
+
 export function profile() {
   const counts = db.prepare(`SELECT
       (SELECT COUNT(*) FROM (SELECT book_id FROM logs UNION SELECT book_id FROM shelf WHERE status = 'read')) AS books,
       (SELECT COUNT(*) FROM shelf WHERE status = 'want') AS want,
       (SELECT COUNT(*) FROM shelf WHERE status = 'reading') AS reading,
       (SELECT COUNT(*) FROM lists) AS lists,
+      (SELECT COUNT(*) FROM collections) AS collections,
       (SELECT COUNT(*) FROM quotes) AS quotes,
       (SELECT COALESCE(SUM(b.pages), 0) FROM logs l JOIN books b ON b.id = l.book_id) AS pages`).get();
-  return { name: getSetting('name', 'Leitor'), counts, favorites: favorites(), goal: goal(), demo: hasDemoData() };
+  return {
+    name: getSetting('name', 'Leitor'),
+    counts,
+    favorites: favorites(),
+    goal: goal(),
+    reading_pace: readingPace(),
+    demo: hasDemoData(),
+  };
 }
 
 export async function home() {
@@ -934,9 +1298,9 @@ export function exportAll() {
     app: 'orelha',
     books: q(`SELECT b.* FROM books b WHERE
       EXISTS (SELECT 1 FROM shelf s WHERE s.book_id = b.id) OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
-      OR EXISTS (SELECT 1 FROM list_items i WHERE i.book_id = b.id) OR EXISTS (SELECT 1 FROM quotes c WHERE c.book_id = b.id)
-      OR EXISTS (SELECT 1 FROM favorites f WHERE f.book_id = b.id) OR EXISTS (SELECT 1 FROM progress p WHERE p.book_id = b.id)
-      OR EXISTS (SELECT 1 FROM drops d WHERE d.book_id = b.id)`),
+      OR EXISTS (SELECT 1 FROM list_items i WHERE i.book_id = b.id) OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM quotes c WHERE c.book_id = b.id) OR EXISTS (SELECT 1 FROM favorites f WHERE f.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM progress p WHERE p.book_id = b.id) OR EXISTS (SELECT 1 FROM drops d WHERE d.book_id = b.id)`),
     shelf: q('SELECT * FROM shelf'),
     logs: q('SELECT * FROM logs'),
     drops: q('SELECT * FROM drops'),
@@ -944,6 +1308,8 @@ export function exportAll() {
     quotes: q('SELECT * FROM quotes'),
     lists: q('SELECT * FROM lists'),
     list_items: q('SELECT * FROM list_items'),
+    collections: q('SELECT * FROM collections'),
+    collection_items: q('SELECT * FROM collection_items'),
     favorites: q('SELECT * FROM favorites'),
   };
 }
@@ -957,16 +1323,17 @@ const csvCell = (v) => {
 };
 
 export function exportCsv() {
-  const rows = db.prepare(`SELECT b.title, b.authors, b.isbn, b.pages, b.year, l.rating, l.finished_on, l.started_on, l.reread, l.format, l.review, s.status, s.liked
+  const rows = db.prepare(`SELECT b.title, b.authors, b.isbn, b.pages, b.year, l.rating, l.finished_on, l.started_on, l.reread, l.format, l.review, s.status, s.liked, s.owned_formats
     FROM logs l JOIN books b ON b.id = l.book_id LEFT JOIN shelf s ON s.book_id = b.id
     UNION ALL
-    SELECT b.title, b.authors, b.isbn, b.pages, b.year, NULL, NULL, s.started_on, 0, NULL, NULL, s.status, s.liked
+    SELECT b.title, b.authors, b.isbn, b.pages, b.year, NULL, NULL, s.started_on, 0, NULL, NULL, s.status, s.liked, s.owned_formats
     FROM shelf s JOIN books b ON b.id = s.book_id
     WHERE s.status IS NOT NULL AND NOT EXISTS (SELECT 1 FROM logs l WHERE l.book_id = s.book_id)`).all();
-  const header = ['Título', 'Autores', 'ISBN', 'Páginas', 'Ano', 'Nota', 'Terminado em', 'Começado em', 'Releitura', 'Formato', 'Resenha', 'Status', 'Marcou'];
+  const header = ['Título', 'Autores', 'ISBN', 'Páginas', 'Ano', 'Nota', 'Terminado em', 'Começado em', 'Releitura', 'Formato', 'Resenha', 'Status', 'Marcou', 'Posse'];
   const lines = rows.map((r) => [
     r.title, JSON.parse(r.authors || '[]').join('; '), r.isbn, r.pages, r.year,
     r.rating ? r.rating / 2 : '', r.finished_on, r.started_on, r.reread ? 'sim' : '', r.format, r.review, r.status, r.liked ? 'sim' : '',
+    parseOwnedFormats(r.owned_formats).join('; '),
   ].map(csvCell).join(','));
   return [header.join(','), ...lines].join('\n');
 }
@@ -974,7 +1341,7 @@ export function exportCsv() {
 // ---- Dados de exemplo ----
 
 export function hasDemoData() {
-  return !!db.prepare(`SELECT 1 FROM logs WHERE demo = 1 UNION SELECT 1 FROM shelf WHERE demo = 1 UNION SELECT 1 FROM lists WHERE demo = 1 LIMIT 1`).get();
+  return !!db.prepare(`SELECT 1 FROM logs WHERE demo = 1 UNION SELECT 1 FROM shelf WHERE demo = 1 UNION SELECT 1 FROM lists WHERE demo = 1 UNION SELECT 1 FROM collections WHERE demo = 1 LIMIT 1`).get();
 }
 
 // Remove só o que foi semeado; o que o usuário registrou continua lá.
@@ -983,6 +1350,7 @@ export function clearDemoData() {
     db.exec(`
       DELETE FROM favorites WHERE demo = 1;
       DELETE FROM lists WHERE demo = 1;
+      DELETE FROM collections WHERE demo = 1;
       DELETE FROM quotes WHERE demo = 1;
       DELETE FROM progress WHERE demo = 1;
       DELETE FROM drops WHERE demo = 1;

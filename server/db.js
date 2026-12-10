@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS shelf (
   liked INTEGER NOT NULL DEFAULT 0,
   current_page INTEGER,
   started_on TEXT,
+  owned_formats TEXT NOT NULL DEFAULT '[]',
   demo INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -99,6 +100,27 @@ CREATE TABLE IF NOT EXISTS list_items (
   position INTEGER NOT NULL,
   PRIMARY KEY (list_id, book_id)
 );
+
+CREATE TABLE IF NOT EXISTS collections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  description TEXT,
+  source TEXT NOT NULL DEFAULT 'manual',
+  external_key TEXT UNIQUE,
+  author TEXT,
+  demo INTEGER NOT NULL DEFAULT 0,
+  checked_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS collection_items (
+  collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+  book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  volume_label TEXT,
+  PRIMARY KEY (collection_id, book_id)
+);
+CREATE INDEX IF NOT EXISTS collection_items_book ON collection_items(book_id);
 
 CREATE TABLE IF NOT EXISTS favorites (
   slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 1 AND 4),
@@ -159,6 +181,9 @@ if (dropCols.some((c) => (c.name === 'dropped_on' || c.name === 'created_at') &&
 
 // Migra eventuais datas gravadas em `shelf.dropped_on` com `created_at = NULL` (sem fabricar horário do evento).
 const shelfColumns = db.prepare('PRAGMA table_info(shelf)').all().map((c) => c.name);
+if (!shelfColumns.includes('owned_formats')) {
+  db.exec(`ALTER TABLE shelf ADD COLUMN owned_formats TEXT NOT NULL DEFAULT '[]'`);
+}
 if (shelfColumns.includes('dropped_on')) {
   db.exec(`INSERT INTO drops (book_id, dropped_on, demo, created_at)
     SELECT s.book_id, s.dropped_on, s.demo, NULL FROM shelf s
@@ -197,3 +222,30 @@ export function transaction(fn) {
     throw err;
   }
 }
+
+// Migração única: livros que estavam na lista "Em casa" ganham posse física automaticamente.
+export function migrateEmCasaOwnership({ force = false } = {}) {
+  if (!force && getSetting('migrated_em_casa_ownership')) return 0;
+  return transaction(() => {
+    const rows = db.prepare(`SELECT DISTINCT li.book_id FROM list_items li
+      JOIN lists l ON l.id = li.list_id
+      WHERE l.demo = 0 AND lower(trim(l.title)) = 'em casa'`).all();
+    let updated = 0;
+    for (const { book_id: bookId } of rows) {
+      db.prepare('INSERT INTO shelf (book_id) VALUES (?) ON CONFLICT(book_id) DO NOTHING').run(bookId);
+      const cur = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
+      let list = [];
+      try { list = JSON.parse(cur?.owned_formats || '[]'); } catch { list = []; }
+      if (!Array.isArray(list)) list = [];
+      if (!list.includes('physical')) {
+        list.unshift('physical');
+        db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(list), bookId);
+        updated++;
+      }
+    }
+    setSetting('migrated_em_casa_ownership', '1');
+    return updated;
+  });
+}
+
+migrateEmCasaOwnership();

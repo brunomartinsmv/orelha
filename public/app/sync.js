@@ -22,6 +22,7 @@ export function bookSnapshot(book) {
     liked: !!book.liked,
     current_page: book.current_page ?? null,
     started_on: book.started_on ?? null,
+    owned_formats: Array.isArray(book.owned_formats) ? [...book.owned_formats] : [],
     rating: book.rating ?? null,
     last_finished: book.last_finished ?? null,
     ...(Array.isArray(book.genres) ? { genres: [...book.genres] } : {}),
@@ -65,6 +66,7 @@ export function applyBookOp(book, op) {
     }
     if (op.payload.liked !== undefined) next.liked = !!op.payload.liked;
     if (op.payload.started_on !== undefined) next.started_on = op.payload.started_on;
+    if (op.payload.owned_formats !== undefined) next.owned_formats = [...op.payload.owned_formats];
     return withoutStaleEstimate(book, next, op.kind);
   }
   return book;
@@ -347,6 +349,7 @@ export function affectedPathsForOp(op) {
     '/shelf?status=all',
     '/shelf?status=want',
     '/profile',
+    '/collections',
     `/books/${encodeURIComponent(op.book_id)}`,
   ];
   if (op.kind === 'quote') paths.push('/quotes');
