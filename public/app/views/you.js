@@ -48,6 +48,7 @@ export function YouView() {
     <section class="section">
       <div class="menu">
         <a href="/numeros"><${Icon.chart} /> Números da leitura <span class="count"><${Icon.chevron} /></span></a>
+        <a href="/colecoes"><${Icon.collection} /> Coleções <span class="count">${counts.collections ?? 0}<${Icon.chevron} /></span></a>
         <a href="/listas"><${Icon.list} /> Listas <span class="count">${counts.lists}<${Icon.chevron} /></span></a>
         <a href="/trechos"><${Icon.quote} /> Trechos <span class="count">${counts.quotes}<${Icon.chevron} /></span></a>
       </div>

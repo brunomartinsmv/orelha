@@ -9,6 +9,9 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ### Adicionado
 
+- Posse por formato na estante (`Físico`, `E-book`, `PDF`, `Áudio`, com múltipla escolha e "Ainda não tenho" quando nenhum estiver marcado), migração automática dos livros da lista "Em casa" para posse física, filtros por posse em Estante (com suporte na fila offline e backup/importação CSV e JSON).
+- Coleções/séries de livros com descoberta automática via Wikidata e Open Library (com cache em SQLite), painel ao adicionar livro para escolher entre "Só este livro" ou "Livro + coleção" preservando livros já lidos ou em leitura, aba própria de Coleções dentro de Quero ler, visão detalhada em `/colecoes/:id` com edição manual, reordenação e verificação de novos volumes.
+- Previsão de leitura na fila de Quero ler (e nas coleções), com ritmo manual configurável (minutos por página e minutos por dia, padrão 2 min/pág. e 30 min/dia), recálculo dinâmico com os filtros de posse, ordenação por Mais curtos, Ano de lançamento e Tema, e alerta com preenchimento rápido para livros sem número de páginas cadastrado.
 - Calendário mensal no Diário, com capas de livros terminados e marcações nos dias com progresso registrado.
 - Histórico da leitura atual na página do livro e previsão de término na Home e no livro. O ritmo usa os registros dos 14 dias anteriores à última anotação. Quando há só um dia anotado nesse intervalo, aceita uma referência de até 28 dias. A previsão some após 14 dias sem novos registros.
 

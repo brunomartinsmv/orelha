@@ -23,8 +23,9 @@ function setOffline(value) {
 
 async function apiDetailed(path, { method = 'GET', body, raw, signal } = {}) {
   let res;
+  const isSlowUpstream = /\/(series|refresh)(\?|$)/.test(path);
   // Com o servidor fora do ar o Tailscale não recusa a conexão, ela só fica pendurada: precisa de prazo.
-  const deadline = AbortSignal.timeout(raw ? 120_000 : 25_000);
+  const deadline = AbortSignal.timeout(raw ? 120_000 : isSlowUpstream ? 60_000 : 25_000);
   try {
     res = await fetch(`/api${path}`, {
       method,
@@ -34,6 +35,9 @@ async function apiDetailed(path, { method = 'GET', body, raw, signal } = {}) {
     });
   } catch (err) {
     if (err.name === 'AbortError') throw err;
+    if (isSlowUpstream && err.name === 'TimeoutError') {
+      throw new Error('A consulta externa demorou demais. Tente de novo em instantes.');
+    }
     setOffline(true);
     throw new Error('Sem conexão com o servidor. Ele está ligado e o Tailscale conectado?');
   }
@@ -113,6 +117,13 @@ async function revalidateAffectedCaches(confirmedOps) {
     if (!dataKeys.length) return;
     const opened = await Promise.all(dataKeys.map((k) => caches.open(k)));
     const paths = new Set(confirmedOps.flatMap(affectedPathsForOp));
+    for (const cache of opened) {
+      const keys = await cache.keys();
+      for (const req of keys) {
+        const pathname = new URL(req.url).pathname;
+        if (/^\/api\/collections\/\d+$/.test(pathname)) paths.add(pathname.slice(4));
+      }
+    }
     await Promise.all([...paths].map(async (path) => {
       const reqUrl = `/api${path}`;
       const matched = await Promise.all(opened.map((cache) => cache.match(reqUrl)));
@@ -267,6 +278,20 @@ export function queueShelfStatus(book, status) {
     book,
     payload: { status, on_day: localDate() },
     expected: { status: book.status ?? null, current_page: book.current_page ?? null },
+    waitMs: fastWait(),
+  });
+}
+
+export function queueShelfUpdate(book, { status, owned_formats } = {}) {
+  backoffStep = 0;
+  const payload = { on_day: localDate() };
+  if (status !== undefined) payload.status = status;
+  if (owned_formats !== undefined) payload.owned_formats = owned_formats;
+  return sync.enqueue({
+    kind: 'shelf',
+    book,
+    payload,
+    expected: status !== undefined ? { status: book.status ?? null, current_page: book.current_page ?? null } : null,
     waitMs: fastWait(),
   });
 }
@@ -448,6 +473,20 @@ export const STATUS = {
   read: 'Lido',
   dropped: 'Abandonei',
 };
+
+export const OWNED_FORMATS = [
+  ['physical', 'Físico'],
+  ['ebook', 'E-book'],
+  ['pdf', 'PDF'],
+  ['audio', 'Áudio'],
+];
+
+export const OWNED_LABEL = Object.fromEntries(OWNED_FORMATS);
+
+export function ownedSummary(formats) {
+  if (!formats?.length) return 'Ainda não tenho';
+  return formats.map((f) => OWNED_LABEL[f] || f).join(' · ');
+}
 
 // ---------- Cor ----------
 

@@ -22,6 +22,7 @@ export function bookSnapshot(book) {
     liked: !!book.liked,
     current_page: book.current_page ?? null,
     started_on: book.started_on ?? null,
+    owned_formats: Array.isArray(book.owned_formats) ? [...book.owned_formats] : [],
     rating: book.rating ?? null,
     last_finished: book.last_finished ?? null,
     ...(Array.isArray(book.genres) ? { genres: [...book.genres] } : {}),
@@ -65,6 +66,7 @@ export function applyBookOp(book, op) {
     }
     if (op.payload.liked !== undefined) next.liked = !!op.payload.liked;
     if (op.payload.started_on !== undefined) next.started_on = op.payload.started_on;
+    if (op.payload.owned_formats !== undefined) next.owned_formats = [...op.payload.owned_formats];
     return withoutStaleEstimate(book, next, op.kind);
   }
   return book;
@@ -83,6 +85,9 @@ function parseApiPath(path) {
     const params = new URLSearchParams(search);
     return { route: 'shelf', status: params.get('status') || 'all', q: params.get('q') || '' };
   }
+  if (pathname === '/collections') return { route: 'collections' };
+  const colMatch = pathname.match(/^\/collections\/(\d+)$/);
+  if (colMatch) return { route: 'collection', collectionId: colMatch[1] };
   const bookMatch = pathname.match(/^\/books\/([^/]+)$/);
   if (bookMatch) return { route: 'book', bookId: decodeURIComponent(bookMatch[1]) };
   return null;
@@ -151,7 +156,33 @@ function matchesShelfQuery(book, q) {
 function shouldAppearOnShelf(book, statusFilter) {
   if (statusFilter && statusFilter !== 'all') return book.status === statusFilter;
   if (book.status !== null && book.status !== undefined) return true;
+  if (book.owned_formats?.length > 0) return true;
   return book.rating != null || book.last_finished != null;
+}
+
+function applyBookToCollection(col, bookId, updateFn) {
+  if (!col || !Array.isArray(col.books)) return col;
+  const idx = col.books.findIndex((b) => b.id === bookId);
+  if (idx < 0) return col;
+  const updated = updateFn(col.books[idx]);
+  if (!updated) return col;
+  const books = [...col.books];
+  books[idx] = {
+    ...col.books[idx],
+    ...updated,
+    position: col.books[idx].position,
+    volume_label: col.books[idx].volume_label,
+    volume_key: col.books[idx].volume_key,
+    has_log: col.books[idx].has_log,
+  };
+  let read = 0, reading = 0, want = 0, owned = 0;
+  for (const b of books) {
+    if (b.status === 'read' || b.has_log || b.last_finished) read++;
+    else if (b.status === 'reading') reading++;
+    else if (b.status === 'want') want++;
+    if (b.owned_formats?.length) owned++;
+  }
+  return { ...col, books, total: books.length, read, reading, want, owned };
 }
 
 function applyBookToShelf(list, bookId, statusFilter, q, updateFn) {
@@ -295,6 +326,14 @@ export function applyPendingToPath(path, data, items) {
           return base ? applyBookOp(base, op) : null;
         });
       }
+    } else if (parsed.route === 'collections') {
+      if ((op.kind === 'progress' || op.kind === 'shelf') && Array.isArray(next)) {
+        next = next.map((col) => applyBookToCollection(col, op.book_id, (cur) => applyBookOp(cur, op)));
+      }
+    } else if (parsed.route === 'collection') {
+      if (op.kind === 'progress' || op.kind === 'shelf') {
+        next = applyBookToCollection(next, op.book_id, (cur) => applyBookOp(cur, op));
+      }
     } else if (parsed.route === 'quotes') {
       if (op.kind === 'quote') {
         next = prependQuote(next, { ...pendingQuoteRow(op), book: op.book_snapshot });
@@ -331,6 +370,12 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
   if (parsed.route === 'shelf' && (op.kind === 'progress' || op.kind === 'shelf')) {
     return applyBookToShelf(data, op.book_id, parsed.status, parsed.q, (cur) => mergeConfirmedBook(cur || op.book_snapshot, result));
   }
+  if (parsed.route === 'collections' && (op.kind === 'progress' || op.kind === 'shelf') && Array.isArray(data)) {
+    return data.map((col) => applyBookToCollection(col, op.book_id, (cur) => mergeConfirmedBook(cur, result, op.kind)));
+  }
+  if (parsed.route === 'collection' && (op.kind === 'progress' || op.kind === 'shelf')) {
+    return applyBookToCollection(data, op.book_id, (cur) => mergeConfirmedBook(cur, result, op.kind));
+  }
   if (parsed.route === 'quotes' && op.kind === 'quote') {
     return prependQuote(data, { ...serverResult, book: op.book_snapshot || serverResult.book });
   }
@@ -347,6 +392,7 @@ export function affectedPathsForOp(op) {
     '/shelf?status=all',
     '/shelf?status=want',
     '/profile',
+    '/collections',
     `/books/${encodeURIComponent(op.book_id)}`,
   ];
   if (op.kind === 'quote') paths.push('/quotes');

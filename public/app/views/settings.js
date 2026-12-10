@@ -6,20 +6,42 @@ export function SettingsView() {
   const { data, error } = useFetch('/profile');
   const [name, setName] = useState('');
   const [goal, setGoal] = useState('');
+  const [minutesPerPage, setMinutesPerPage] = useState('2');
+  const [dailyMinutes, setDailyMinutes] = useState('30');
   const [importing, setImporting] = useState(false);
   const fileRef = useRef(null);
   const [theme, setThemeState] = useState(savedTheme);
   useEffect(() => onTheme(setThemeState), []);
 
   useEffect(() => {
-    if (data) { setName(data.name); setGoal(data.goal.target ?? ''); }
+    if (data) {
+      setName(data.name);
+      setGoal(data.goal.target ?? '');
+    }
   }, [data?.name, data?.goal?.target]);
+
+  useEffect(() => {
+    if (data?.reading_pace) {
+      setMinutesPerPage(String(data.reading_pace.minutes_per_page ?? 2));
+      setDailyMinutes(String(data.reading_pace.daily_minutes ?? 30));
+    }
+  }, [data?.reading_pace?.minutes_per_page, data?.reading_pace?.daily_minutes]);
 
   if (error && !data) return html`<main class="page"><${ErrorBox} error=${error} /></main>`;
 
   const save = (e) => {
     e.preventDefault();
     act(() => api('/settings', { method: 'PUT', body: { name, goal: goal === '' ? null : Number(goal) } }), 'Salvo.');
+  };
+  const savePace = (e) => {
+    e.preventDefault();
+    act(() => api('/settings', {
+      method: 'PUT',
+      body: {
+        minutes_per_page: minutesPerPage === '' ? null : Number(String(minutesPerPage).replace(',', '.')),
+        daily_minutes: dailyMinutes === '' ? null : Number(dailyMinutes),
+      },
+    }), 'Ritmo de leitura salvo.');
   };
 
   const importFile = async (e) => {
@@ -62,6 +84,22 @@ export function SettingsView() {
           <input class="input" type="number" inputmode="numeric" min="1" max="1000" placeholder="Sem meta" value=${goal} onInput=${(e) => setGoal(e.target.value)} />
         </label>
         <button class="btn primary" style="margin-top:14px">Salvar</button>
+      </form>
+
+      <form class="setting-block" onSubmit=${savePace}>
+        <h2>Ritmo de leitura</h2>
+        <p>Usado para estimar o prazo de leitura na fila de Quero ler e nas coleções.</p>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <label class="field">
+            <span>Minutos por página</span>
+            <input class="input" type="number" inputmode="decimal" step="0.1" min="0.2" max="30" value=${minutesPerPage} onInput=${(e) => setMinutesPerPage(e.target.value)} />
+          </label>
+          <label class="field">
+            <span>Minutos por dia</span>
+            <input class="input" type="number" inputmode="numeric" step="1" min="5" max="720" value=${dailyMinutes} onInput=${(e) => setDailyMinutes(e.target.value)} />
+          </label>
+        </div>
+        <button class="btn primary" style="margin-top:14px">Salvar ritmo</button>
       </form>
 
       <div class="setting-block">

@@ -1,6 +1,6 @@
 // O livro sai da estante: sobe da prateleira, gira para mostrar a capa e abre ao lado as suas anotações.
 import { html, useEffect, useLayoutEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { authorLine, coverUrl, formatDate, num, popOverlay, pushOverlay, ratingText, toneOf, onColor, useFetch } from './lib.js';
+import { authorLine, coverUrl, formatDate, num, ownedSummary, popOverlay, pushOverlay, ratingText, toneOf, onColor, useFetch } from './lib.js';
 import { Cover, Icon, Stars } from './ui.js';
 
 const PERSPECTIVE = 'perspective(1400px)';
@@ -157,7 +157,11 @@ function PeekPage({ book, data, error }) {
   const b = data?.book || book;
   const logs = data?.logs || [];
   const quotes = data?.quotes || [];
-  const meta = [b.year, b.pages ? `${num(b.pages)} páginas` : null].filter(Boolean).join(' · ');
+  const meta = [
+    b.year,
+    b.pages ? `${num(b.pages)} páginas` : (b.status === 'want' ? 'sem páginas' : null),
+    b.owned_formats?.length ? ownedSummary(b.owned_formats) : (b.status === 'want' ? 'ainda não tenho' : null),
+  ].filter(Boolean).join(' · ');
   return html`
     <h2 class="peek-title" id="peek-title">${b.title}</h2>
     <p class="peek-author">${authorLine(b)}</p>

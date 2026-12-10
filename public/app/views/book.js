@@ -1,7 +1,7 @@
-import { html, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, formatDate, navigate, num, queueShelfStatus, ratingText, toast, useBookTone, useFetch } from '../lib.js';
+import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
+import { act, api, authorLine, formatDate, navigate, num, OWNED_FORMATS, plural, queueShelfStatus, queueShelfUpdate, ratingText, toast, useBookTone, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, Stars } from '../ui.js';
-import { ListPickerSheet, LogSheet, ProgressSheet, QuoteSheet, GenrePicker } from '../sheets.js';
+import { AddBookSheet, ListPickerSheet, LogSheet, ProgressSheet, QuoteSheet, GenrePicker } from '../sheets.js';
 
 const FORMAT_LABEL = { paper: 'papel', ebook: 'e-book', audio: 'áudio' };
 
@@ -182,11 +182,49 @@ export function BookView({ id }) {
   return html`<${BookLoaded} data=${data} sheet=${sheet} setSheet=${setSheet} />`;
 }
 
+function SeriesBanner({ book, savedCollections, onAddCollection }) {
+  const { data: series } = useFetch(book.ol_key ? `/books/${encodeURIComponent(book.id)}/series?summary=1` : null);
+  const discovered = series?.discovered && (series.discovered.count >= 2 || series.discovered.books?.length >= 2)
+    ? series.discovered
+    : null;
+  const alreadySaved = !!discovered?.existing_collection_id
+    || (discovered?.external_key && (savedCollections || []).some((c) => c.external_key === discovered.external_key));
+  if (!savedCollections?.length && !discovered) return null;
+
+  const discoveredCount = discovered ? (discovered.count ?? discovered.books?.length ?? 0) : 0;
+  return html`<div class="book-series-block">
+    ${(savedCollections || []).map((c) => html`<a key=${c.id} class="series-pill" href=${`/colecoes/${c.id}`}>
+      <${Icon.collection} />
+      <span>
+        <strong>${c.title}</strong>
+        <small>${c.volume_label ? `Livro #${c.volume_label} · ` : ''}${c.read} de ${plural(c.total, 'livro lido', 'livros lidos')}</small>
+      </span>
+      <${Icon.chevron} />
+    </a>`)}
+    ${!alreadySaved && discovered && html`<button type="button" class="series-pill discover" onClick=${onAddCollection}>
+      <${Icon.collection} />
+      <span>
+        <strong>Série ${discovered.title}</strong>
+        <small>${plural(discoveredCount, 'livro', 'livros')} · adicionar coleção</small>
+      </span>
+      <${Icon.plus} />
+    </button>`}
+  </div>`;
+}
+
 function BookLoaded({ data, sheet, setSheet }) {
-  const { book, community, logs, progress, quotes, lists, favorite_slot: favoriteSlot } = data;
+  const { book, community, logs, progress, quotes, lists, collections = [], favorite_slot: favoriteSlot } = data;
   const tone = useBookTone(book);
   const [editLog, setEditLog] = useState(null);
   const [savingStatus, setSavingStatus] = useState(false);
+  const ownedKey = (book.owned_formats || []).join(',');
+  const [ownedLocal, setOwnedLocal] = useState(() => [...(book.owned_formats || [])]);
+  const ownedRef = useRef(ownedLocal);
+  useEffect(() => {
+    const next = [...(book.owned_formats || [])];
+    ownedRef.current = next;
+    setOwnedLocal(next);
+  }, [book.id, ownedKey]);
 
   const setStatus = async (status) => {
     if (status === 'read') { setSheet('log'); return; }
@@ -201,10 +239,28 @@ function BookLoaded({ data, sheet, setSheet }) {
       toast(res.error?.message || 'Não foi possível alterar o status.', 'err');
     }
   };
+  const toggleOwned = async (formatId) => {
+    const cur = new Set(ownedRef.current || []);
+    if (cur.has(formatId)) cur.delete(formatId);
+    else cur.add(formatId);
+    const next = OWNED_FORMATS.map(([f]) => f).filter((f) => cur.has(f));
+    ownedRef.current = next;
+    setOwnedLocal(next);
+    const res = await queueShelfUpdate(book, { owned_formats: next });
+    if (res.status === 'queued') {
+      toast('Posse salva na fila de sincronização.');
+    } else if (res.status === 'error' || res.status === 'conflict') {
+      const reverted = [...(book.owned_formats || [])];
+      ownedRef.current = reverted;
+      setOwnedLocal(reverted);
+      toast(res.error?.message || 'Não foi possível atualizar a posse.', 'err');
+    }
+  };
   const removeFavorite = () => act(() => api(`/favorites/${favoriteSlot}`, { method: 'PUT', body: { book_id: null } }), 'Saiu dos 4 favoritos.');
   const removeQuote = (q) => confirm('Apagar este trecho?') && act(() => api(`/quotes/${q.id}`, { method: 'DELETE' }));
 
   const pct = book.pages && book.current_page ? Math.round((book.current_page / book.pages) * 100) : 0;
+  const ownedSet = new Set(ownedLocal);
 
   return html`<main class="page flush-top" style=${{ '--tone': tone }}>
     <div class="book-hero">
@@ -216,17 +272,34 @@ function BookLoaded({ data, sheet, setSheet }) {
           ${book.subtitle && html`<p class="book-sub">${book.subtitle}</p>`}
           ${book.original_title && html`<p class="book-sub">${book.original_title}</p>`}
           <p class="book-author">${authorLine(book)}</p>
-          <p class="book-meta">${[book.year, book.pages ? `${num(book.pages)} páginas` : null, book.isbn ? `ISBN ${book.isbn}` : null].filter(Boolean).join(' · ')}</p>
+          <p class="book-meta">
+            ${[book.year, book.pages ? `${num(book.pages)} páginas` : null, book.isbn ? `ISBN ${book.isbn}` : null].filter(Boolean).join(' · ')}
+            ${!book.pages && html`${book.year || book.isbn ? ' · ' : ''}<button type="button" class="meta-alert-btn" onClick=${() => setSheet('edit')}><${Icon.alert} /> sem páginas</button>`}
+          </p>
           ${book.rating && html`<div class="my-rating"><${Stars} value=${book.rating} size=${20} /><span class="muted" style="font-size:14px">${ratingText(book.rating)}, sua nota</span></div>`}
 
           <div class="book-actions">
             <div class="action-row">
               <button class="btn primary" onClick=${() => setSheet('log')}>${logs.length ? 'Registrar releitura' : 'Registrar leitura'}</button>
+              <button class="ear-btn" onClick=${() => setSheet('add')} aria-label="Posse e coleção" title="Posse e coleção"><${Icon.collection} /></button>
               <button class="ear-btn" onClick=${() => setSheet('list')} aria-label="Adicionar à lista" title="Adicionar à lista"><${Icon.list} /></button>
             </div>
             <div class="status-row" role="group" aria-label="Status">
               ${STATUS_BUTTONS.map(([id, label, I]) => html`<button key=${id} class=${`status-btn ${book.status === id ? 'on' : ''}`} aria-pressed=${book.status === id} onClick=${() => setStatus(id)}><${I} />${label}</button>`)}
             </div>
+            <div class="book-owned">
+              <div class="book-owned-head">
+                <span>Posse</span>
+                <small>${ownedSet.size ? `${ownedSet.size === 1 ? '1 formato' : `${ownedSet.size} formatos`}` : 'Ainda não tenho'}</small>
+              </div>
+              <div class="genre-picker" role="group" aria-label="Formatos que você possui">
+                ${OWNED_FORMATS.map(([id, label]) => {
+                  const on = ownedSet.has(id);
+                  return html`<button key=${id} type="button" class=${`chip ${on ? 'on' : ''}`} aria-pressed=${on} onClick=${() => toggleOwned(id)}>${label}</button>`;
+                })}
+              </div>
+            </div>
+            <${SeriesBanner} book=${book} savedCollections=${collections} onAddCollection=${() => setSheet('add-collection')} />
             ${book.status === 'reading' && html`<div>
               <div class="progress"><i style=${{ width: `${pct}%` }}></i></div>
               <div class="progress-row">
@@ -303,6 +376,7 @@ function BookLoaded({ data, sheet, setSheet }) {
     ${sheet === 'list' && html`<${ListPickerSheet} book=${book} memberOf=${lists} onClose=${() => setSheet(null)} />`}
     ${sheet === 'edit' && html`<${EditSheet} book=${book} onClose=${() => setSheet(null)} />`}
     ${sheet === 'favorite' && html`<${FavoritePicker} book=${book} onClose=${() => setSheet(null)} />`}
+    ${(sheet === 'add' || sheet === 'add-collection') && html`<${AddBookSheet} book=${book} initialMode=${sheet === 'add-collection' ? 'collection' : 'book'} onClose=${() => setSheet(null)} />`}
   </main>`;
 }
 

@@ -30,6 +30,8 @@ test('substitui demonstração, preserva dados pessoais e importa sem inventar h
   assert.equal(result.books[0].book_id, 'demo');
   assert.equal(db.prepare("SELECT cover_id FROM books WHERE id = 'demo'").get().cover_id, 123);
   assert.equal(db.prepare("SELECT status FROM shelf WHERE book_id = 'demo'").get().status, 'read');
+  assert.equal(db.prepare("SELECT owned_formats FROM shelf WHERE book_id = 'demo'").get().owned_formats, '["physical"]');
+  assert.equal(db.prepare("SELECT owned_formats FROM shelf WHERE book_id = ?").get(result.books[1].book_id).owned_formats, '["physical"]');
   assert.deepEqual({ ...db.prepare("SELECT rating, review FROM logs WHERE book_id = 'personal'").get() }, { rating: 8, review: 'Minha resenha' });
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM logs WHERE book_id = 'demo'").get().n, 0);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM quotes').get().n, 1);

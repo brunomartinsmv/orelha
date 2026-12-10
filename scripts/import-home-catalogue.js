@@ -38,9 +38,17 @@ export function importHomeCatalogue(catalogue) {
           subjects = excluded.subjects, title_is_pt = 1, source = 'catalogue', user_edited = 1`)
         .run(id, item.title, JSON.stringify(item.authors), JSON.stringify([item.genre]));
       if (!personal) {
-        db.prepare(`INSERT INTO shelf (book_id, status, demo) VALUES (?, ?, 0)
-          ON CONFLICT(book_id) DO UPDATE SET status = excluded.status, demo = 0,
+        db.prepare(`INSERT INTO shelf (book_id, status, owned_formats, demo) VALUES (?, ?, '["physical"]', 0)
+          ON CONFLICT(book_id) DO UPDATE SET status = excluded.status, owned_formats = '["physical"]', demo = 0,
             liked = 0, current_page = NULL, started_on = NULL`).run(id, item.read ? 'read' : 'want');
+      } else {
+        let owned = [];
+        try { owned = JSON.parse(shelf.owned_formats || '[]'); } catch { owned = []; }
+        if (!Array.isArray(owned)) owned = [];
+        if (!owned.includes('physical')) {
+          owned.unshift('physical');
+          db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(owned), id);
+        }
       }
       db.prepare('INSERT INTO list_items (list_id, book_id, position) VALUES (?, ?, ?) ON CONFLICT DO NOTHING').run(atHome, id, position);
       if (item.filed) db.prepare('INSERT INTO list_items (list_id, book_id, position) VALUES (?, ?, ?) ON CONFLICT DO NOTHING').run(filed, id, position);
