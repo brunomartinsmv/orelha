@@ -1,4 +1,4 @@
-import { html, useRef, useState } from '/vendor/htm-preact.js';
+import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
 import { act, api, authorLine, formatDate, navigate, num, OWNED_FORMATS, plural, queueShelfStatus, queueShelfUpdate, ratingText, toast, useBookTone, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, Stars } from '../ui.js';
 import { AddBookSheet, ListPickerSheet, LogSheet, ProgressSheet, QuoteSheet, GenrePicker } from '../sheets.js';
@@ -183,11 +183,15 @@ export function BookView({ id }) {
 }
 
 function SeriesBanner({ book, savedCollections, onAddCollection }) {
-  const { data: series } = useFetch(book.ol_key ? `/books/${encodeURIComponent(book.id)}/series` : null);
-  const discovered = series?.discovered?.books?.length >= 2 ? series.discovered : null;
-  const alreadySaved = savedCollections?.length > 0 || !!discovered?.existing_collection_id;
+  const { data: series } = useFetch(book.ol_key ? `/books/${encodeURIComponent(book.id)}/series?summary=1` : null);
+  const discovered = series?.discovered && (series.discovered.count >= 2 || series.discovered.books?.length >= 2)
+    ? series.discovered
+    : null;
+  const alreadySaved = !!discovered?.existing_collection_id
+    || (discovered?.external_key && (savedCollections || []).some((c) => c.external_key === discovered.external_key));
   if (!savedCollections?.length && !discovered) return null;
 
+  const discoveredCount = discovered ? (discovered.count ?? discovered.books?.length ?? 0) : 0;
   return html`<div class="book-series-block">
     ${(savedCollections || []).map((c) => html`<a key=${c.id} class="series-pill" href=${`/colecoes/${c.id}`}>
       <${Icon.collection} />
@@ -201,7 +205,7 @@ function SeriesBanner({ book, savedCollections, onAddCollection }) {
       <${Icon.collection} />
       <span>
         <strong>Série ${discovered.title}</strong>
-        <small>${plural(discovered.books.length, 'livro', 'livros')} · adicionar coleção</small>
+        <small>${plural(discoveredCount, 'livro', 'livros')} · adicionar coleção</small>
       </span>
       <${Icon.plus} />
     </button>`}
@@ -213,6 +217,14 @@ function BookLoaded({ data, sheet, setSheet }) {
   const tone = useBookTone(book);
   const [editLog, setEditLog] = useState(null);
   const [savingStatus, setSavingStatus] = useState(false);
+  const ownedKey = (book.owned_formats || []).join(',');
+  const [ownedLocal, setOwnedLocal] = useState(() => [...(book.owned_formats || [])]);
+  const ownedRef = useRef(ownedLocal);
+  useEffect(() => {
+    const next = [...(book.owned_formats || [])];
+    ownedRef.current = next;
+    setOwnedLocal(next);
+  }, [book.id, ownedKey]);
 
   const setStatus = async (status) => {
     if (status === 'read') { setSheet('log'); return; }
@@ -228,14 +240,19 @@ function BookLoaded({ data, sheet, setSheet }) {
     }
   };
   const toggleOwned = async (formatId) => {
-    const cur = new Set(book.owned_formats || []);
+    const cur = new Set(ownedRef.current || []);
     if (cur.has(formatId)) cur.delete(formatId);
     else cur.add(formatId);
     const next = OWNED_FORMATS.map(([f]) => f).filter((f) => cur.has(f));
+    ownedRef.current = next;
+    setOwnedLocal(next);
     const res = await queueShelfUpdate(book, { owned_formats: next });
     if (res.status === 'queued') {
       toast('Posse salva na fila de sincronização.');
     } else if (res.status === 'error' || res.status === 'conflict') {
+      const reverted = [...(book.owned_formats || [])];
+      ownedRef.current = reverted;
+      setOwnedLocal(reverted);
       toast(res.error?.message || 'Não foi possível atualizar a posse.', 'err');
     }
   };
@@ -243,7 +260,7 @@ function BookLoaded({ data, sheet, setSheet }) {
   const removeQuote = (q) => confirm('Apagar este trecho?') && act(() => api(`/quotes/${q.id}`, { method: 'DELETE' }));
 
   const pct = book.pages && book.current_page ? Math.round((book.current_page / book.pages) * 100) : 0;
-  const ownedSet = new Set(book.owned_formats || []);
+  const ownedSet = new Set(ownedLocal);
 
   return html`<main class="page flush-top" style=${{ '--tone': tone }}>
     <div class="book-hero">

@@ -1,6 +1,6 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -430,4 +430,360 @@ test('projeção offline preserva e atualiza owned_formats na estante e na pági
 
   const page = syncMod.applyPendingToPath('/books/off1', { book, progress: [], quotes: [] }, [op]);
   assert.deepEqual(page.book.owned_formats, ['physical', 'pdf']);
+});
+
+// ---- Regressões da rodada 1 de revisão ----
+
+test('inputs de ritmo em sheets.js e settings.js aceitam o padrão 2 min/pág. e inteiros diários', () => {
+  for (const rel of ['public/app/sheets.js', 'public/app/views/settings.js']) {
+    const src = readFileSync(join(import.meta.dirname, '..', rel), 'utf8');
+    const mppMatch = src.match(/step="([^"]+)"\s+min="([^"]+)"\s+max="30"/);
+    assert.ok(mppMatch, `campo minutes_per_page encontrado em ${rel}`);
+    const step = Number(mppMatch[1]);
+    const min = Number(mppMatch[2]);
+    // Em HTML5, (val - min) / step precisa ser inteiro (tolerância de ponto flutuante).
+    for (const val of [0.2, 1, 1.5, 2, 2.5, 3]) {
+      const ratio = (val - min) / step;
+      assert.ok(Math.abs(ratio - Math.round(ratio)) < 1e-6, `${val} válido em ${rel} (min=${min}, step=${step})`);
+    }
+    const dailyMatch = src.match(/step="([^"]+)"\s+min="5"\s+max="720"/);
+    assert.ok(dailyMatch, `campo daily_minutes encontrado em ${rel}`);
+    assert.equal(Number(dailyMatch[1]), 1);
+  }
+});
+
+test('refreshCollection falha com 502 offline (sem usar cache antigo) e não traz volumes dispensados nem duplica provisórios', async () => {
+  let failNetwork = false;
+  let olAvailable = false;
+  let includeVol3 = true;
+
+  const mockFetch = async (url) => {
+    if (failNetwork) throw new Error('offline');
+    const s = String(url);
+    if (s.includes('query.wikidata.org/sparql')) {
+      const bindings = [
+        {
+          series: { value: 'http://www.wikidata.org/entity/Q777001' },
+          seriesLabel: { value: 'Série Refresh' },
+          item: { value: 'http://www.wikidata.org/entity/Q701' },
+          itemLabel: { value: 'Alfa' },
+          itemEn: { value: 'Alpha' },
+          ordinal: { value: '1' },
+          ol: { value: 'OL700001W' },
+          pubYear: { value: '2020' },
+          authorLabel: { value: 'Autor Refresh' },
+        },
+        {
+          series: { value: 'http://www.wikidata.org/entity/Q777001' },
+          seriesLabel: { value: 'Série Refresh' },
+          item: { value: 'http://www.wikidata.org/entity/Q702' },
+          itemLabel: { value: 'Beta' },
+          itemEn: { value: 'Beta' },
+          ordinal: { value: '2' },
+          ol: { value: 'OL700002W' },
+          pubYear: { value: '2021' },
+          authorLabel: { value: 'Autor Refresh' },
+        },
+      ];
+      if (includeVol3) {
+        bindings.push({
+          series: { value: 'http://www.wikidata.org/entity/Q777001' },
+          seriesLabel: { value: 'Série Refresh' },
+          item: { value: 'http://www.wikidata.org/entity/Q703' },
+          itemLabel: { value: 'Gama' },
+          itemEn: { value: 'Gamma' },
+          ordinal: { value: '3' },
+          ol: { value: 'OL700003W' },
+          pubYear: { value: '2022' },
+          authorLabel: { value: 'Autor Refresh' },
+        });
+      }
+      return new Response(JSON.stringify({ results: { bindings } }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const mockOl = {
+    fetchWorkDoc: async (key) => {
+      if (!olAvailable) return null;
+      return {
+        ol_key: key,
+        title: key === 'OL700003W' ? 'Gama' : key === 'OL700002W' ? 'Beta' : 'Alfa',
+        title_is_pt: 1,
+        original_title: null,
+        subtitle: null,
+        authors: ['Autor Refresh'],
+        year: 2022,
+        pages: 280,
+        isbn: null,
+        cover_id: 42,
+        subjects: [],
+      };
+    },
+    searchBooks: async () => [],
+  };
+
+  // 1) Descoberta inicial com Open Library fora do ar -> cria provisórios s_...
+  const raw = await seriesApi.fetchWikidataSeriesById('Q777001', { fetchImpl: mockFetch });
+  const resolved = await seriesApi.resolveSeriesBooks(raw, {
+    seedBook: { authors: ['Autor Refresh'] },
+    olModule: mockOl,
+    upsertFromOl: lib.upsertFromOl,
+    getBookRow: lib.getBookRow,
+    presentBook: lib.presentBook,
+    fetchImpl: mockFetch,
+  });
+  assert.equal(resolved.books.length, 3);
+  assert.ok(resolved.books[2].id.startsWith('s_'));
+
+  // Salva só Alfa e Gama, dispensando Beta (wd:Q702)
+  const col = lib.createCollection({
+    title: 'Série Refresh',
+    source: 'wikidata',
+    external_key: 'wd:Q777001',
+    author: 'Autor Refresh',
+    items: [
+      { book_id: resolved.books[0].id, volume_label: '1', volume_key: resolved.books[0].volume_key },
+      { book_id: resolved.books[2].id, volume_label: '3', volume_key: resolved.books[2].volume_key },
+    ],
+    dismissed_keys: [resolved.books[1].volume_key],
+  });
+  const checkedBefore = col.checked_at;
+
+  // 2) Rede cai no refresh: mesmo com cache no api_cache, deve retornar 502 e não atualizar checked_at
+  failNetwork = true;
+  await assert.rejects(
+    () => lib.refreshCollection(col.id, { fetchImpl: mockFetch, olModule: mockOl }),
+    (err) => err.status === 502,
+  );
+  assert.equal(db.prepare('SELECT checked_at FROM collections WHERE id = ?').get(col.id).checked_at, checkedBefore);
+
+  // 3) Rede e Open Library voltam: Beta continua dispensado e Gama (s_...) é promovido sem duplicar
+  failNetwork = false;
+  olAvailable = true;
+  const refreshed = await lib.refreshCollection(col.id, { fetchImpl: mockFetch, olModule: mockOl });
+  assert.equal(refreshed.added.length, 0);
+  assert.equal(refreshed.collection.total, 2);
+  const gama = refreshed.collection.books.find((b) => b.title === 'Gama');
+  assert.equal(gama.ol_key, 'OL700003W');
+  assert.equal(gama.pages, 280);
+
+  // 4) Remover Gama com X registra em dismissed_keys; novo refresh não traz Gama de volta
+  lib.removeCollectionItem(col.id, gama.id);
+  const refreshedAfterRemove = await lib.refreshCollection(col.id, { fetchImpl: mockFetch, olModule: mockOl });
+  assert.equal(refreshedAfterRemove.added.length, 0);
+  assert.equal(refreshedAfterRemove.collection.total, 1);
+});
+
+test('série reaproveita livro local sem ol_key, exige autor compatível, preserva título não latino e não polui busca', async () => {
+  // Livro local já lido sem ol_key (como importado de CSV ou "Em casa")
+  const localRead = await newBook('O Livro Local', { authors: 'Clara Escritora', pages: 310 });
+  await call('POST', `/books/${localRead.id}/logs`, { rating: 10, finished_on: '2025-01-10' });
+  await call('PUT', `/books/${localRead.id}/shelf`, { owned_formats: ['physical'] });
+
+  // Título não latino não pode virar string vazia no foldTitle
+  assert.ok(seriesApi.foldTitle('進撃の巨人').length > 0);
+
+  const raw = {
+    title: 'Saga Local',
+    source: 'wikidata',
+    external_key: 'wd:Q888001',
+    author: 'Clara Escritora',
+    items: [
+      { itemId: 'Q801', title: 'O Livro Local', enTitle: 'The Local Book', ordinal: '1', olKey: 'OL800001W', year: 2018, authors: ['Clara Escritora'], volumeKey: 'wd:Q801' },
+      { itemId: 'Q802', title: 'Homônimo', enTitle: 'Homonym', ordinal: '2', olKey: null, year: 2019, authors: ['Clara Escritora'], volumeKey: 'wd:Q802' },
+      { itemId: 'Q803', title: '進撃の巨人', enTitle: null, ordinal: '3', olKey: null, year: 2020, authors: ['Clara Escritora'], volumeKey: 'wd:Q803' },
+    ],
+  };
+
+  const resolved = await seriesApi.resolveSeriesBooks(raw, {
+    seedBook: { authors: ['Clara Escritora'] },
+    olModule: {
+      fetchWorkDoc: async () => null,
+      // Devolve um livro de OUTRO autor com o mesmo título: precisa ser rejeitado!
+      searchBooks: async () => [{
+        ol_key: 'OL999999W', title: 'Homônimo', title_is_pt: 1, original_title: 'Homonym',
+        subtitle: null, authors: ['Outro Autor Qualquer'], year: 1999, pages: 120, isbn: null, cover_id: null, subjects: [],
+      }],
+    },
+    upsertFromOl: lib.upsertFromOl,
+    getBookRow: lib.getBookRow,
+    presentBook: lib.presentBook,
+  });
+
+  assert.equal(resolved.books.length, 3);
+  // Volume 1 reaproveitou o livro local lido sem criar duplicata!
+  assert.equal(resolved.books[0].id, localRead.id);
+  assert.equal(resolved.books[0].status, 'read');
+  assert.deepEqual(resolved.books[0].owned_formats, ['physical']);
+  // Volume 2 rejeitou o homônimo de outro autor
+  assert.notEqual(resolved.books[1].ol_key, 'OL999999W');
+  // Volume 3 não latino foi preservado
+  assert.equal(resolved.books[2].title, '進撃の巨人');
+
+  // Provisórios sem vínculo com estante/lista/coleção não vazam na busca local
+  const leaked = db.prepare(`SELECT b.id FROM books b LEFT JOIN shelf s ON s.book_id = b.id
+    WHERE b.source != 'openlibrary' AND b.title LIKE ?
+      AND (s.status IS NOT NULL OR s.owned_formats != '[]'
+        OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
+        OR EXISTS (SELECT 1 FROM list_items li WHERE li.book_id = b.id)
+        OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.book_id = b.id))`).all('%Homônimo%');
+  assert.equal(leaked.length, 0);
+});
+
+test('série longa (>100 volumes) preserva a semente, modo summary não grava livros e createCollection inclui primary_book_id', async () => {
+  const seed = await newBook('Semente Longa', { authors: 'Terry Teste' });
+  const other = await newBook('Outro Volume', { authors: 'Terry Teste' });
+
+  // Cria coleção omitindo primary_book_id de items -> deve incluí-lo automaticamente
+  const col = lib.createCollection({
+    title: 'Série Com Semente',
+    items: [{ book_id: other.id, volume_label: '1' }],
+    apply_shelf: { primary_book_id: seed.id, status: 'want' },
+  });
+  assert.ok(col.books.some((b) => b.id === seed.id), 'primary_book_id incluído em collection_items');
+
+  // Série com 105 volumes no Wikidata mantém o volume semente (#105) dentro do recorte
+  const bindings = Array.from({ length: 105 }, (_, i) => ({
+    series: { value: 'http://www.wikidata.org/entity/Q555999' },
+    seriesLabel: { value: 'Série Gigante' },
+    item: { value: `http://www.wikidata.org/entity/Q55${String(i + 1).padStart(4, '0')}` },
+    itemLabel: { value: `Vol ${i + 1}` },
+    itemEn: { value: `Vol ${i + 1}` },
+    ordinal: { value: String(i + 1) },
+    ol: { value: `OL55${String(i + 1).padStart(4, '0')}W` },
+    pubYear: { value: String(1980 + i) },
+    authorLabel: { value: 'Terry Teste' },
+  }));
+  const seedOlKey = 'OL550105W';
+  const mockFetch = async (url) => (String(url).includes('query.wikidata.org')
+    ? new Response(JSON.stringify({ results: { bindings } }), { status: 200 })
+    : new Response('{}', { status: 404 }));
+
+  const raw = await seriesApi.discoverRawSeriesForBook({ ol_key: seedOlKey }, { fetchImpl: mockFetch });
+  assert.equal(raw.truncated, true);
+  assert.equal(raw.total_in_series, 105);
+  assert.ok(raw.items.some((i) => i.olKey === seedOlKey), 'semente preservada no corte');
+
+  // Modo summary=true em bookSeries não grava nenhum volume provisório no banco
+  lib.upsertFromOl({
+    ol_key: seedOlKey, title: 'Vol 105', title_is_pt: 1, original_title: null,
+    subtitle: null, authors: ['Terry Teste'], year: 2084, pages: 300, isbn: null, cover_id: null, subjects: [],
+  });
+  db.prepare(`UPDATE books SET details_at = datetime('now') WHERE id = ?`).run(seedOlKey);
+  const countBefore = db.prepare('SELECT COUNT(*) AS n FROM books').get().n;
+  const summary = await lib.bookSeries(seedOlKey, { summary: true, fetchImpl: mockFetch });
+  assert.equal(summary.discovered.count, 105);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM books').get().n, countBefore);
+});
+
+test('backup antigo sem owned_formats migra lista Em casa, CSV inclui só-posse e restauração respeita external_key', async () => {
+  // 1) CSV inclui livro apenas com posse (status null)
+  const ownedOnly = await newBook('Só Posse CSV', { owned_formats: ['physical'] });
+  const csv = (await call('GET', '/export.csv')).text;
+  assert.ok(csv.includes('Só Posse CSV'), 'CSV inclui livro com posse sem status');
+  assert.ok((await call('GET', '/shelf?status=all')).json.some((b) => b.id === ownedOnly.id), 'shelf?status=all inclui livro só com posse');
+
+  // 2) Backup JSON antigo (sem campo owned_formats em shelf) com lista "Em casa"
+  const oldBackup = {
+    app: 'orelha',
+    books: [{ id: 'old_em_casa', title: 'Livro Antigo Em Casa', authors: '["Autor Antigo"]' }],
+    shelf: [{ book_id: 'old_em_casa', status: 'want', liked: 0 }],
+    lists: [{ id: 901, title: 'Em casa', description: 'Planilha', ranked: 0, demo: 0 }],
+    list_items: [{ list_id: 901, book_id: 'old_em_casa', position: 0 }],
+  };
+  importData(JSON.stringify(oldBackup));
+  assert.deepEqual((await call('GET', '/books/old_em_casa')).json.book.owned_formats, ['physical']);
+
+  // 3) Duas coleções homônimas com external_key diferentes não se fundem na restauração
+  const x = await newBook('Livro Col A');
+  const y = await newBook('Livro Col B');
+  const colBackup = {
+    app: 'orelha',
+    books: [
+      { id: x.id, title: x.title, authors: JSON.stringify(x.authors) },
+      { id: y.id, title: y.title, authors: JSON.stringify(y.authors) },
+    ],
+    collections: [
+      { id: 501, title: 'Mesmo Nome', author: 'Autora Teste', source: 'wikidata', external_key: 'wd:Q10001', dismissed_keys: '["wd:Q999"]' },
+      { id: 502, title: 'Mesmo Nome', author: 'Autora Teste', source: 'wikidata', external_key: 'wd:Q10002', dismissed_keys: '[]' },
+    ],
+    collection_items: [
+      { collection_id: 501, book_id: x.id, position: 0, volume_label: '1', volume_key: 'wd:Q11' },
+      { collection_id: 502, book_id: y.id, position: 0, volume_label: '1', volume_key: 'wd:Q22' },
+    ],
+  };
+  importData(JSON.stringify(colBackup));
+  const cols = (await call('GET', '/collections')).json.filter((c) => c.title === 'Mesmo Nome');
+  assert.equal(cols.length, 2);
+  assert.deepEqual(cols.find((c) => c.external_key === 'wd:Q10001').dismissed_keys, ['wd:Q999']);
+});
+
+test('preencher apenas páginas não trava user_edited e coleção preserva abandonados e livros com log', async () => {
+  lib.upsertFromOl({
+    ol_key: 'OL444111W', title: 'Sem Páginas OL', title_is_pt: 1, original_title: null,
+    subtitle: null, authors: ['Autora'], year: 2020, pages: null, isbn: null, cover_id: null, subjects: [],
+  });
+  await call('PATCH', '/books/OL444111W', { pages: 240 });
+  const row = db.prepare('SELECT pages, user_edited FROM books WHERE id = ?').get('OL444111W');
+  assert.equal(row.pages, 240);
+  assert.equal(row.user_edited, 0);
+
+  const droppedBook = await newBook('Abandonado Na Série');
+  await call('PUT', `/books/${droppedBook.id}/shelf`, { status: 'dropped' });
+  const loggedNoStatus = await newBook('Com Log Sem Status');
+  await call('POST', `/books/${loggedNoStatus.id}/logs`, { rating: 8 });
+  db.prepare('UPDATE shelf SET status = NULL WHERE book_id = ?').run(loggedNoStatus.id);
+  const seed = await newBook('Semente Série');
+
+  const col = lib.createCollection({
+    title: 'Preserva Estados',
+    items: [seed.id, droppedBook.id, loggedNoStatus.id],
+    apply_shelf: { primary_book_id: seed.id, status: 'want' },
+  });
+  const byId = new Map(col.books.map((b) => [b.id, b]));
+  assert.equal(byId.get(droppedBook.id).status, 'dropped');
+  assert.equal(byId.get(loggedNoStatus.id).status, null);
+  assert.equal(col.read, 1);
+
+  const wantMissing = lib.addMissingCollectionBooksToWant(col.id);
+  assert.equal(wantMissing.added_count, 0);
+});
+
+test('projeção offline e confirmação atualizam /collections e /collections/:id', () => {
+  const col = {
+    id: 7,
+    title: 'Coleção Offline',
+    total: 2,
+    read: 1,
+    reading: 0,
+    want: 0,
+    owned: 0,
+    books: [
+      { id: 'c1', title: 'Vol 1', status: 'read', has_log: true, owned_formats: [], position: 0, volume_label: '1' },
+      { id: 'c2', title: 'Vol 2', status: null, has_log: false, owned_formats: [], position: 1, volume_label: '2' },
+    ],
+  };
+  const op = {
+    op_id: 'op-col-1',
+    kind: 'shelf',
+    book_id: 'c2',
+    book_snapshot: syncMod.bookSnapshot(col.books[1]),
+    payload: { status: 'want', owned_formats: ['physical'] },
+  };
+  const projectedList = syncMod.applyPendingToPath('/collections', [col], [op]);
+  assert.equal(projectedList[0].want, 1);
+  assert.equal(projectedList[0].owned, 1);
+  assert.equal(projectedList[0].books[1].status, 'want');
+  assert.deepEqual(projectedList[0].books[1].owned_formats, ['physical']);
+
+  const projectedDetail = syncMod.applyPendingToPath('/collections/7', col, [op]);
+  assert.equal(projectedDetail.want, 1);
+  assert.equal(projectedDetail.books[1].status, 'want');
+
+  const confirmed = syncMod.patchDataWithConfirmed('/collections/7', col, op, {
+    ...col.books[1], status: 'want', owned_formats: ['physical'],
+  });
+  assert.equal(confirmed.want, 1);
+  assert.equal(confirmed.owned, 1);
 });

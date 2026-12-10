@@ -660,9 +660,11 @@ export function importOrelhaJson(data) {
     }
 
     const hasDrops = Array.isArray(data.drops);
+    const rawShelf = Array.isArray(data.shelf) ? data.shelf : [];
+    const backupHasOwnedFormats = rawShelf.some((s) => s && typeof s === 'object' && Object.prototype.hasOwnProperty.call(s, 'owned_formats'));
     const shelfFallbackDrops = [];
     const shelfLegacyDropped = [];
-    for (const s of Array.isArray(data.shelf) ? data.shelf : []) {
+    for (const s of rawShelf) {
       const bookId = bookIdMap.get(safeBookId(s?.book_id));
       if (!bookId) { result.skipped++; continue; }
       const status = VALID_STATUS.has(s.status) ? s.status : null;
@@ -910,6 +912,16 @@ export function importOrelhaJson(data) {
       nextPosByList.set(listId, maxPos + 1);
     }
 
+    const emCasaListIds = new Set();
+    for (const l of rawLists) {
+      const title = l?.title ? String(l.title).trim().slice(0, 120) : '';
+      if (!title) continue;
+      if (!l.demo && title.toLowerCase() === 'em casa') {
+        const mapped = listIdMap.get(listKey(l.id));
+        if (mapped) emCasaListIds.add(mapped);
+      }
+    }
+    const emCasaImportedBookIds = new Set();
     const rawItems = Array.isArray(data.list_items) ? [...data.list_items] : [];
     rawItems.sort((a, b) => (safeInt(a?.position) ?? 0) - (safeInt(b?.position) ?? 0));
     for (const item of rawItems) {
@@ -917,6 +929,7 @@ export function importOrelhaJson(data) {
       const listId = srcList !== null ? listIdMap.get(srcList) : null;
       const bookId = bookIdMap.get(safeBookId(item?.book_id));
       if (!listId || !bookId) { result.skipped++; continue; }
+      if (emCasaListIds.has(listId)) emCasaImportedBookIds.add(bookId);
       let pos = safeInt(item.position) ?? 0;
       if (mergedListIds.has(listId)) {
         const exists = db.prepare('SELECT 1 FROM list_items WHERE list_id = ? AND book_id = ?').get(listId, bookId);
@@ -926,6 +939,19 @@ export function importOrelhaJson(data) {
       }
       db.prepare('INSERT INTO list_items (list_id, book_id, position) VALUES (?, ?, ?) ON CONFLICT DO NOTHING')
         .run(listId, bookId, pos);
+    }
+
+    // Backups antigos (sem a coluna `owned_formats` em `shelf`): aplica posse física aos livros importados na lista "Em casa".
+    if (!backupHasOwnedFormats && emCasaImportedBookIds.size > 0) {
+      for (const bookId of emCasaImportedBookIds) {
+        db.prepare('INSERT INTO shelf (book_id) VALUES (?) ON CONFLICT(book_id) DO NOTHING').run(bookId);
+        const cur = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
+        const owned = parseOwnedFormats(cur?.owned_formats);
+        if (!owned.includes('physical')) {
+          const next = OWNED_FORMATS.filter((f) => f === 'physical' || owned.includes(f));
+          db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(next), bookId);
+        }
+      }
     }
 
     for (const f of Array.isArray(data.favorites) ? data.favorites : []) {
@@ -941,37 +967,59 @@ export function importOrelhaJson(data) {
     }
 
     const preexistingCollections = db.prepare('SELECT * FROM collections').all();
+    const rawCollections = Array.isArray(data.collections) ? data.collections : [];
+    const backupExternalKeys = new Set(
+      rawCollections
+        .map((c) => (typeof c?.external_key === 'string' && c.external_key.trim() ? c.external_key.trim().slice(0, 80) : null))
+        .filter(Boolean),
+    );
     const usedColIds = new Set();
     const colIdMap = new Map();
     const mergedColIds = new Set();
-    for (const c of Array.isArray(data.collections) ? data.collections : []) {
+    for (const c of rawCollections) {
       const title = c?.title ? String(c.title).trim().slice(0, 120) : '';
       if (!title) { result.skipped++; continue; }
       const desc = c.description ? String(c.description).trim().slice(0, 1000) : null;
       const author = c.author ? String(c.author).trim().slice(0, 120) : null;
       const source = ['manual', 'wikidata', 'openlibrary'].includes(c.source) ? c.source : 'manual';
       const externalKey = typeof c.external_key === 'string' && c.external_key.trim() ? c.external_key.trim().slice(0, 80) : null;
+      const dismissedKeys = parseJsonArray(c.dismissed_keys, { maxItem: 120 });
       const demo = c.demo ? 1 : 0;
       const checkedAt = safeTimestamp(c.checked_at);
       const createdAt = safeTimestamp(c.created_at);
       const srcKey = listKey(c.id);
       const srcInt = safeInt(c.id, { min: 1 });
 
-      let match = (externalKey && preexistingCollections.find((x) => !usedColIds.has(x.id) && x.external_key === externalKey))
-        || preexistingCollections.find((x) => !usedColIds.has(x.id) && x.title.toLowerCase() === title.toLowerCase() && (x.author ?? null) === author)
-        || null;
+      let match = (externalKey && preexistingCollections.find((x) => !usedColIds.has(x.id) && x.external_key === externalKey)) || null;
+      if (!match) {
+        match = preexistingCollections.find((x) => {
+          if (usedColIds.has(x.id)) return false;
+          // Não funde coleções com external_key diferentes, nem rouba uma coleção vinculada reservada no backup.
+          if (externalKey && x.external_key && x.external_key !== externalKey) return false;
+          if (!externalKey && x.external_key && backupExternalKeys.has(x.external_key)) return false;
+          return x.title.toLowerCase() === title.toLowerCase() && (x.author ?? null) === author;
+        }) || null;
+      }
       if (match) {
         usedColIds.add(match.id);
         mergedColIds.add(match.id);
+        const curDismissed = parseJsonArray(match.dismissed_keys, { maxItem: 120 });
+        const mergedDismissed = [...new Set([...curDismissed, ...dismissedKeys])];
+        const canAdoptExtKey = externalKey && !match.external_key && !db.prepare('SELECT 1 FROM collections WHERE external_key = ?').get(externalKey);
+        db.prepare(`UPDATE collections SET
+            external_key = COALESCE(external_key, ?),
+            source = CASE WHEN ? THEN ? ELSE source END,
+            dismissed_keys = ?
+          WHERE id = ?`).run(canAdoptExtKey ? externalKey : null, canAdoptExtKey ? 1 : 0, source, JSON.stringify(mergedDismissed), match.id);
         if (srcKey !== null) colIdMap.set(srcKey, match.id);
       } else {
         const idFree = srcInt && !db.prepare('SELECT 1 FROM collections WHERE id = ?').get(srcInt);
         const safeExt = externalKey && !db.prepare('SELECT 1 FROM collections WHERE external_key = ?').get(externalKey) ? externalKey : null;
         const { lastInsertRowid } = idFree
-          ? db.prepare(`INSERT INTO collections (id, title, description, source, external_key, author, demo, checked_at, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`).run(srcInt, title, desc, source, safeExt, author, demo, checkedAt, createdAt)
-          : db.prepare(`INSERT INTO collections (title, description, source, external_key, author, demo, checked_at, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`).run(title, desc, source, safeExt, author, demo, checkedAt, createdAt);
+          ? db.prepare(`INSERT INTO collections (id, title, description, source, external_key, author, dismissed_keys, demo, checked_at, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`).run(srcInt, title, desc, source, safeExt, author, JSON.stringify(dismissedKeys), demo, checkedAt, createdAt)
+          : db.prepare(`INSERT INTO collections (title, description, source, external_key, author, dismissed_keys, demo, checked_at, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`).run(title, desc, source, safeExt, author, JSON.stringify(dismissedKeys), demo, checkedAt, createdAt);
         const newId = Number(lastInsertRowid);
         usedColIds.add(newId);
         if (srcKey !== null) colIdMap.set(srcKey, newId);
@@ -991,15 +1039,21 @@ export function importOrelhaJson(data) {
       const bookId = bookIdMap.get(safeBookId(item?.book_id));
       if (!colId || !bookId) { result.skipped++; continue; }
       const volLabel = item.volume_label ? String(item.volume_label).trim().slice(0, 24) : null;
+      const volKey = item.volume_key ? String(item.volume_key).trim().slice(0, 120) : null;
       let pos = safeInt(item.position) ?? 0;
       if (mergedColIds.has(colId)) {
         const exists = db.prepare('SELECT 1 FROM collection_items WHERE collection_id = ? AND book_id = ?').get(colId, bookId);
-        if (exists) continue;
+        if (exists) {
+          if (volKey) {
+            db.prepare('UPDATE collection_items SET volume_key = COALESCE(volume_key, ?) WHERE collection_id = ? AND book_id = ?').run(volKey, colId, bookId);
+          }
+          continue;
+        }
         pos = nextPosByCol.get(colId);
         nextPosByCol.set(colId, pos + 1);
       }
-      db.prepare('INSERT INTO collection_items (collection_id, book_id, position, volume_label) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING')
-        .run(colId, bookId, pos, volLabel);
+      db.prepare('INSERT INTO collection_items (collection_id, book_id, position, volume_label, volume_key) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING')
+        .run(colId, bookId, pos, volLabel, volKey);
     }
   });
 

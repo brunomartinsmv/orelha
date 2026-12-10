@@ -10,7 +10,7 @@ import { CollectionsPanel } from './collections.js';
 
 // O que está sendo lido mora no Início; Abandonei aparece quando houver livros nessa gaveta.
 const BASE_FILTERS = [['read', 'Lidos'], ['want', 'Quero ler']];
-const VALID_FILTERS = new Set(['read', 'want', 'dropped']);
+const VALID_FILTERS = new Set(['read', 'want', 'dropped', 'unassigned']);
 const OWNERSHIP_FILTERS = [
   ['all', 'Todos'],
   ['owned', 'Tenho'],
@@ -156,7 +156,7 @@ function CoverGrid({ books, onOpen, isQueue = false }) {
   </div>`;
 }
 
-function ForecastCard({ books, pace, scopeLabel, onEditPace, onFixPages }) {
+function ForecastCard({ books, pace, paceReady, scopeLabel, onEditPace, onFixPages }) {
   const forecast = useMemo(
     () => computeForecast(books, { minutesPerPage: pace?.minutes_per_page, dailyMinutes: pace?.daily_minutes }),
     [books, pace?.minutes_per_page, pace?.daily_minutes],
@@ -177,7 +177,7 @@ function ForecastCard({ books, pace, scopeLabel, onEditPace, onFixPages }) {
           : html`<h2 class="forecast-title">Faltam páginas para calcular</h2>
               <p class="forecast-sub">Preencha o número de páginas dos livros abaixo para estimar o prazo.</p>`}
       </div>
-      <button type="button" class="btn small forecast-pace-btn" onClick=${onEditPace} title="Ajustar ritmo de leitura">
+      <button type="button" class="btn small forecast-pace-btn" disabled=${!paceReady} onClick=${onEditPace} title="Ajustar ritmo de leitura">
         <${Icon.sliders} /> <span>${paceSummary}</span>
       </button>
     </div>
@@ -232,7 +232,7 @@ export function ShelfView({ search, focus }) {
     const f = search.get('f');
     if (VALID_FILTERS.has(f)) setFilter(f);
     else if (!f) setFilter('read');
-    if (search.get('aba') === 'colecoes') setWantTab('collections');
+    setWantTab(search.get('aba') === 'colecoes' ? 'collections' : 'books');
   }, [searchKey]);
 
   // "Quero ler" é uma fila, não uma estante: abre em capas, das mais recentes, e sem diário.
@@ -240,7 +240,9 @@ export function ShelfView({ search, focus }) {
   const showCollections = isQueue && wantTab === 'collections';
   const prefKey = (name) => `orelha.${name}${filter === 'read' ? '' : `.${filter}`}`;
   const [prefs, setPrefs] = useState(0);
-  const sort = readPref(prefKey('shelfSort'), filter === 'read' ? 'rating' : 'recent');
+  const defaultSort = filter === 'read' ? 'rating' : 'recent';
+  const savedSort = readPref(prefKey('shelfSort'), defaultSort);
+  const sort = SORTS[savedSort] && !(isQueue && savedSort === 'rating') ? savedSort : defaultSort;
   const view = readPref(prefKey('view'), isQueue ? 'covers' : 'spines');
   const [peek, setPeek] = useState(null);
   const { data: allBooks, error } = useFetch('/shelf?status=all');
@@ -254,20 +256,26 @@ export function ShelfView({ search, focus }) {
   );
 
   const counts = useMemo(() => {
-    const c = { read: 0, want: 0, dropped: 0 };
-    for (const b of allBooks || []) if (c[b.status] !== undefined) c[b.status]++;
+    const c = { read: 0, want: 0, dropped: 0, unassigned: 0 };
+    for (const b of allBooks || []) {
+      if (c[b.status] !== undefined) c[b.status]++;
+      else if (!b.status && b.owned_formats?.length > 0) c.unassigned++;
+    }
     return c;
   }, [allBooks]);
 
-  const filters = useMemo(
-    () => (counts.dropped > 0 || filter === 'dropped' ? [...BASE_FILTERS, ['dropped', 'Abandonei']] : BASE_FILTERS),
-    [counts.dropped, filter],
-  );
+  const filters = useMemo(() => {
+    const list = [...BASE_FILTERS];
+    if (counts.dropped > 0 || filter === 'dropped') list.push(['dropped', 'Abandonei']);
+    if (counts.unassigned > 0 || filter === 'unassigned') list.push(['unassigned', 'Sem status']);
+    return list;
+  }, [counts.dropped, counts.unassigned, filter]);
 
-  const tabBooks = useMemo(
-    () => (allBooks ? allBooks.filter((b) => b.status === filter) : []),
-    [allBooks, filter],
-  );
+  const tabBooks = useMemo(() => {
+    if (!allBooks) return [];
+    if (filter === 'unassigned') return allBooks.filter((b) => !b.status && b.owned_formats?.length > 0);
+    return allBooks.filter((b) => b.status === filter);
+  }, [allBooks, filter]);
 
   const ownedCounts = useMemo(() => {
     const c = { all: tabBooks.length, owned: 0, physical: 0, ebook: 0, pdf: 0, audio: 0, unowned: 0 };
@@ -383,19 +391,22 @@ export function ShelfView({ search, focus }) {
         ${isQueue && books.length > 0 && html`<${ForecastCard}
           books=${books}
           pace=${profile?.reading_pace}
+          paceReady=${!!profile?.reading_pace}
           scopeLabel=${forecastScope}
           onEditPace=${() => setPaceOpen(true)}
           onFixPages=${(missing) => setMissingOpen(missing)} />`}
 
         ${error && !allBooks && html`<div style="margin-top:20px"><${ErrorBox} error=${error} /></div>`}
         ${allBooks && !tabBooks.length && html`<div class="empty" style="margin-top:22px">
-          <h3>${filter === 'want' ? 'Nada na fila' : filter === 'dropped' ? 'Nenhum livro abandonado' : 'Prateleira vazia'}</h3>
+          <h3>${filter === 'want' ? 'Nada na fila' : filter === 'dropped' ? 'Nenhum livro abandonado' : filter === 'unassigned' ? 'Nenhum livro sem status' : 'Prateleira vazia'}</h3>
           <p>${filter === 'want'
             ? 'Marque "Quero ler" na busca ou na página de um livro e ele espera aqui.'
             : filter === 'dropped'
               ? 'Livros que você deixou pelo caminho aparecem aqui.'
-              : 'Procure um livro e diga em que pé você está com ele.'}</p>
-          ${filter !== 'dropped' && html`<a class="btn primary" href="/buscar"><${Icon.search} /> Buscar um livro</a>`}
+              : filter === 'unassigned'
+                ? 'Livros com posse marcada e sem status de leitura aparecem aqui.'
+                : 'Procure um livro e diga em que pé você está com ele.'}</p>
+          ${filter !== 'dropped' && filter !== 'unassigned' && html`<a class="btn primary" href="/buscar"><${Icon.search} /> Buscar um livro</a>`}
         </div>`}
         ${allBooks && tabBooks.length > 0 && !books.length && html`<div class="empty" style="margin-top:22px">
           <h3>Nenhum livro neste filtro</h3>

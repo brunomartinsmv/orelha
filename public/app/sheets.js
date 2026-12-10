@@ -5,6 +5,7 @@ import {
   api,
   authorLine,
   discardSyncItem,
+  invalidate,
   localDate,
   num,
   OWNED_FORMATS,
@@ -466,7 +467,15 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
     setSaving(true);
     try {
       if (effectiveMode === 'collection' && discovered) {
-        const items = selectedBooks.map((b) => ({ book_id: b.id, volume_label: b.volume_label ?? null }));
+        const items = selectedBooks.map((b) => ({
+          book_id: b.id,
+          volume_label: b.volume_label ?? null,
+          volume_key: b.volume_key ?? null,
+        }));
+        const dismissedKeys = discovered.books
+          .filter((b) => !(selectedIds ? selectedIds.has(b.id) : true))
+          .map((b) => b.volume_key || (b.ol_key ? `ol:${b.ol_key}` : null))
+          .filter(Boolean);
         const created = await act(() => api('/collections', {
           method: 'POST',
           body: {
@@ -475,9 +484,10 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
             external_key: discovered.external_key,
             author: discovered.author,
             items,
+            dismissed_keys: dismissedKeys,
             apply_shelf: {
               primary_book_id: book.id,
-              status: isRead ? 'read' : status,
+              ...(isRead ? {} : { status }),
               collection_status: 'want',
               owned_formats: owned,
               apply_ownership_to_all: applyOwnedToAll,
@@ -534,7 +544,7 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
         : html`<div class="field">
             <span class="field-label">Onde entra</span>
             <div class="seg" role="group" aria-label="Status na estante">
-              ${ADD_STATUSES.map(([id, label]) => html`<button key=${id} type="button" class=${status === id ? 'on' : ''} onClick=${() => setStatus(id)}>${label}</button>`)}
+              ${ADD_STATUSES.map(([id, label]) => html`<button key=${id} type="button" class=${status === id ? 'on' : ''} aria-pressed=${status === id} onClick=${() => setStatus(id)}>${label}</button>`)}
             </div>
           </div>`}
 
@@ -545,20 +555,23 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
         ${seriesLoading && !discovered && html`<p class="muted" style="font-size:13px">Verificando se faz parte de uma série…</p>`}
         ${discovered && html`
           <div class="seg" role="group" aria-label="Escopo da adição">
-            <button type="button" class=${effectiveMode === 'book' ? 'on' : ''} onClick=${() => setMode('book')}>Só este livro</button>
-            <button type="button" class=${effectiveMode === 'collection' ? 'on' : ''} onClick=${() => setMode('collection')}>Livro + coleção (${discovered.books.length})</button>
+            <button type="button" class=${effectiveMode === 'book' ? 'on' : ''} aria-pressed=${effectiveMode === 'book'} onClick=${() => setMode('book')}>Só este livro</button>
+            <button type="button" class=${effectiveMode === 'collection' ? 'on' : ''} aria-pressed=${effectiveMode === 'collection'} onClick=${() => setMode('collection')}>Livro + coleção (${discovered.books.length})</button>
           </div>
           ${effectiveMode === 'collection' && html`<div class="series-box">
             <label class="field" style="margin-top:10px">
               <span>Nome da coleção</span>
               <input class="input" value=${colTitle} onInput=${(e) => setColTitle(e.target.value)} />
             </label>
-            <p class="muted" style="font-size:13px;margin-top:10px">Volumes marcados entram em Quero ler (livros já lidos ou em leitura não mudam de status).</p>
+            <p class="muted" style="font-size:13px;margin-top:10px">
+              Volumes marcados entram em Quero ler (livros já lidos, em leitura ou abandonados não mudam de status).
+              ${discovered.truncated ? ` Mostrando ${discovered.books.length} de ${discovered.total_in_series} volumes da série.` : ''}
+            </p>
             <div class="series-checklist">
               ${discovered.books.map((vol, i) => {
                 const checked = selectedIds ? selectedIds.has(vol.id) : true;
                 const isSeed = vol.id === book.id;
-                const keepStatus = !isSeed && (vol.status === 'read' || vol.status === 'reading');
+                const keepStatus = !isSeed && (vol.status === 'read' || vol.status === 'reading' || vol.status === 'dropped');
                 return html`<label key=${vol.id} class=${`series-check-row ${checked ? 'on' : ''}`}>
                   <input type="checkbox" checked=${checked} disabled=${isSeed} onChange=${() => toggleVol(vol.id)} />
                   <span class="series-vol-num">${vol.volume_label ? `#${vol.volume_label}` : `${i + 1}`}</span>
@@ -578,12 +591,13 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
             </div>`}
           </div>`}
         `}
-        ${!seriesLoading && !discovered && (existingCollections?.length > 0
-          ? html`<select class="input" aria-label="Incluir em coleção existente" value=${targetCollectionId} onChange=${(e) => setTargetCollectionId(e.target.value)}>
-              <option value="">Não incluir em nenhuma coleção</option>
-              ${existingCollections.map((c) => html`<option key=${c.id} value=${c.id}>${c.title} (${plural(c.total, 'livro', 'livros')})</option>`)}
-            </select>`
-          : html`<p class="muted" style="font-size:13px">Nenhuma série encontrada no catálogo para este livro. Você pode criar coleções na aba Quero ler.</p>`)}
+        ${effectiveMode === 'book' && existingCollections?.length > 0 && html`
+          <select class="input" style=${discovered ? 'margin-top:10px' : undefined} aria-label="Incluir em coleção existente" value=${targetCollectionId} onChange=${(e) => setTargetCollectionId(e.target.value)}>
+            <option value="">Não incluir em coleção existente</option>
+            ${existingCollections.map((c) => html`<option key=${c.id} value=${c.id}>${c.title} (${plural(c.total, 'livro', 'livros')})</option>`)}
+          </select>
+        `}
+        ${!seriesLoading && !discovered && !existingCollections?.length && html`<p class="muted" style="font-size:13px">Nenhuma série encontrada no catálogo para este livro. Você pode criar coleções na aba Quero ler.</p>`}
       </div>
 
       <div class="sticky-save">
@@ -630,15 +644,15 @@ export function ReadingPaceSheet({ pace, onClose }) {
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <label class="field">
           <span>Minutos por página</span>
-          <input class="input" type="number" inputmode="decimal" step="0.5" min="0.2" max="30" required value=${String(mpp).replace(',', '.')} onInput=${(e) => setMpp(e.target.value)} />
+          <input class="input" type="number" inputmode="decimal" step="0.1" min="0.2" max="30" required value=${String(mpp).replace(',', '.')} onInput=${(e) => setMpp(e.target.value)} />
         </label>
         <label class="field">
           <span>Minutos por dia</span>
-          <input class="input" type="number" inputmode="numeric" step="5" min="5" max="720" required value=${daily} onInput=${(e) => setDaily(e.target.value)} />
+          <input class="input" type="number" inputmode="numeric" step="1" min="5" max="720" required value=${daily} onInput=${(e) => setDaily(e.target.value)} />
         </label>
       </div>
       <div class="pace-presets" role="group" aria-label="Atalhos de tempo por dia">
-        ${[15, 30, 45, 60, 90, 120].map((m) => html`<button key=${m} type="button" class=${`chip ${Number(daily) === m ? 'on' : ''}`} onClick=${() => setDaily(String(m))}>${formatDailyPace(m).replace('/dia', '')}</button>`)}
+        ${[15, 30, 45, 60, 90, 120].map((m) => html`<button key=${m} type="button" class=${`chip ${Number(daily) === m ? 'on' : ''}`} aria-pressed=${Number(daily) === m} onClick=${() => setDaily(String(m))}>${formatDailyPace(m).replace('/dia', '')}</button>`)}
       </div>
       ${pagesPerDay !== null && html`<p class="muted" style="font-size:13px;margin-top:12px">
         Nesse ritmo (${formatMinutesPerPage(parsedMpp)} · ${formatDailyPace(parsedDaily)}), são cerca de <b>${pagesPerDay.toLocaleString('pt-BR')} páginas por dia</b>.
@@ -662,14 +676,32 @@ export function MissingPagesSheet({ books, onClose }) {
     e.preventDefault();
     if (!filledEntries.length || saving) return;
     setSaving(true);
-    let saved = 0;
+    const succeeded = [];
+    const failed = [];
     try {
       for (const { book, pages } of filledEntries) {
-        const ok = await act(() => api(`/books/${encodeURIComponent(book.id)}`, { method: 'PATCH', body: { pages } }));
-        if (ok) saved++;
+        try {
+          await api(`/books/${encodeURIComponent(book.id)}`, { method: 'PATCH', body: { pages } });
+          succeeded.push(book.id);
+        } catch (err) {
+          failed.push({ book, message: err?.message });
+        }
       }
-      if (saved > 0) {
-        toast(`${plural(saved, 'livro atualizado', 'livros atualizados')}.`);
+      if (succeeded.length > 0) invalidate();
+      if (failed.length > 0) {
+        setValues((prev) => {
+          const next = { ...prev };
+          for (const id of succeeded) delete next[id];
+          return next;
+        });
+        toast(
+          succeeded.length > 0
+            ? `${plural(succeeded.length, 'livro salvo', 'livros salvos')}, mas ${plural(failed.length, 'falhou', 'falharam')}.`
+            : (failed[0].message || 'Não foi possível salvar as páginas.'),
+          'err',
+        );
+      } else if (succeeded.length > 0) {
+        toast(`${plural(succeeded.length, 'livro atualizado', 'livros atualizados')}.`);
         onClose();
       }
     } finally {

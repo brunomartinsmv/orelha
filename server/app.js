@@ -85,7 +85,10 @@ export function createApp(config) {
   route('POST', '/api/books', ({ body }) => lib.createManualBook(body));
   route('GET', '/api/books/:id', ({ params }) => lib.bookPage(params.id));
   route('GET', '/api/books/:id/related', ({ params }) => lib.relatedRails(params.id));
-  route('GET', '/api/books/:id/series', ({ params, query }) => lib.bookSeries(params.id, { forceRefresh: query.get('refresh') === '1' }));
+  route('GET', '/api/books/:id/series', ({ params, query }) => lib.bookSeries(params.id, {
+    summary: query.get('summary') === '1',
+    forceRefresh: query.get('refresh') === '1',
+  }));
   route('PATCH', '/api/books/:id', ({ params, body }) => lib.updateBook(params.id, body));
   route('PUT', '/api/books/:id/shelf', ({ params, body }) => lib.updateShelf(params.id, body));
   route('POST', '/api/books/:id/progress', ({ params, body }) => lib.addProgress(params.id, body));

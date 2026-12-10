@@ -17,10 +17,15 @@ export function SettingsView() {
     if (data) {
       setName(data.name);
       setGoal(data.goal.target ?? '');
-      setMinutesPerPage(String(data.reading_pace?.minutes_per_page ?? 2));
-      setDailyMinutes(String(data.reading_pace?.daily_minutes ?? 30));
     }
-  }, [data?.name, data?.goal?.target, data?.reading_pace?.minutes_per_page, data?.reading_pace?.daily_minutes]);
+  }, [data?.name, data?.goal?.target]);
+
+  useEffect(() => {
+    if (data?.reading_pace) {
+      setMinutesPerPage(String(data.reading_pace.minutes_per_page ?? 2));
+      setDailyMinutes(String(data.reading_pace.daily_minutes ?? 30));
+    }
+  }, [data?.reading_pace?.minutes_per_page, data?.reading_pace?.daily_minutes]);
 
   if (error && !data) return html`<main class="page"><${ErrorBox} error=${error} /></main>`;
 
@@ -87,11 +92,11 @@ export function SettingsView() {
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
           <label class="field">
             <span>Minutos por página</span>
-            <input class="input" type="number" inputmode="decimal" step="0.5" min="0.2" max="30" value=${minutesPerPage} onInput=${(e) => setMinutesPerPage(e.target.value)} />
+            <input class="input" type="number" inputmode="decimal" step="0.1" min="0.2" max="30" value=${minutesPerPage} onInput=${(e) => setMinutesPerPage(e.target.value)} />
           </label>
           <label class="field">
             <span>Minutos por dia</span>
-            <input class="input" type="number" inputmode="numeric" step="5" min="5" max="720" value=${dailyMinutes} onInput=${(e) => setDailyMinutes(e.target.value)} />
+            <input class="input" type="number" inputmode="numeric" step="1" min="5" max="720" value=${dailyMinutes} onInput=${(e) => setDailyMinutes(e.target.value)} />
           </label>
         </div>
         <button class="btn primary" style="margin-top:14px">Salvar ritmo</button>

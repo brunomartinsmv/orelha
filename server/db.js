@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS collections (
   source TEXT NOT NULL DEFAULT 'manual',
   external_key TEXT UNIQUE,
   author TEXT,
+  dismissed_keys TEXT NOT NULL DEFAULT '[]',
   demo INTEGER NOT NULL DEFAULT 0,
   checked_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -118,6 +119,7 @@ CREATE TABLE IF NOT EXISTS collection_items (
   book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
   position INTEGER NOT NULL,
   volume_label TEXT,
+  volume_key TEXT,
   PRIMARY KEY (collection_id, book_id)
 );
 CREATE INDEX IF NOT EXISTS collection_items_book ON collection_items(book_id);
@@ -183,6 +185,14 @@ if (dropCols.some((c) => (c.name === 'dropped_on' || c.name === 'created_at') &&
 const shelfColumns = db.prepare('PRAGMA table_info(shelf)').all().map((c) => c.name);
 if (!shelfColumns.includes('owned_formats')) {
   db.exec(`ALTER TABLE shelf ADD COLUMN owned_formats TEXT NOT NULL DEFAULT '[]'`);
+}
+const collectionColumns = db.prepare('PRAGMA table_info(collections)').all().map((c) => c.name);
+if (!collectionColumns.includes('dismissed_keys')) {
+  db.exec(`ALTER TABLE collections ADD COLUMN dismissed_keys TEXT NOT NULL DEFAULT '[]'`);
+}
+const collectionItemColumns = db.prepare('PRAGMA table_info(collection_items)').all().map((c) => c.name);
+if (!collectionItemColumns.includes('volume_key')) {
+  db.exec(`ALTER TABLE collection_items ADD COLUMN volume_key TEXT`);
 }
 if (shelfColumns.includes('dropped_on')) {
   db.exec(`INSERT INTO drops (book_id, dropped_on, demo, created_at)

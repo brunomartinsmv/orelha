@@ -36,7 +36,7 @@ function ManualSheet({ initialTitle, onClose }) {
       <div class="field">
         <span class="field-label">Onde entra</span>
         <div class="seg" role="group" aria-label="Status inicial">
-          ${[['want', 'Quero ler'], ['reading', 'Lendo'], [null, 'Só cadastrar']].map(([id, label]) => html`<button key=${label} type="button" class=${status === id ? 'on' : ''} onClick=${() => setStatus(id)}>${label}</button>`)}
+          ${[['want', 'Quero ler'], ['reading', 'Lendo'], [null, 'Só cadastrar']].map(([id, label]) => html`<button key=${label} type="button" class=${status === id ? 'on' : ''} aria-pressed=${status === id} onClick=${() => setStatus(id)}>${label}</button>`)}
         </div>
       </div>
       <${OwnedPicker} value=${owned} onChange=${setOwned} />
@@ -99,9 +99,21 @@ export function SearchView({ search }) {
   }, [q]);
 
   const handleSaved = (bookId, update) => {
+    const colBooks = update?.collection?.books
+      ? new Map(update.collection.books.map((b) => [b.id, b]))
+      : null;
+    const { collection: _ignored, ...bookUpdate } = update || {};
     setState((s) => ({
       ...s,
-      results: s.results ? s.results.map((b) => (b.id === bookId ? { ...b, ...update } : b)) : s.results,
+      results: s.results
+        ? s.results.map((b) => {
+            if (colBooks?.has(b.id)) {
+              const refreshed = colBooks.get(b.id);
+              return { ...b, status: refreshed.status, owned_formats: refreshed.owned_formats };
+            }
+            return b.id === bookId ? { ...b, ...bookUpdate } : b;
+          })
+        : s.results,
     }));
   };
 

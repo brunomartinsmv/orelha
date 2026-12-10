@@ -51,11 +51,22 @@ export function CollectionFormSheet({ collection = null, onClose, onSaved }) {
   <//>`;
 }
 
+function remainingBooksForForecast(books) {
+  const out = [];
+  for (const b of books || []) {
+    if (b.status === 'read' || b.has_log || b.last_finished || b.status === 'dropped') continue;
+    if (b.status === 'reading' && b.pages > 0 && b.current_page > 0) {
+      const left = Math.max(0, b.pages - b.current_page);
+      if (left > 0) out.push({ ...b, pages: left });
+      continue;
+    }
+    out.push(b);
+  }
+  return out;
+}
+
 function CollectionCard({ collection, pace }) {
-  const unread = useMemo(
-    () => (collection.books || []).filter((b) => b.status !== 'read' && !b.last_finished),
-    [collection.books],
-  );
+  const unread = useMemo(() => remainingBooksForForecast(collection.books), [collection.books]);
   const forecast = useMemo(
     () => computeForecast(unread, { minutesPerPage: pace?.minutes_per_page, dailyMinutes: pace?.daily_minutes }),
     [unread, pace?.minutes_per_page, pace?.daily_minutes],
@@ -158,11 +169,9 @@ export function CollectionView({ id }) {
   const [editing, setEditing] = useState(false);
   const [fixingPages, setFixingPages] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [savingIds, setSavingIds] = useState(() => new Set());
 
-  const unread = useMemo(
-    () => (collection?.books || []).filter((b) => b.status !== 'read' && !b.last_finished),
-    [collection?.books],
-  );
+  const unread = useMemo(() => remainingBooksForForecast(collection?.books), [collection?.books]);
   const pace = profile?.reading_pace;
   const forecast = useMemo(
     () => computeForecast(unread, { minutesPerPage: pace?.minutes_per_page, dailyMinutes: pace?.daily_minutes }),
@@ -172,7 +181,7 @@ export function CollectionView({ id }) {
   if (error && !collection) return html`<main class="page"><${ErrorBox} error=${error} /></main>`;
   if (!collection) return html`<main class="page"><div class="skel" style="height:80px;margin-top:20px"></div></main>`;
 
-  const missingFromShelf = collection.books.filter((b) => !b.status).length;
+  const missingFromShelf = collection.books.filter((b) => !b.status && !b.has_log).length;
   const pct = collection.total > 0 ? Math.round((collection.read / collection.total) * 100) : 0;
   const finishText = formatFinishDate(forecast.finishDate, forecast.daysNeeded);
   const spanText = formatCalendarSpan(forecast.daysNeeded);
@@ -205,9 +214,21 @@ export function CollectionView({ id }) {
     }
   };
   const quickWant = async (book) => {
-    const res = await queueShelfStatus(book, 'want');
-    if (res.status === 'synced' || res.status === 'queued') {
-      toast(res.status === 'synced' ? 'Guardado em Quero ler.' : 'Salvo na fila de sincronização.');
+    if (savingIds.has(book.id)) return;
+    setSavingIds((prev) => new Set(prev).add(book.id));
+    try {
+      const res = await queueShelfStatus(book, 'want');
+      if (res.status === 'synced' || res.status === 'queued') {
+        toast(res.status === 'synced' ? 'Guardado em Quero ler.' : 'Salvo na fila de sincronização.');
+      } else {
+        toast(res.error?.message || 'Não foi possível guardar em Quero ler.', 'err');
+      }
+    } finally {
+      setSavingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(book.id);
+        return next;
+      });
     }
   };
   const destroy = async () => {
@@ -278,11 +299,11 @@ export function CollectionView({ id }) {
           ${book.owned_formats?.length > 0
             ? html`<span class="owned-pill">${ownedSummary(book.owned_formats)}</span>`
             : html`<span class="owned-pill muted-pill">Ainda não tenho</span>`}
-          ${!book.pages && book.status !== 'read' && !book.last_finished && html`<span class="alert-pill"><${Icon.alert} /> Sem páginas</span>`}
+          ${!book.pages && book.status !== 'read' && !book.has_log && !book.last_finished && book.status !== 'dropped' && html`<span class="alert-pill"><${Icon.alert} /> Sem páginas</span>`}
         </div>
       </a>
       <div class="row-actions">
-        ${!book.status && html`<button class="icon-btn" onClick=${() => quickWant(book)} aria-label=${`Colocar ${book.title} em Quero ler`} title="Quero ler"><${Icon.bookmark} /></button>`}
+        ${!book.status && !book.has_log && html`<button class="icon-btn" disabled=${savingIds.has(book.id)} onClick=${() => quickWant(book)} aria-label=${`Colocar ${book.title} em Quero ler`} title="Quero ler"><${Icon.bookmark} /></button>`}
         <button class="icon-btn" disabled=${i === 0} onClick=${() => move(i, -1)} aria-label=${`Subir ${book.title}`}><${Icon.up} /></button>
         <button class="icon-btn" disabled=${i === collection.books.length - 1} onClick=${() => move(i, 1)} aria-label=${`Descer ${book.title}`}><${Icon.down} /></button>
         <button class="icon-btn" onClick=${() => removeBook(book)} aria-label=${`Tirar ${book.title} da coleção`}><${Icon.close} /></button>
