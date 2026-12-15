@@ -1,5 +1,5 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, formatDate, localDate, navigate, num, OWNED_FORMATS, plural, queueDeleteQuote, queueShelfStatus, queueShelfUpdate, ratingText, toast, useBookTone, useFetch } from '../lib.js';
+import { act, api, authorLine, formatDate, localDate, navigate, num, OWNED_FORMATS, plural, queueDeleteQuote, queueShelfStatus, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, Stars } from '../ui.js';
 import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteSheet, GenrePicker } from '../sheets.js';
 
@@ -268,11 +268,12 @@ function BookLoaded({ data, sheet, setSheet }) {
     if (!activeLoan || returningLoan) return;
     setReturningLoan(true);
     const today = localDate();
-    await act(
+    const ok = await act(
       () => api(`/loans/${activeLoan.id}/return`, { method: 'POST', body: today >= activeLoan.lent_on ? { returned_on: today } : {} }),
       'Devolução registrada.',
     );
     setReturningLoan(false);
+    if (ok) refreshLoanCaches(book.id);
   };
   const removeFavorite = () => act(() => api(`/favorites/${favoriteSlot}`, { method: 'PUT', body: { book_id: null } }), 'Saiu dos 4 favoritos.');
   const removeQuote = async (q) => {
@@ -321,12 +322,14 @@ function BookLoaded({ data, sheet, setSheet }) {
                   const on = ownedSet.has(id);
                   const locked = id === 'physical' && !!activeLoan;
                   return html`<button key=${id} type="button" class=${`chip ${on ? 'on' : ''}`} aria-pressed=${on}
+                    aria-disabled=${locked ? 'true' : undefined}
+                    aria-describedby=${locked ? 'book-loan-status' : undefined}
                     title=${locked ? 'Registre a devolução antes de remover a posse física' : undefined}
                     onClick=${() => toggleOwned(id)}>${label}</button>`;
                 })}
               </div>
               ${activeLoan
-                ? html`<div class="book-loan-box">
+                ? html`<div class="book-loan-box" id="book-loan-status">
                     <div class="book-loan-copy">
                       <span class="book-loan-line"><${Icon.loan} /> <span>Emprestado para <strong>${activeLoan.borrower}</strong></span></span>
                       <small>desde ${formatDate(activeLoan.lent_on)}</small>

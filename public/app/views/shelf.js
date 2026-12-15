@@ -159,7 +159,7 @@ function CoverGrid({ books, onOpen, isQueue = false, isLent = false }) {
         <${Cover} book=${b} />
         ${b.rating && html`<div style="margin-top:6px"><${Stars} value=${b.rating} size=${13} /></div>`}
         ${(isQueue || hasOwned || !!loan) && html`<div class="cover-badges">
-          ${loan && html`<span class="cover-badge loan-badge" title=${loanTitle}><${Icon.loan} /> ${isLent ? loan.borrower : 'Emprestado'}</span>`}
+          ${loan && html`<span class="cover-badge loan-badge" title=${loanTitle}><${Icon.loan} /><span>${isLent ? loan.borrower : 'Emprestado'}</span></span>`}
           ${isLent && loan && html`<span class="cover-badge muted-badge">${formatDate(loan.lent_on)}</span>`}
           ${!isLent && (hasOwned
             ? html`<span class="cover-badge">${ownedSummary(b.owned_formats)}</span>`

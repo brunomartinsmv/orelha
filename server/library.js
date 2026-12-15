@@ -579,7 +579,7 @@ export function shelfList({ status, q }) {
     where.push('s.status = ?');
     args.push(status);
   }
-  if (q) { where.push('(b.title LIKE ? OR b.authors LIKE ?)'); args.push(`%${q}%`, `%${q}%`); }
+  if (q) { where.push('(b.title LIKE ? OR b.authors LIKE ? OR al.borrower LIKE ?)'); args.push(`%${q}%`, `%${q}%`, `%${q}%`); }
   const orderBy = status === 'lent'
     ? 'al.lent_on DESC, al.id DESC'
     : 'COALESCE((SELECT MAX(finished_on) FROM logs l WHERE l.book_id = b.id), s.updated_at, b.created_at) DESC';
@@ -804,9 +804,12 @@ export function diaryCalendar(month) {
   end.setUTCMonth(end.getUTCMonth() + 1, 0);
   const last = end.toISOString().slice(0, 10);
   const finishes = db.prepare(`SELECT b.*, l.id AS log_id, l.finished_on, l.rating AS my_rating,
-      s.status, s.liked, s.current_page, s.started_on, s.owned_formats
+      s.status, s.liked, s.current_page, s.started_on, s.owned_formats,
+      al.id AS active_loan_id, al.borrower AS active_loan_borrower,
+      al.lent_on AS active_loan_lent_on, al.notes AS active_loan_notes
     FROM logs l JOIN books b ON b.id = l.book_id
     LEFT JOIN shelf s ON s.book_id = b.id
+    LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
     WHERE l.finished_on BETWEEN ? AND ? ORDER BY l.finished_on, l.id`).all(first, last);
   const progress = db.prepare(`SELECT DISTINCT on_day FROM progress
     WHERE on_day BETWEEN ? AND ? ORDER BY on_day`).all(first, last);
@@ -1433,7 +1436,6 @@ export function profile() {
       (SELECT COUNT(*) FROM lists) AS lists,
       (SELECT COUNT(*) FROM collections) AS collections,
       (SELECT COUNT(*) FROM quotes) AS quotes,
-      (SELECT COUNT(*) FROM loans WHERE returned_on IS NULL) AS lent,
       (SELECT COALESCE(SUM(b.pages), 0) FROM logs l JOIN books b ON b.id = l.book_id) AS pages`).get();
   return {
     name: getSetting('name', 'Leitor'),

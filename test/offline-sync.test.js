@@ -20,6 +20,7 @@ const {
   createMemoryStore,
   createStorageLock,
   createSyncEngine,
+  loanAffectedPaths,
   patchDataWithConfirmed,
 } = await import('../public/app/sync.js');
 
@@ -661,6 +662,22 @@ test('projeção offline preserva active_loan na estante e na página do livro',
 
   const projLent = applyPendingToPath('/shelf?status=lent', shelfLent, pending);
   assert.equal(projLent.find((b) => b.id === created.id)?.active_loan?.borrower, 'Lúcia');
+
+  const projLentQuery = applyPendingToPath('/shelf?status=lent&q=l%C3%BAcia', shelfLent, pending);
+  assert.equal(projLentQuery.find((b) => b.id === created.id)?.active_loan?.borrower, 'Lúcia');
+
+  // Revalidação pós-empréstimo cobre livro, Estante e Coleções, e demoteAll permite que cache SW novo vença memória antiga.
+  const affected = loanAffectedPaths(created.id);
+  assert.ok(affected.includes('/shelf?status=all'));
+  assert.ok(affected.includes('/shelf?status=lent'));
+  assert.ok(affected.includes('/collections'));
+  assert.ok(affected.includes(`/books/${encodeURIComponent(created.id)}`));
+
+  const mem = createMemoryCache();
+  mem.receive('/shelf?status=all', [{ id: created.id, active_loan: null }], { fromCache: false });
+  mem.demoteAll();
+  const fromUpdatedSw = mem.receive('/shelf?status=all', [{ id: created.id, active_loan: { id: 1, borrower: 'Lúcia' } }], { fromCache: true });
+  assert.equal(fromUpdatedSw[0].active_loan.borrower, 'Lúcia');
 });
 
 test('registrar leitura offline projeta em todas as telas, sobrevive a recarregamento e drena em ordem', async () => {

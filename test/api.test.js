@@ -1505,7 +1505,7 @@ test('empréstimos: exige posse física, bloqueia duplicata e preserva status ao
   assert.deepEqual(dropEbookOnly.json.owned_formats, ['physical']);
   assert.equal(dropEbookOnly.json.active_loan.borrower, 'Ana Silva');
 
-  // Estante, livro e perfil refletem o empréstimo ativo sem alterar o status de leitura.
+  // Estante, busca por destinatário, coleção e livro refletem o empréstimo ativo sem alterar o status de leitura.
   const page = (await call('GET', `/books/${book.id}`)).json;
   assert.equal(page.book.status, 'want');
   assert.equal(page.book.active_loan.id, created.json.id);
@@ -1513,7 +1513,14 @@ test('empréstimos: exige posse física, bloqueia duplicata e preserva status ao
 
   const lentShelf = (await call('GET', '/shelf?status=lent')).json;
   assert.ok(lentShelf.some((b) => b.id === book.id && b.active_loan?.borrower === 'Ana Silva'));
-  assert.ok((await call('GET', '/profile')).json.counts.lent >= 1);
+  const lentSearch = (await call('GET', '/shelf?status=lent&q=Ana%20Silva')).json;
+  assert.ok(lentSearch.some((b) => b.id === book.id));
+
+  const colWithLoan = (await call('POST', '/collections', {
+    title: 'Coleção Com Emprestado',
+    items: [{ book_id: book.id }],
+  })).json;
+  assert.equal(colWithLoan.books.find((b) => b.id === book.id)?.active_loan?.borrower, 'Ana Silva');
 
   // Edição do empréstimo ativo e validações.
   assert.equal((await call('PATCH', `/loans/${created.json.id}`, { borrower: '' })).status, 400);
@@ -1537,6 +1544,12 @@ test('empréstimos: exige posse física, bloqueia duplicata e preserva status ao
   assert.equal(afterReturn.loans.length, 1);
   assert.equal(afterReturn.loans[0].returned_on, '2026-05-20');
 
+  // Edição de returned_on em empréstimo já devolvido valida intervalo e persiste alteração.
+  assert.equal((await call('PATCH', `/loans/${created.json.id}`, { returned_on: '2026-05-09' })).status, 400);
+  const editedReturn = await call('PATCH', `/loans/${created.json.id}`, { returned_on: '2026-05-22' });
+  assert.equal(editedReturn.status, 200);
+  assert.equal(editedReturn.json.returned_on, '2026-05-22');
+
   // Novo empréstimo após devolução funciona e fica antes do histórico.
   const second = await call('POST', `/books/${book.id}/loans`, { borrower: 'Carlos', lent_on: '2026-06-01' });
   assert.equal(second.status, 200);
@@ -1544,11 +1557,18 @@ test('empréstimos: exige posse física, bloqueia duplicata e preserva status ao
   assert.equal(withHistory.book.active_loan.borrower, 'Carlos');
   assert.deepEqual(withHistory.loans.map((l) => [l.borrower, l.returned_on]), [
     ['Carlos', null],
-    ['Ana Clara', '2026-05-20'],
+    ['Ana Clara', '2026-05-22'],
   ]);
 
   // Não pode reabrir empréstimo antigo enquanto houver outro ativo.
   assert.equal((await call('PATCH', `/loans/${created.json.id}`, { returned_on: null })).status, 409);
+
+  // Devolução sem data explícita faz clamp para lent_on quando lent_on está no futuro.
+  const futureBook = await newBook('Livro Data Futura', { owned_formats: ['physical'] });
+  const futureLoan = (await call('POST', `/books/${futureBook.id}/loans`, { borrower: 'Futura', lent_on: '2099-01-15' })).json;
+  const futureReturn = await call('POST', `/loans/${futureLoan.id}/return`, {});
+  assert.equal(futureReturn.status, 200);
+  assert.equal(futureReturn.json.returned_on, '2099-01-15');
 
   // Excluir empréstimo ativo libera o exemplar e permite remover posse física.
   assert.equal((await call('DELETE', '/loans/999999')).status, 404);
@@ -1578,12 +1598,15 @@ test('empréstimos: livro só no acervo, exportação/restauração JSON e CSV s
   await call('POST', `/loans/${past.id}/return`, { returned_on: '2026-02-15' });
   await call('POST', `/books/${withLogs.id}/loans`, { borrower: 'Eduardo', lent_on: '2026-04-12' });
 
-  // Livro só-acervo aparece em /shelf?status=all e /shelf?status=lent mesmo sem status.
+  // Livro só-acervo aparece em /shelf?status=all e /shelf?status=lent mesmo sem status; calendário expõe active_loan.
   const shelfAll = (await call('GET', '/shelf?status=all')).json;
   const onlyOwnedOnShelf = shelfAll.find((b) => b.id === onlyOwned.id);
   assert.ok(onlyOwnedOnShelf);
   assert.equal(onlyOwnedOnShelf.status, null);
   assert.equal(onlyOwnedOnShelf.active_loan.id, loan1.id);
+
+  const calJan = (await call('GET', '/diary/calendar?month=2026-01')).json;
+  assert.equal(calJan.finishes.find((f) => f.book.id === withLogs.id)?.book.active_loan?.borrower, 'Eduardo');
 
   // Exportação CSV inclui o livro só-acervo e neutraliza fórmulas nos campos de empréstimo.
   const csv = (await call('GET', '/export.csv')).text;
@@ -1627,6 +1650,46 @@ test('empréstimos: livro só no acervo, exportação/restauração JSON e CSV s
   assert.equal(csvOnly.active_loan.borrower, '=HYPERLINK("http://evil")');
   assert.equal(csvOnly.active_loan.notes, '+1+2@teste');
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM loans').get().n, 2);
+
+  // Backup antigo (JSON e CSV) não reativa nem duplica empréstimo que já foi devolvido localmente.
+  const staleBook = await newBook('Devolvido Depois do Backup', { isbn: '9788500000912', owned_formats: ['physical'] });
+  const staleLoan = (await call('POST', `/books/${staleBook.id}/loans`, { borrower: 'Beatriz', lent_on: '2026-05-01', notes: 'Capa mole' })).json;
+  const staleJson = (await call('GET', '/export.json')).json;
+  const staleCsv = (await call('GET', '/export.csv')).text;
+  await call('POST', `/loans/${staleLoan.id}/return`, { returned_on: '2026-05-10' });
+
+  assert.equal((await call('POST', '/import', JSON.stringify(staleJson))).status, 200);
+  const afterStaleJson = (await call('GET', `/books/${staleBook.id}`)).json;
+  assert.equal(afterStaleJson.book.active_loan, null);
+  assert.equal(afterStaleJson.loans.length, 1);
+  assert.equal(afterStaleJson.loans[0].returned_on, '2026-05-10');
+
+  assert.equal((await call('POST', '/import', staleCsv)).status, 200);
+  const afterStaleCsv = (await call('GET', `/books/${staleBook.id}`)).json;
+  assert.equal(afterStaleCsv.book.active_loan, null);
+  assert.equal(afterStaleCsv.loans.length, 1);
+  assert.equal(afterStaleCsv.loans[0].returned_on, '2026-05-10');
+
+  // JSON com dois empréstimos ativos conflitantes para o mesmo livro descarta o segundo sem falhar,
+  // e `notes` só com espaços vira `null` sem duplicar ao reimportar.
+  const conflictBackup = {
+    app: 'orelha',
+    books: [{ id: 'loan_conf_1', title: 'Conflito Empréstimo', authors: ['Autora'] }],
+    shelf: [{ book_id: 'loan_conf_1', status: 'read', owned_formats: '["physical"]' }],
+    loans: [
+      { book_id: 'loan_conf_1', borrower: 'Primeiro', lent_on: '2026-06-01', returned_on: null, notes: '   ' },
+      { book_id: 'loan_conf_1', borrower: 'Segundo', lent_on: '2026-06-02', returned_on: null, notes: null },
+    ],
+  };
+  const conf1 = await call('POST', '/import', JSON.stringify(conflictBackup));
+  assert.equal(conf1.status, 200);
+  assert.equal(conf1.json.skipped, 1);
+  const confPage = (await call('GET', '/books/loan_conf_1')).json;
+  assert.equal(confPage.book.active_loan.borrower, 'Primeiro');
+  assert.equal(confPage.book.active_loan.notes, null);
+  const conf2 = await call('POST', '/import', JSON.stringify({ ...conflictBackup, loans: [conflictBackup.loans[0]] }));
+  assert.equal(conf2.status, 200);
+  assert.equal((await call('GET', '/books/loan_conf_1')).json.loans.length, 1);
 
   // clearDemoData remove empréstimos demo e preserva empréstimos reais (e a posse do livro demo).
   const demoBook = await newBook('Livro Demo Empréstimo');

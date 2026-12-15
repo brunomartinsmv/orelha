@@ -8,6 +8,7 @@ import {
   createMemoryStore,
   createStorageLock,
   createSyncEngine,
+  loanAffectedPaths,
 } from './sync.js';
 
 // ---------- API ----------
@@ -110,35 +111,71 @@ function broadcastSync() {
   try { localStorage.setItem(PING_KEY, `${tabId}:${Date.now()}`); } catch { /* modo privado */ }
 }
 
-async function revalidateAffectedCaches(confirmedOps) {
-  if (!confirmedOps?.length || typeof caches === 'undefined') return;
+async function revalidateCachePaths(basePaths, {
+  includeCollections = true,
+  includeShelf = false,
+  includeCalendar = false,
+  includeDiaryOrStats = false,
+  updateMemory = false,
+} = {}) {
+  if (!basePaths?.length || typeof caches === 'undefined') return;
   try {
     const dataKeys = (await caches.keys()).filter((k) => k.endsWith('-data'));
     if (!dataKeys.length) return;
     const opened = await Promise.all(dataKeys.map((k) => caches.open(k)));
-    const paths = new Set(confirmedOps.flatMap(affectedPathsForOp));
-    const affectsDiaryOrStats = confirmedOps.some((op) => (
-      op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log' || op.kind === 'shelf'
-    ));
+    const paths = new Set(basePaths);
     for (const cache of opened) {
       const keys = await cache.keys();
       for (const req of keys) {
         const url = new URL(req.url);
         const { pathname, search } = url;
-        if (/^\/api\/collections\/\d+$/.test(pathname)) paths.add(`${pathname.slice(4)}${search}`);
-        if (affectsDiaryOrStats && (pathname === '/api/diary' || pathname === '/api/diary/calendar' || pathname === '/api/stats')) {
+        if (includeCollections && /^\/api\/collections\/\d+$/.test(pathname)) paths.add(`${pathname.slice(4)}${search}`);
+        if (includeShelf && pathname === '/api/shelf') paths.add(`${pathname.slice(4)}${search}`);
+        if (includeCalendar && pathname === '/api/diary/calendar') paths.add(`${pathname.slice(4)}${search}`);
+        if (includeDiaryOrStats && (pathname === '/api/diary' || pathname === '/api/diary/calendar' || pathname === '/api/stats')) {
           paths.add(`${pathname.slice(4)}${search}`);
         }
       }
     }
+    let patchedMemory = false;
     await Promise.all([...paths].map(async (path) => {
       const reqUrl = `/api${path}`;
       const matched = await Promise.all(opened.map((cache) => cache.match(reqUrl)));
-      if (matched.some(Boolean)) {
-        await fetch(reqUrl, { signal: AbortSignal.timeout(10_000) }).catch(() => {});
+      const inMemory = updateMemory && memory.get(path) !== undefined;
+      if (!matched.some(Boolean) && !inMemory) return;
+      const res = await fetch(reqUrl, { signal: AbortSignal.timeout(10_000) }).catch(() => null);
+      if (inMemory && res?.ok && res.headers.get('X-Orelha-Offline') !== '1') {
+        const json = await res.json().catch(() => null);
+        if (json !== null) {
+          memory.receive(path, json, { fromCache: false });
+          patchedMemory = true;
+        }
       }
     }));
+    if (patchedMemory) emit('patch');
   } catch { /* revalidação em segundo plano */ }
+}
+
+async function revalidateAffectedCaches(confirmedOps) {
+  if (!confirmedOps?.length) return;
+  const affectsDiaryOrStats = confirmedOps.some((op) => (
+    op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log' || op.kind === 'shelf'
+  ));
+  return revalidateCachePaths(confirmedOps.flatMap(affectedPathsForOp), {
+    includeCollections: true,
+    includeDiaryOrStats: affectsDiaryOrStats,
+  });
+}
+
+export function refreshLoanCaches(bookId) {
+  memory.demoteAll();
+  broadcastSync();
+  return revalidateCachePaths(loanAffectedPaths(bookId), {
+    includeCollections: true,
+    includeShelf: true,
+    includeCalendar: true,
+    updateMemory: true,
+  });
 }
 
 const sync = createSyncEngine({

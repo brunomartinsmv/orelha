@@ -414,14 +414,18 @@ export function importCsv(text) {
       }
       const loanBorrower = item.loan_borrower ? item.loan_borrower.trim().slice(0, 120) : null;
       if (loanBorrower) {
-        const curShelf = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
-        const existingOwned = parseOwnedFormats(curShelf?.owned_formats);
-        if (!existingOwned.includes('physical')) {
-          const nextOwned = OWNED_FORMATS.filter((f) => f === 'physical' || existingOwned.includes(f));
-          db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(nextOwned), bookId);
-        }
         const existingActive = db.prepare('SELECT id FROM loans WHERE book_id = ? AND returned_on IS NULL LIMIT 1').get(bookId);
-        if (!existingActive) {
+        const alreadyReturned = item.loan_lent_on
+          ? db.prepare('SELECT 1 FROM loans WHERE book_id = ? AND borrower = ? AND lent_on = ? AND returned_on IS NOT NULL LIMIT 1')
+              .get(bookId, loanBorrower, item.loan_lent_on)
+          : null;
+        if (!existingActive && !alreadyReturned) {
+          const curShelf = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
+          const existingOwned = parseOwnedFormats(curShelf?.owned_formats);
+          if (!existingOwned.includes('physical')) {
+            const nextOwned = OWNED_FORMATS.filter((f) => f === 'physical' || existingOwned.includes(f));
+            db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(nextOwned), bookId);
+          }
           const lentOn = item.loan_lent_on || new Date().toLocaleDateString('en-CA');
           const loanNotes = item.loan_notes ? item.loan_notes.trim().slice(0, 500) : null;
           db.prepare('INSERT INTO loans (book_id, borrower, lent_on, notes) VALUES (?, ?, ?, ?)')
@@ -1077,6 +1081,7 @@ export function importOrelhaJson(data) {
         .run(colId, bookId, pos, volLabel, volKey);
     }
 
+    const incomingLoans = [];
     for (const ln of Array.isArray(data.loans) ? data.loans : []) {
       const bookId = bookIdMap.get(safeBookId(ln?.book_id));
       const borrower = ln?.borrower ? String(ln.borrower).trim().slice(0, 120) : '';
@@ -1087,37 +1092,61 @@ export function importOrelhaJson(data) {
         result.skipped++;
         continue;
       }
-      const notes = ln?.notes ? String(ln.notes).trim().slice(0, 500) : null;
+      const notes = ln?.notes != null ? (String(ln.notes).trim().slice(0, 500) || null) : null;
       const demo = ln.demo ? 1 : 0;
       const createdAt = safeTimestamp(ln.created_at);
-      const match = preexistingLoans.find((c) => !usedLoanIds.has(c.id)
-        && c.book_id === bookId
-        && c.borrower === borrower
-        && c.lent_on === lentOn
-        && (c.returned_on ?? null) === returnedOn
-        && (c.notes ?? null) === notes
-        && (!createdAt || c.created_at === createdAt));
-      if (match) {
-        usedLoanIds.add(match.id);
-        continue;
+      incomingLoans.push({ bookId, borrower, lentOn, returnedOn, notes, demo, createdAt, matched: false });
+    }
+
+    // Passo 1: reserva correspondências exatas antes do casamento por identidade.
+    for (const item of incomingLoans) {
+      const exact = preexistingLoans.find((c) => !usedLoanIds.has(c.id)
+        && c.book_id === item.bookId
+        && c.borrower === item.borrower
+        && c.lent_on === item.lentOn
+        && (c.returned_on ?? null) === item.returnedOn
+        && (c.notes ?? null) === item.notes
+        && (!item.createdAt || c.created_at === item.createdAt));
+      if (exact) {
+        usedLoanIds.add(exact.id);
+        item.matched = true;
       }
-      if (returnedOn === null) {
-        const active = db.prepare('SELECT 1 FROM loans WHERE book_id = ? AND returned_on IS NULL LIMIT 1').get(bookId);
+    }
+
+    // Passo 2: casa pela identidade do empréstimo (evita reativar ou duplicar registro já devolvido/editado localmente).
+    for (const item of incomingLoans) {
+      if (item.matched) continue;
+      const sameLoan = preexistingLoans.find((c) => !usedLoanIds.has(c.id)
+        && c.book_id === item.bookId
+        && c.borrower === item.borrower
+        && c.lent_on === item.lentOn
+        && (!item.createdAt || c.created_at === item.createdAt));
+      if (sameLoan) {
+        usedLoanIds.add(sameLoan.id);
+        item.matched = true;
+      }
+    }
+
+    // Passo 3: insere apenas os empréstimos realmente novos.
+    for (const item of incomingLoans) {
+      if (item.matched) continue;
+      if (item.returnedOn === null) {
+        const active = db.prepare('SELECT 1 FROM loans WHERE book_id = ? AND returned_on IS NULL LIMIT 1').get(item.bookId);
         if (active) {
           result.skipped++;
           continue;
         }
-        db.prepare('INSERT INTO shelf (book_id) VALUES (?) ON CONFLICT(book_id) DO NOTHING').run(bookId);
-        const curShelf = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
+        db.prepare('INSERT INTO shelf (book_id) VALUES (?) ON CONFLICT(book_id) DO NOTHING').run(item.bookId);
+        const curShelf = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(item.bookId);
         const curOwned = parseOwnedFormats(curShelf?.owned_formats);
         if (!curOwned.includes('physical')) {
           const nextOwned = OWNED_FORMATS.filter((f) => f === 'physical' || curOwned.includes(f));
-          db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(nextOwned), bookId);
+          db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(nextOwned), item.bookId);
         }
       }
       db.prepare(`INSERT INTO loans (book_id, borrower, lent_on, returned_on, notes, demo, created_at)
         VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`)
-        .run(bookId, borrower, lentOn, returnedOn, notes, demo, createdAt);
+        .run(item.bookId, item.borrower, item.lentOn, item.returnedOn, item.notes, item.demo, item.createdAt);
     }
   });
 

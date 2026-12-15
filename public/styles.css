@@ -530,7 +530,6 @@ a.goal-label:hover .goal-count { color: var(--ink); }
 .spine .sa { flex: none; margin-inline-start: auto; font-size: 10px; line-height: 1; font-weight: 500; letter-spacing: .03em; opacity: .78; white-space: nowrap; }
 .spine .band { position: absolute; left: 0; right: 0; height: 2px; background: currentColor; opacity: .5; }
 .spine .block { position: absolute; left: 0; right: 0; top: 0; height: 9px; background: currentColor; opacity: .32; }
-.spine.lent { opacity: .88; }
 .spine .spine-loan-mark {
   position: absolute; top: 0; right: 5px; width: 7px; height: 14px;
   background: var(--brass); border-radius: 0 0 2px 2px;
@@ -869,6 +868,7 @@ a.goal-label:hover .goal-count { color: var(--ink); }
   color: var(--ink);
 }
 .cover-badge.loan-badge svg { width: 12px; height: 12px; color: var(--brass); flex: none; }
+.cover-badge > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 .pace-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 .pace-presets .chip { min-height: 32px; padding: 0 11px; font-size: 13px; }

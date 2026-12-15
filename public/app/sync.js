@@ -276,7 +276,8 @@ function matchesShelfQuery(book, q) {
   const needle = q.toLowerCase();
   const title = (book.title || '').toLowerCase();
   const authors = (book.authors || []).join(' ').toLowerCase();
-  return title.includes(needle) || authors.includes(needle);
+  const borrower = (book.active_loan?.borrower || '').toLowerCase();
+  return title.includes(needle) || authors.includes(needle) || borrower.includes(needle);
 }
 
 function shouldAppearOnShelf(book, statusFilter) {
@@ -903,6 +904,17 @@ export function affectedPathsForOp(op) {
     }
   }
   return paths;
+}
+
+export function loanAffectedPaths(bookId) {
+  return [
+    '/home',
+    '/shelf?status=all',
+    '/shelf?status=want',
+    '/shelf?status=lent',
+    '/collections',
+    `/books/${encodeURIComponent(bookId)}`,
+  ];
 }
 
 export function createMemoryCache() {

@@ -19,6 +19,7 @@ import {
   queueShelfUpdate,
   queueUpdateLog,
   ratingText,
+  refreshLoanCaches,
   retrySyncItem,
   STATUS,
   syncNow,
@@ -909,14 +910,38 @@ export function LoanSheet({ book, loan = null, onClose }) {
       editing ? 'Empréstimo atualizado.' : 'Empréstimo registrado.',
     );
     setSaving(false);
-    if (result) onClose();
+    if (result) {
+      refreshLoanCaches(book.id);
+      onClose();
+    }
+  };
+
+  const reopen = async () => {
+    if (saving) return;
+    setSaving(true);
+    const ok = await act(
+      () => api(`/loans/${loan.id}`, { method: 'PATCH', body: { returned_on: null } }),
+      'Empréstimo reaberto.',
+    );
+    setSaving(false);
+    if (ok) {
+      refreshLoanCaches(book.id);
+      onClose();
+    }
   };
 
   const remove = async () => {
-    if (!confirm('Apagar este registro de empréstimo?')) return;
+    if (saving || !confirm('Apagar este registro de empréstimo?')) return;
+    setSaving(true);
     const ok = await act(() => api(`/loans/${loan.id}`, { method: 'DELETE' }), 'Registro de empréstimo apagado.');
-    if (ok) onClose();
+    setSaving(false);
+    if (ok) {
+      refreshLoanCaches(book.id);
+      onClose();
+    }
   };
+
+  const canReopen = editing && !!loan.returned_on && !book.active_loan && (book.owned_formats || []).includes('physical');
 
   return html`<${Sheet} title=${editing ? 'Editar empréstimo' : 'Emprestar exemplar'} onClose=${onClose}>
     <form onSubmit=${save}>
@@ -950,7 +975,8 @@ export function LoanSheet({ book, loan = null, onClose }) {
         <textarea class="input" rows="3" maxlength="500" placeholder="Ex.: combinado devolver no próximo encontro." value=${notes} onInput=${(e) => setNotes(e.target.value)}></textarea>
       </label>
 
-      ${editing && html`<button type="button" class="btn danger block" style="margin-top:18px" onClick=${remove}><${Icon.trash} /> Apagar registro</button>`}
+      ${canReopen && html`<button type="button" class="btn block" style="margin-top:16px" disabled=${saving} onClick=${reopen}><${Icon.loan} /> Desfazer devolução</button>`}
+      ${editing && html`<button type="button" class="btn danger block" style=${canReopen ? 'margin-top:8px' : 'margin-top:18px'} disabled=${saving} onClick=${remove}><${Icon.trash} /> Apagar registro</button>`}
       <div class="sticky-save">
         <button class="btn primary block" disabled=${saving || !borrower.trim() || !lentOn || (editing && loan.returned_on && !returnedOn)}>
           ${saving ? 'Salvando…' : editing ? 'Salvar alterações' : 'Registrar empréstimo'}
