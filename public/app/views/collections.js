@@ -299,6 +299,7 @@ export function CollectionView({ id }) {
           ${book.owned_formats?.length > 0
             ? html`<span class="owned-pill">${ownedSummary(book.owned_formats)}</span>`
             : html`<span class="owned-pill muted-pill">Ainda não tenho</span>`}
+          ${book.active_loan && html`<span class="alert-pill"><${Icon.loan} /> Emprestado · ${book.active_loan.borrower}</span>`}
           ${!book.pages && book.status !== 'read' && !book.has_log && !book.last_finished && book.status !== 'dropped' && html`<span class="alert-pill"><${Icon.alert} /> Sem páginas</span>`}
         </div>
       </a>

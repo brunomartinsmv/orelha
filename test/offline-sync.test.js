@@ -20,6 +20,7 @@ const {
   createMemoryStore,
   createStorageLock,
   createSyncEngine,
+  loanAffectedPaths,
   patchDataWithConfirmed,
 } = await import('../public/app/sync.js');
 
@@ -625,6 +626,58 @@ test('sync_ops antigos são podados e os recentes continuam deduplicando', async
   assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM sync_ops WHERE op_id = 'op-velho'`).get().n, 0);
   const replay = await apiJson('POST', `/books/${book.id}/quotes`, { text: 'Recente.', op_id: 'op-recente' });
   assert.equal(replay.json.id, fresh.json.id);
+});
+
+test('projeção offline preserva active_loan na estante e na página do livro', async () => {
+  const created = await createBook('Livro Emprestado Offline', { owned_formats: ['physical'] });
+  const loanRes = await apiJson('POST', `/books/${created.id}/loans`, { borrower: 'Lúcia', lent_on: '2026-05-02' });
+  assert.equal(loanRes.status, 200);
+
+  const page = (await apiJson('GET', `/books/${created.id}`)).json;
+  const shelfAll = (await apiJson('GET', '/shelf?status=all')).json;
+  const shelfLent = (await apiJson('GET', '/shelf?status=lent')).json;
+
+  const store = createMemoryStore();
+  const engine = createSyncEngine({
+    store,
+    transport: async () => { throw new TypeError('Failed to fetch'); },
+  });
+  await engine.init();
+
+  await engine.enqueue({
+    kind: 'shelf',
+    book: page.book,
+    payload: { status: 'want', on_day: '2026-05-03' },
+    expected: { status: null, current_page: null },
+    waitMs: 0,
+  });
+
+  const pending = engine.getState().items;
+  const projBook = applyPendingToPath(`/books/${created.id}`, page, pending);
+  assert.equal(projBook.book.status, 'want');
+  assert.equal(projBook.book.active_loan?.borrower, 'Lúcia');
+
+  const projAll = applyPendingToPath('/shelf?status=all', shelfAll, pending);
+  assert.equal(projAll.find((b) => b.id === created.id)?.active_loan?.borrower, 'Lúcia');
+
+  const projLent = applyPendingToPath('/shelf?status=lent', shelfLent, pending);
+  assert.equal(projLent.find((b) => b.id === created.id)?.active_loan?.borrower, 'Lúcia');
+
+  const projLentQuery = applyPendingToPath('/shelf?status=lent&q=l%C3%BAcia', shelfLent, pending);
+  assert.equal(projLentQuery.find((b) => b.id === created.id)?.active_loan?.borrower, 'Lúcia');
+
+  // Revalidação pós-empréstimo cobre livro, Estante e Coleções, e demoteAll permite que cache SW novo vença memória antiga.
+  const affected = loanAffectedPaths(created.id);
+  assert.ok(affected.includes('/shelf?status=all'));
+  assert.ok(affected.includes('/shelf?status=lent'));
+  assert.ok(affected.includes('/collections'));
+  assert.ok(affected.includes(`/books/${encodeURIComponent(created.id)}`));
+
+  const mem = createMemoryCache();
+  mem.receive('/shelf?status=all', [{ id: created.id, active_loan: null }], { fromCache: false });
+  mem.demoteAll();
+  const fromUpdatedSw = mem.receive('/shelf?status=all', [{ id: created.id, active_loan: { id: 1, borrower: 'Lúcia' } }], { fromCache: true });
+  assert.equal(fromUpdatedSw[0].active_loan.borrower, 'Lúcia');
 });
 
 test('registrar leitura offline projeta em todas as telas, sobrevive a recarregamento e drena em ordem', async () => {

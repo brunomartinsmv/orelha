@@ -94,6 +94,7 @@ export function bookSnapshot(book) {
     current_page: book.current_page ?? null,
     started_on: book.started_on ?? null,
     owned_formats: Array.isArray(book.owned_formats) ? [...book.owned_formats] : [],
+    active_loan: book.active_loan ? { ...book.active_loan } : null,
     rating: book.rating ?? null,
     last_finished: book.last_finished ?? null,
     ...(Array.isArray(book.genres) ? { genres: [...book.genres] } : {}),
@@ -275,13 +276,16 @@ function matchesShelfQuery(book, q) {
   const needle = q.toLowerCase();
   const title = (book.title || '').toLowerCase();
   const authors = (book.authors || []).join(' ').toLowerCase();
-  return title.includes(needle) || authors.includes(needle);
+  const borrower = (book.active_loan?.borrower || '').toLowerCase();
+  return title.includes(needle) || authors.includes(needle) || borrower.includes(needle);
 }
 
 function shouldAppearOnShelf(book, statusFilter) {
+  if (statusFilter === 'lent') return !!book.active_loan;
   if (statusFilter && statusFilter !== 'all') return book.status === statusFilter;
   if (book.status !== null && book.status !== undefined) return true;
   if (book.owned_formats?.length > 0) return true;
+  if (book.active_loan) return true;
   return book.rating != null || book.last_finished != null;
 }
 
@@ -900,6 +904,17 @@ export function affectedPathsForOp(op) {
     }
   }
   return paths;
+}
+
+export function loanAffectedPaths(bookId) {
+  return [
+    '/home',
+    '/shelf?status=all',
+    '/shelf?status=want',
+    '/shelf?status=lent',
+    '/collections',
+    `/books/${encodeURIComponent(bookId)}`,
+  ];
 }
 
 export function createMemoryCache() {

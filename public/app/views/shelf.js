@@ -1,5 +1,5 @@
 import { html, useEffect, useMemo, useRef, useState } from '/vendor/htm-preact.js';
-import { authorLine, hash, hexToHsl, num, onColor, OWNED_FORMATS, ownedSummary, plural, prefetchCover, prefetchCovers, toneOf, useBookTone, useFetch } from '../lib.js';
+import { authorLine, formatDate, hash, hexToHsl, num, onColor, OWNED_FORMATS, ownedSummary, plural, prefetchCover, prefetchCovers, toneOf, useBookTone, useFetch } from '../lib.js';
 import { computeForecast, formatCalendarSpan, formatDailyPace, formatFinishDate, formatMinutesPerPage, formatReadingTime } from '../forecast.js';
 import { spineLayout, surname, useSpineFonts } from '../spine.js';
 import { Cover, ErrorBox, Icon, PageHeader, Stars } from '../ui.js';
@@ -8,13 +8,14 @@ import { BookPeek } from '../peek.js';
 import { DiarySection } from './diary.js';
 import { CollectionsPanel } from './collections.js';
 
-// O que está sendo lido mora no Início; Abandonei aparece quando houver livros nessa gaveta.
+// O que está sendo lido mora no Início; Abandonei, Sem status e Emprestados aparecem quando houver livros nessas gavetas.
 const BASE_FILTERS = [['read', 'Lidos'], ['want', 'Quero ler']];
-const VALID_FILTERS = new Set(['read', 'want', 'dropped', 'unassigned']);
+const VALID_FILTERS = new Set(['read', 'want', 'dropped', 'unassigned', 'lent']);
 const OWNERSHIP_FILTERS = [
   ['all', 'Todos'],
   ['owned', 'Tenho'],
   ...OWNED_FORMATS,
+  ['lent', 'Emprestados'],
   ['unowned', 'Ainda não tenho'],
 ];
 const OWNERSHIP_LABEL = Object.fromEntries(OWNERSHIP_FILTERS);
@@ -23,6 +24,7 @@ const fold = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,
 function matchesOwnership(book, filterId) {
   const owned = book.owned_formats || [];
   if (filterId === 'all') return true;
+  if (filterId === 'lent') return !!book.active_loan;
   if (filterId === 'owned') return owned.length > 0;
   if (filterId === 'unowned') return owned.length === 0;
   return owned.includes(filterId);
@@ -79,14 +81,21 @@ const opener = (book, onOpen, kind) => (e) => {
 function Spine({ book, layout, lean, onOpen }) {
   const tone = useBookTone(book);
   const deco = hash(book.id) % 5;
-  const label = [book.title, book.authors?.[0], book.rating ? `${book.rating / 2} estrelas` : null].filter(Boolean).join(', ');
+  const loan = book.active_loan;
+  const label = [
+    book.title,
+    book.authors?.[0],
+    book.rating ? `${book.rating / 2} estrelas` : null,
+    loan ? `Emprestado para ${loan.borrower} desde ${formatDate(loan.lent_on)}` : null,
+  ].filter(Boolean).join(', ');
   const { style, width, height, size, lines, author } = layout;
-  return html`<a class=${`spine ${lean ? 'lean' : ''}`} href=${`/livro/${encodeURIComponent(book.id)}`} aria-label=${label} title=${label}
+  return html`<a class=${`spine ${lean ? 'lean' : ''} ${loan ? 'lent' : ''}`} href=${`/livro/${encodeURIComponent(book.id)}`} aria-label=${label} title=${label}
     onClick=${opener(book, onOpen, 'spine')} onPointerEnter=${() => prefetchCover(book)}
     style=${{
       '--tone': tone, '--on': onColor(tone), '--w': `${width}px`, '--h': `${height}px`, '--fs': `${size.toFixed(2)}px`,
       '--ff': `"${style.ff}"`, '--fw': style.fw, '--fst': style.fst, '--ls': `${style.ls}em`,
     }}>
+    ${loan && html`<span class="spine-loan-mark" aria-hidden="true"></span>`}
     ${deco === 0 && html`<span class="band" style="top:6px"></span><span class="band" style="top:11px"></span>`}
     ${deco === 1 && html`<span class="band" style="top:8px"></span><span class="band" style="bottom:8px"></span>`}
     ${deco === 2 && html`<span class="block"></span>`}
@@ -136,19 +145,25 @@ function Bookcase({ books, onOpen }) {
   </div>`;
 }
 
-function CoverGrid({ books, onOpen, isQueue = false }) {
+function CoverGrid({ books, onOpen, isQueue = false, isLent = false }) {
   return html`<div class="grid" style="margin-top:20px">
     ${books.map((b) => {
       const hasOwned = b.owned_formats?.length > 0;
+      const loan = b.active_loan;
       const missingPages = isQueue && (!b.pages || b.pages <= 0);
+      const loanTitle = loan ? `Emprestado para ${loan.borrower} desde ${formatDate(loan.lent_on)}` : '';
       return html`<a key=${b.id} class="cover-link" href=${`/livro/${encodeURIComponent(b.id)}`}
-        title=${`${b.title} — ${authorLine(b)}`} aria-label=${`${b.title}, ${authorLine(b)}`} onClick=${opener(b, onOpen, 'cover')}>
+        title=${`${b.title} — ${authorLine(b)}${loanTitle ? ` · ${loanTitle}` : ''}`}
+        aria-label=${`${b.title}, ${authorLine(b)}${loanTitle ? `, ${loanTitle}` : ''}`}
+        onClick=${opener(b, onOpen, 'cover')}>
         <${Cover} book=${b} />
         ${b.rating && html`<div style="margin-top:6px"><${Stars} value=${b.rating} size=${13} /></div>`}
-        ${(isQueue || hasOwned) && html`<div class="cover-badges">
-          ${hasOwned
+        ${(isQueue || hasOwned || !!loan) && html`<div class="cover-badges">
+          ${loan && html`<span class="cover-badge loan-badge" title=${loanTitle}><${Icon.loan} /><span>${isLent ? loan.borrower : 'Emprestado'}</span></span>`}
+          ${isLent && loan && html`<span class="cover-badge muted-badge">${formatDate(loan.lent_on)}</span>`}
+          ${!isLent && (hasOwned
             ? html`<span class="cover-badge">${ownedSummary(b.owned_formats)}</span>`
-            : isQueue && html`<span class="cover-badge muted-badge">Não tenho</span>`}
+            : isQueue && html`<span class="cover-badge muted-badge">Não tenho</span>`)}
           ${missingPages && html`<span class="cover-badge alert-badge" title="Sem número de páginas cadastrado"><${Icon.alert} /> Sem pág.</span>`}
         </div>`}
       </a>`;
@@ -236,14 +251,16 @@ export function ShelfView({ search, focus }) {
   }, [searchKey]);
 
   // "Quero ler" é uma fila, não uma estante: abre em capas, das mais recentes, e sem diário.
+  // "Emprestados" também abre em capas para exibir quem está com cada exemplar.
   const isQueue = filter === 'want';
+  const isLent = filter === 'lent';
   const showCollections = isQueue && wantTab === 'collections';
   const prefKey = (name) => `orelha.${name}${filter === 'read' ? '' : `.${filter}`}`;
   const [prefs, setPrefs] = useState(0);
   const defaultSort = filter === 'read' ? 'rating' : 'recent';
   const savedSort = readPref(prefKey('shelfSort'), defaultSort);
   const sort = SORTS[savedSort] && !(isQueue && savedSort === 'rating') ? savedSort : defaultSort;
-  const view = readPref(prefKey('view'), isQueue ? 'covers' : 'spines');
+  const view = readPref(prefKey('view'), (isQueue || isLent) ? 'covers' : 'spines');
   const [peek, setPeek] = useState(null);
   const { data: allBooks, error } = useFetch('/shelf?status=all');
   const { data: profile } = useFetch('/profile');
@@ -256,10 +273,11 @@ export function ShelfView({ search, focus }) {
   );
 
   const counts = useMemo(() => {
-    const c = { read: 0, want: 0, dropped: 0, unassigned: 0 };
+    const c = { read: 0, want: 0, dropped: 0, unassigned: 0, lent: 0 };
     for (const b of allBooks || []) {
       if (c[b.status] !== undefined) c[b.status]++;
-      else if (!b.status && b.owned_formats?.length > 0) c.unassigned++;
+      else if (!b.status && (b.owned_formats?.length > 0 || b.active_loan)) c.unassigned++;
+      if (b.active_loan) c.lent++;
     }
     return c;
   }, [allBooks]);
@@ -268,17 +286,23 @@ export function ShelfView({ search, focus }) {
     const list = [...BASE_FILTERS];
     if (counts.dropped > 0 || filter === 'dropped') list.push(['dropped', 'Abandonei']);
     if (counts.unassigned > 0 || filter === 'unassigned') list.push(['unassigned', 'Sem status']);
+    if (counts.lent > 0 || filter === 'lent') list.push(['lent', 'Emprestados']);
     return list;
-  }, [counts.dropped, counts.unassigned, filter]);
+  }, [counts.dropped, counts.unassigned, counts.lent, filter]);
 
   const tabBooks = useMemo(() => {
     if (!allBooks) return [];
-    if (filter === 'unassigned') return allBooks.filter((b) => !b.status && b.owned_formats?.length > 0);
+    if (filter === 'lent') {
+      return allBooks
+        .filter((b) => !!b.active_loan)
+        .sort((a, b) => (b.active_loan.lent_on || '').localeCompare(a.active_loan.lent_on || '') || (b.active_loan.id - a.active_loan.id));
+    }
+    if (filter === 'unassigned') return allBooks.filter((b) => !b.status && (b.owned_formats?.length > 0 || b.active_loan));
     return allBooks.filter((b) => b.status === filter);
   }, [allBooks, filter]);
 
   const ownedCounts = useMemo(() => {
-    const c = { all: tabBooks.length, owned: 0, physical: 0, ebook: 0, pdf: 0, audio: 0, unowned: 0 };
+    const c = { all: tabBooks.length, owned: 0, physical: 0, ebook: 0, pdf: 0, audio: 0, lent: 0, unowned: 0 };
     for (const b of tabBooks) {
       const list = b.owned_formats || [];
       if (list.length) {
@@ -287,6 +311,7 @@ export function ShelfView({ search, focus }) {
       } else {
         c.unowned++;
       }
+      if (b.active_loan) c.lent++;
     }
     return c;
   }, [tabBooks]);
@@ -297,9 +322,11 @@ export function ShelfView({ search, focus }) {
   const books = useMemo(() => {
     const needle = fold(query.trim());
     const filtered = tabBooks.filter((b) => {
-      if (!matchesOwnership(b, ownedFilter)) return false;
+      if (!isLent && !matchesOwnership(b, ownedFilter)) return false;
       if (!needle) return true;
-      return fold(b.title).includes(needle) || fold((b.authors || []).join(' ')).includes(needle);
+      return fold(b.title).includes(needle)
+        || fold((b.authors || []).join(' ')).includes(needle)
+        || fold(b.active_loan?.borrower || '').includes(needle);
     });
     if (sort === 'genre') {
       const labelOf = (b) => genreLabels.get(b.genres?.[0]) || '\uffff';
@@ -307,7 +334,7 @@ export function ShelfView({ search, focus }) {
     }
     const fn = SORTS[sort]?.fn;
     return fn ? [...filtered].sort(fn) : filtered;
-  }, [tabBooks, ownedFilter, query, sort, genreLabels]);
+  }, [tabBooks, isLent, ownedFilter, query, sort, genreLabels]);
 
   const pickFilter = (id) => {
     setFilter(id);
@@ -351,7 +378,7 @@ export function ShelfView({ search, focus }) {
       </div>
 
       ${isQueue && !showCollections && tabBooks.length > 0 && html`<div class="chips ownership-chips" role="group" aria-label="Filtrar por posse">
-        ${OWNERSHIP_FILTERS.map(([id, label]) => html`<button key=${id} type="button" class=${`chip chip-subtle ${ownedFilter === id ? 'on' : ''}`}
+        ${OWNERSHIP_FILTERS.filter(([id]) => id !== 'lent' || ownedCounts.lent > 0 || ownedFilter === 'lent').map(([id, label]) => html`<button key=${id} type="button" class=${`chip chip-subtle ${ownedFilter === id ? 'on' : ''}`}
           aria-pressed=${ownedFilter === id} onClick=${() => setOwnedFilter(id)}>
           <span>${label}</span>
           <span class="chip-count">${num(ownedCounts[id])}</span>
@@ -362,16 +389,17 @@ export function ShelfView({ search, focus }) {
         ${(showCollections || tabBooks.length > 0) && html`<div class="shelf-filter">
           <${Icon.search} />
           <input class="shelf-filter-input" type="search"
-            placeholder=${showCollections ? 'Filtrar coleção ou livro…' : 'Filtrar título ou autor…'}
+            placeholder=${showCollections ? 'Filtrar coleção ou livro…' : isLent ? 'Filtrar título, autor ou pessoa…' : 'Filtrar título ou autor…'}
             aria-label=${showCollections ? 'Filtrar coleções' : 'Filtrar na estante'}
             value=${query} onInput=${(e) => setQuery(e.target.value)} />
           ${query && html`<button type="button" class="shelf-filter-clear" onClick=${() => setQuery('')} aria-label="Limpar filtro"><${Icon.close} /></button>`}
         </div>`}
         ${!showCollections && html`<div class="shelf-tools-right">
-          ${!isQueue && tabBooks.length > 0 && html`<select class="sort-select" aria-label="Filtrar por posse" value=${ownedFilter} onChange=${(e) => setOwnedFilter(e.target.value)}>
+          ${!isQueue && !isLent && tabBooks.length > 0 && html`<select class="sort-select" aria-label="Filtrar por posse" value=${ownedFilter} onChange=${(e) => setOwnedFilter(e.target.value)}>
             <option value="all">Posse: todos</option>
             <option value="owned">Posse: tenho (${num(ownedCounts.owned)})</option>
             ${OWNED_FORMATS.map(([id, label]) => html`<option key=${id} value=${id}>${label} (${num(ownedCounts[id])})</option>`)}
+            ${(ownedCounts.lent > 0 || ownedFilter === 'lent') && html`<option value="lent">Emprestados (${num(ownedCounts.lent)})</option>`}
             <option value="unowned">Não tenho (${num(ownedCounts.unowned)})</option>
           </select>`}
           <select class="sort-select" aria-label="Ordenar" value=${sort} onChange=${pickSort}>
@@ -398,24 +426,30 @@ export function ShelfView({ search, focus }) {
 
         ${error && !allBooks && html`<div style="margin-top:20px"><${ErrorBox} error=${error} /></div>`}
         ${allBooks && !tabBooks.length && html`<div class="empty" style="margin-top:22px">
-          <h3>${filter === 'want' ? 'Nada na fila' : filter === 'dropped' ? 'Nenhum livro abandonado' : filter === 'unassigned' ? 'Nenhum livro sem status' : 'Prateleira vazia'}</h3>
+          <h3>${filter === 'want' ? 'Nada na fila' : filter === 'dropped' ? 'Nenhum livro abandonado' : filter === 'unassigned' ? 'Nenhum livro sem status' : filter === 'lent' ? 'Nenhum livro emprestado' : 'Prateleira vazia'}</h3>
           <p>${filter === 'want'
             ? 'Marque "Quero ler" na busca ou na página de um livro e ele espera aqui.'
             : filter === 'dropped'
               ? 'Livros que você deixou pelo caminho aparecem aqui.'
               : filter === 'unassigned'
                 ? 'Livros com posse marcada e sem status de leitura aparecem aqui.'
-                : 'Procure um livro e diga em que pé você está com ele.'}</p>
-          ${filter !== 'dropped' && filter !== 'unassigned' && html`<a class="btn primary" href="/buscar"><${Icon.search} /> Buscar um livro</a>`}
+                : filter === 'lent'
+                  ? 'Quando você emprestar um exemplar físico pela página do livro, ele aparece aqui.'
+                  : 'Procure um livro e diga em que pé você está com ele.'}</p>
+          ${filter !== 'dropped' && filter !== 'unassigned' && filter !== 'lent' && html`<a class="btn primary" href="/buscar"><${Icon.search} /> Buscar um livro</a>`}
         </div>`}
         ${allBooks && tabBooks.length > 0 && !books.length && html`<div class="empty" style="margin-top:22px">
           <h3>Nenhum livro neste filtro</h3>
-          <p>${hasQuery ? `Nenhum livro bateu com “${query.trim()}”.` : `Nenhum livro marcado como ${OWNERSHIP_LABEL[ownedFilter]}.`}</p>
+          <p>${hasQuery
+            ? `Nenhum livro bateu com “${query.trim()}”.`
+            : ownedFilter === 'lent'
+              ? 'Nenhum livro emprestado nesta aba.'
+              : `Nenhum livro marcado como ${OWNERSHIP_LABEL[ownedFilter]}.`}</p>
           <button class="btn" onClick=${() => { setQuery(''); setOwnedFilter('all'); }}>Limpar filtros</button>
         </div>`}
         ${books.length > 0 && (view === 'spines'
           ? html`<${Bookcase} books=${books} onOpen=${openBook} />`
-          : html`<${CoverGrid} books=${books} onOpen=${openBook} isQueue=${isQueue} />`)}
+          : html`<${CoverGrid} books=${books} onOpen=${openBook} isQueue=${isQueue} isLent=${isLent} />`)}
 
         ${filter === 'read' && !hasFilter && html`<${DiarySection} onOpen=${openBook} focus=${focus === 'diary'} />`}
       `}
