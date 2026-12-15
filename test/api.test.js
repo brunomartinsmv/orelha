@@ -1453,3 +1453,108 @@ test('abandono sincronizado da fila offline usa on_day como data, e dropped_on e
   await call('PUT', `/books/${explicit.id}/shelf`, { status: 'dropped', on_day: '2026-01-02', dropped_on: '2025-06-01' });
   assert.equal(db.prepare('SELECT dropped_on FROM drops WHERE book_id = ?').get(explicit.id).dropped_on, '2025-06-01');
 });
+
+test('op_id e expected cobrem criação, edição e exclusão de registros do diário e exclusão de trechos', async () => {
+  const book = await newBook('Diário Sync API', { pages: 240 });
+  const other = await newBook('Outro Diário Sync');
+
+  const log1 = await call('POST', `/books/${book.id}/logs`, {
+    rating: 8,
+    finished_on: '2026-12-10',
+    review: '  Primeira versão  ',
+    format: 'paper',
+    op_id: 'op-log-create-1',
+  });
+  const logReplay = await call('POST', `/books/${book.id}/logs`, {
+    rating: 8,
+    finished_on: '2026-12-10',
+    review: 'Primeira versão',
+    format: 'paper',
+    op_id: 'op-log-create-1',
+  });
+  assert.equal(log1.status, 200);
+  assert.equal(logReplay.status, 200);
+  assert.equal(logReplay.json.id, log1.json.id);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM logs WHERE book_id = ?').get(book.id).n, 1);
+
+  const logMismatch = await call('POST', `/books/${other.id}/logs`, { rating: 6, op_id: 'op-log-create-1' });
+  assert.equal(logMismatch.status, 409);
+  assert.equal(logMismatch.json.code, 'op_mismatch');
+
+  // Edição com expected normalizando espaços na resenha + replay idempotente.
+  const upd1 = await call('PATCH', `/logs/${log1.json.id}`, {
+    rating: 9,
+    finished_on: '2026-12-11',
+    started_on: null,
+    review: 'Revisada',
+    spoilers: false,
+    reread: false,
+    format: 'paper',
+    op_id: 'op-log-upd-1',
+    expected: {
+      rating: 8,
+      finished_on: '2026-12-10',
+      started_on: null,
+      review: '  Primeira versão  ',
+      spoilers: false,
+      reread: false,
+      format: 'paper',
+    },
+  });
+  assert.equal(upd1.status, 200);
+  assert.equal(upd1.json.rating, 9);
+  const updReplay = await call('PATCH', `/logs/${log1.json.id}`, {
+    rating: 9,
+    finished_on: '2026-12-11',
+    review: 'Revisada',
+    op_id: 'op-log-upd-1',
+    expected: { rating: 8, finished_on: '2026-12-10', review: 'Primeira versão' },
+  });
+  assert.equal(updReplay.status, 200);
+  assert.deepEqual(updReplay.json, upd1.json);
+
+  // Conflito 409 quando outro aparelho já alterou o registro.
+  const staleUpd = await call('PATCH', `/logs/${log1.json.id}`, {
+    rating: 6,
+    finished_on: '2026-12-12',
+    review: 'Concorrente',
+    op_id: 'op-log-upd-conflict',
+    expected: { rating: 8, finished_on: '2026-12-10', review: 'Primeira versão' },
+  });
+  assert.equal(staleUpd.status, 409);
+  assert.equal(staleUpd.json.code, 'conflict');
+  assert.equal(staleUpd.json.current.rating, 9);
+
+  // Forçar (sem expected) aplica a edição.
+  const forcedUpd = await call('PATCH', `/logs/${log1.json.id}`, {
+    rating: 10,
+    finished_on: '2026-12-12',
+    review: 'Final',
+    op_id: 'op-log-upd-conflict',
+  });
+  assert.equal(forcedUpd.status, 200);
+  assert.equal(forcedUpd.json.rating, 10);
+
+  // DELETE de registro com op_id é idempotente no replay e quando outro aparelho já apagou; sem op_id continua 404.
+  const delLog1 = await call('DELETE', `/logs/${log1.json.id}?op_id=op-log-del-1`);
+  const delLogReplay = await call('DELETE', `/logs/${log1.json.id}?op_id=op-log-del-1`);
+  assert.equal(delLog1.status, 200);
+  assert.equal(delLog1.json.ok, true);
+  assert.equal(delLog1.json.has_log, false);
+  assert.equal(delLog1.json.book.status, null);
+  assert.equal(delLogReplay.status, 200);
+  assert.deepEqual(delLogReplay.json, delLog1.json);
+  const delAlreadyGone = await call('DELETE', `/logs/${log1.json.id}?op_id=op-log-del-other-device`);
+  assert.equal(delAlreadyGone.status, 200);
+  assert.equal(delAlreadyGone.json.ok, true);
+  assert.equal(delAlreadyGone.json.already_deleted, true);
+  assert.equal((await call('DELETE', '/logs/999999')).status, 404);
+
+  // DELETE de trecho com op_id é idempotente.
+  const quote = (await call('POST', `/books/${book.id}/quotes`, { text: 'Trecho temporário', page: 12 })).json;
+  const delQ1 = await call('DELETE', `/quotes/${quote.id}?op_id=op-quote-del-1`);
+  const delQ2 = await call('DELETE', `/quotes/${quote.id}?op_id=op-quote-del-1`);
+  assert.equal(delQ1.status, 200);
+  assert.equal(delQ2.status, 200);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM quotes WHERE id = ?').get(quote.id).n, 0);
+});

@@ -1,5 +1,5 @@
 import { html, render, useEffect, useState } from '/vendor/htm-preact.js';
-import { initRouter, initSync, onOffline, plural, syncNow, useRoute, useSyncState } from './lib.js';
+import { initRouter, initSync, isOffline, onOffline, plural, syncNow, useRoute, useSyncState } from './lib.js';
 import { SyncSheet } from './sheets.js';
 import { Icon, ThemeToggle, Toaster } from './ui.js';
 import { HomeView } from './views/home.js';
@@ -84,7 +84,7 @@ function SyncStatusPill({ offline, onOpen }) {
       ? `Sem conexão · ${plural(pendingCount, 'pendente', 'pendentes')}`
       : `${plural(pendingCount, 'alteração aguardando', 'alterações aguardando')} sincronização`;
   } else {
-    label = 'Sem conexão · página, trechos e status ficam na fila';
+    label = 'Sem conexão · leituras, páginas, trechos e status ficam na fila';
   }
 
   if (!pendingCount) {
@@ -102,9 +102,12 @@ function SyncStatusPill({ offline, onOpen }) {
 
 function App() {
   const { path, search } = useRoute();
-  const [offline, setOffline] = useState(false);
+  const [offline, setOffline] = useState(() => isOffline);
   const [syncOpen, setSyncOpen] = useState(false);
-  useEffect(() => onOffline(setOffline), []);
+  useEffect(() => {
+    setOffline(isOffline);
+    return onOffline(setOffline);
+  }, []);
   useEffect(() => {
     const kick = () => requestAnimationFrame(settleViewport);
     kick();

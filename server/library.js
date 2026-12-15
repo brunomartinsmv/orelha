@@ -585,10 +585,30 @@ function logFields(body) {
   };
 }
 
+function checkLogConflict(logRow, expected) {
+  if (!expected || typeof expected !== 'object') return;
+  const fail = () => {
+    throw new HttpError(409, 'Este registro do diário foi alterado em outro aparelho antes da sincronização.', {
+      code: 'conflict',
+      current: presentLog(logRow),
+    });
+  };
+  for (const k of ['finished_on', 'started_on', 'rating', 'format']) {
+    if (expected[k] !== undefined && (logRow[k] ?? null) !== (expected[k] ?? null)) fail();
+  }
+  if (expected.review !== undefined && (logRow.review ?? null) !== clampText(expected.review, 20_000)) fail();
+  for (const k of ['spoilers', 'reread']) {
+    if (expected[k] !== undefined && !!logRow[k] !== !!expected[k]) fail();
+  }
+}
+
 export function createLog(bookId, body) {
-  const book = requireBook(bookId);
+  const opId = parseOpId(body.op_id);
   const f = logFields(body);
   return transaction(() => {
+    const replayed = findSyncOp(opId, 'log', bookId);
+    if (replayed) return replayed;
+    const book = requireBook(bookId);
     ensureShelf(bookId);
     const prev = db.prepare('SELECT status FROM shelf WHERE book_id = ?').get(bookId);
     preserveLegacyDrop(bookId, prev?.status);
@@ -598,32 +618,53 @@ export function createLog(bookId, body) {
       .run(bookId, f.finished_on, started, f.rating, f.review, f.spoilers, f.reread, f.format);
     db.prepare(`UPDATE shelf SET status = 'read', current_page = NULL, started_on = NULL, liked = COALESCE(?, liked), updated_at = datetime('now') WHERE book_id = ?`)
       .run(body.liked === undefined ? null : (body.liked ? 1 : 0), bookId);
-    return presentLog(db.prepare('SELECT * FROM logs WHERE id = ?').get(lastInsertRowid));
+    const result = presentLog(db.prepare('SELECT * FROM logs WHERE id = ?').get(lastInsertRowid));
+    saveSyncOp(opId, 'log', bookId, result);
+    return result;
   });
 }
 
 export function updateLog(id, body) {
-  const existing = db.prepare('SELECT * FROM logs WHERE id = ?').get(id);
-  if (!existing) throw new HttpError(404, 'Registro não encontrado.');
+  const opId = parseOpId(body.op_id);
   const f = logFields(body);
   return transaction(() => {
+    const scope = `log:${id}`;
+    const replayed = findSyncOp(opId, 'update_log', scope);
+    if (replayed) return replayed;
+    const existing = db.prepare('SELECT * FROM logs WHERE id = ?').get(id);
+    if (!existing) throw new HttpError(404, 'Registro não encontrado.');
+    checkLogConflict(existing, body.expected);
     db.prepare(`UPDATE logs SET finished_on = ?, started_on = ?, rating = ?, review = ?, spoilers = ?, reread = ?, format = ? WHERE id = ?`)
       .run(f.finished_on, f.started_on, f.rating, f.review, f.spoilers, f.reread, f.format, id);
     if (body.liked !== undefined) {
       ensureShelf(existing.book_id);
       db.prepare('UPDATE shelf SET liked = ? WHERE book_id = ?').run(body.liked ? 1 : 0, existing.book_id);
     }
-    return presentLog(db.prepare('SELECT * FROM logs WHERE id = ?').get(id));
+    const result = presentLog(db.prepare('SELECT * FROM logs WHERE id = ?').get(id));
+    saveSyncOp(opId, 'update_log', scope, result);
+    return result;
   });
 }
 
-export function deleteLog(id) {
-  const existing = db.prepare('SELECT * FROM logs WHERE id = ?').get(id);
-  if (!existing) throw new HttpError(404, 'Registro não encontrado.');
-  transaction(() => {
+export function deleteLog(id, rawOpId = null) {
+  const opId = parseOpId(rawOpId);
+  return transaction(() => {
+    const scope = `log:${id}`;
+    const replayed = findSyncOp(opId, 'delete_log', scope);
+    if (replayed) return replayed;
+    const existing = db.prepare('SELECT * FROM logs WHERE id = ?').get(id);
+    if (!existing) {
+      if (!opId) throw new HttpError(404, 'Registro não encontrado.');
+      const result = { ok: true, id, already_deleted: true, book_id: null, has_log: null, book: null };
+      saveSyncOp(opId, 'delete_log', scope, result);
+      return result;
+    }
     db.prepare('DELETE FROM logs WHERE id = ?').run(id);
     const left = db.prepare('SELECT COUNT(*) AS n FROM logs WHERE book_id = ?').get(existing.book_id).n;
     if (!left) db.prepare(`UPDATE shelf SET status = NULL WHERE book_id = ? AND status = 'read'`).run(existing.book_id);
+    const result = { ok: true, id, book_id: existing.book_id, has_log: left > 0, book: presentBook(getBookRow(existing.book_id)) };
+    saveSyncOp(opId, 'delete_log', scope, result);
+    return result;
   });
 }
 
@@ -675,8 +716,18 @@ export function addQuote(bookId, body) {
   });
 }
 
-export function deleteQuote(id) {
-  db.prepare('DELETE FROM quotes WHERE id = ?').run(id);
+export function deleteQuote(id, rawOpId = null) {
+  const opId = parseOpId(rawOpId);
+  return transaction(() => {
+    const scope = `quote:${id}`;
+    const replayed = findSyncOp(opId, 'delete_quote', scope);
+    if (replayed) return replayed;
+    const existing = db.prepare('SELECT id, book_id FROM quotes WHERE id = ?').get(id);
+    db.prepare('DELETE FROM quotes WHERE id = ?').run(id);
+    const result = { ok: true, id, book_id: existing?.book_id ?? null };
+    saveSyncOp(opId, 'delete_quote', scope, result);
+    return result;
+  });
 }
 
 export function allQuotes() {
