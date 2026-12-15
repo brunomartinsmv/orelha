@@ -166,6 +166,10 @@ function PeekPage({ book, data, error }) {
     <h2 class="peek-title" id="peek-title">${b.title}</h2>
     <p class="peek-author">${authorLine(b)}</p>
     ${meta && html`<p class="peek-meta">${meta}</p>`}
+    ${b.active_loan && html`<p class="peek-loan">
+      <${Icon.loan} />
+      <span>Emprestado para <strong>${b.active_loan.borrower}</strong> desde ${formatDate(b.active_loan.lent_on)}${b.active_loan.notes ? ` · ${b.active_loan.notes}` : ''}</span>
+    </p>`}
     ${b.rating && html`<div class="peek-rating">
       <${Stars} value=${b.rating} size=${18} />
       <span>${ratingText(b.rating)}, sua nota</span>

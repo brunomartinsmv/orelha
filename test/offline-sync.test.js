@@ -625,3 +625,39 @@ test('sync_ops antigos são podados e os recentes continuam deduplicando', async
   const replay = await apiJson('POST', `/books/${book.id}/quotes`, { text: 'Recente.', op_id: 'op-recente' });
   assert.equal(replay.json.id, fresh.json.id);
 });
+
+test('projeção offline preserva active_loan na estante e na página do livro', async () => {
+  const created = await createBook('Livro Emprestado Offline', { owned_formats: ['physical'] });
+  const loanRes = await apiJson('POST', `/books/${created.id}/loans`, { borrower: 'Lúcia', lent_on: '2026-05-02' });
+  assert.equal(loanRes.status, 200);
+
+  const page = (await apiJson('GET', `/books/${created.id}`)).json;
+  const shelfAll = (await apiJson('GET', '/shelf?status=all')).json;
+  const shelfLent = (await apiJson('GET', '/shelf?status=lent')).json;
+
+  const store = createMemoryStore();
+  const engine = createSyncEngine({
+    store,
+    transport: async () => { throw new TypeError('Failed to fetch'); },
+  });
+  await engine.init();
+
+  await engine.enqueue({
+    kind: 'shelf',
+    book: page.book,
+    payload: { status: 'want', on_day: '2026-05-03' },
+    expected: { status: null, current_page: null },
+    waitMs: 0,
+  });
+
+  const pending = engine.getState().items;
+  const projBook = applyPendingToPath(`/books/${created.id}`, page, pending);
+  assert.equal(projBook.book.status, 'want');
+  assert.equal(projBook.book.active_loan?.borrower, 'Lúcia');
+
+  const projAll = applyPendingToPath('/shelf?status=all', shelfAll, pending);
+  assert.equal(projAll.find((b) => b.id === created.id)?.active_loan?.borrower, 'Lúcia');
+
+  const projLent = applyPendingToPath('/shelf?status=lent', shelfLent, pending);
+  assert.equal(projLent.find((b) => b.id === created.id)?.active_loan?.borrower, 'Lúcia');
+});

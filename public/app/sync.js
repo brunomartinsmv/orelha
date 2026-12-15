@@ -23,6 +23,7 @@ export function bookSnapshot(book) {
     current_page: book.current_page ?? null,
     started_on: book.started_on ?? null,
     owned_formats: Array.isArray(book.owned_formats) ? [...book.owned_formats] : [],
+    active_loan: book.active_loan ? { ...book.active_loan } : null,
     rating: book.rating ?? null,
     last_finished: book.last_finished ?? null,
     ...(Array.isArray(book.genres) ? { genres: [...book.genres] } : {}),
@@ -154,9 +155,11 @@ function matchesShelfQuery(book, q) {
 }
 
 function shouldAppearOnShelf(book, statusFilter) {
+  if (statusFilter === 'lent') return !!book.active_loan;
   if (statusFilter && statusFilter !== 'all') return book.status === statusFilter;
   if (book.status !== null && book.status !== undefined) return true;
   if (book.owned_formats?.length > 0) return true;
+  if (book.active_loan) return true;
   return book.rating != null || book.last_finished != null;
 }
 

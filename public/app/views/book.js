@@ -1,7 +1,7 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, formatDate, navigate, num, OWNED_FORMATS, plural, queueShelfStatus, queueShelfUpdate, ratingText, toast, useBookTone, useFetch } from '../lib.js';
+import { act, api, authorLine, formatDate, localDate, navigate, num, OWNED_FORMATS, plural, queueShelfStatus, queueShelfUpdate, ratingText, toast, useBookTone, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, Stars } from '../ui.js';
-import { AddBookSheet, ListPickerSheet, LogSheet, ProgressSheet, QuoteSheet, GenrePicker } from '../sheets.js';
+import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteSheet, GenrePicker } from '../sheets.js';
 
 const FORMAT_LABEL = { paper: 'papel', ebook: 'e-book', audio: 'áudio' };
 
@@ -213,13 +213,17 @@ function SeriesBanner({ book, savedCollections, onAddCollection }) {
 }
 
 function BookLoaded({ data, sheet, setSheet }) {
-  const { book, community, logs, progress, quotes, lists, collections = [], favorite_slot: favoriteSlot } = data;
+  const { book, community, logs, loans = [], progress, quotes, lists, collections = [], favorite_slot: favoriteSlot } = data;
   const tone = useBookTone(book);
   const [editLog, setEditLog] = useState(null);
+  const [editLoan, setEditLoan] = useState(null);
   const [savingStatus, setSavingStatus] = useState(false);
+  const [returningLoan, setReturningLoan] = useState(false);
   const ownedKey = (book.owned_formats || []).join(',');
   const [ownedLocal, setOwnedLocal] = useState(() => [...(book.owned_formats || [])]);
   const ownedRef = useRef(ownedLocal);
+  const activeLoan = book.active_loan || loans.find((l) => !l.returned_on) || null;
+  const pastLoans = loans.filter((l) => l.returned_on);
   useEffect(() => {
     const next = [...(book.owned_formats || [])];
     ownedRef.current = next;
@@ -241,6 +245,10 @@ function BookLoaded({ data, sheet, setSheet }) {
   };
   const toggleOwned = async (formatId) => {
     const cur = new Set(ownedRef.current || []);
+    if (formatId === 'physical' && cur.has('physical') && activeLoan) {
+      toast('Registre a devolução antes de remover a posse física.', 'err');
+      return;
+    }
     if (cur.has(formatId)) cur.delete(formatId);
     else cur.add(formatId);
     const next = OWNED_FORMATS.map(([f]) => f).filter((f) => cur.has(f));
@@ -255,6 +263,16 @@ function BookLoaded({ data, sheet, setSheet }) {
       setOwnedLocal(reverted);
       toast(res.error?.message || 'Não foi possível atualizar a posse.', 'err');
     }
+  };
+  const markReturned = async () => {
+    if (!activeLoan || returningLoan) return;
+    setReturningLoan(true);
+    const today = localDate();
+    await act(
+      () => api(`/loans/${activeLoan.id}/return`, { method: 'POST', body: today >= activeLoan.lent_on ? { returned_on: today } : {} }),
+      'Devolução registrada.',
+    );
+    setReturningLoan(false);
   };
   const removeFavorite = () => act(() => api(`/favorites/${favoriteSlot}`, { method: 'PUT', body: { book_id: null } }), 'Saiu dos 4 favoritos.');
   const removeQuote = (q) => confirm('Apagar este trecho?') && act(() => api(`/quotes/${q.id}`, { method: 'DELETE' }));
@@ -290,14 +308,32 @@ function BookLoaded({ data, sheet, setSheet }) {
             <div class="book-owned">
               <div class="book-owned-head">
                 <span>Posse</span>
-                <small>${ownedSet.size ? `${ownedSet.size === 1 ? '1 formato' : `${ownedSet.size} formatos`}` : 'Ainda não tenho'}</small>
+                <small>${ownedSet.size ? `${ownedSet.size === 1 ? '1 formato' : `${ownedSet.size} formatos`}${activeLoan ? ' · emprestado' : ''}` : 'Ainda não tenho'}</small>
               </div>
               <div class="genre-picker" role="group" aria-label="Formatos que você possui">
                 ${OWNED_FORMATS.map(([id, label]) => {
                   const on = ownedSet.has(id);
-                  return html`<button key=${id} type="button" class=${`chip ${on ? 'on' : ''}`} aria-pressed=${on} onClick=${() => toggleOwned(id)}>${label}</button>`;
+                  const locked = id === 'physical' && !!activeLoan;
+                  return html`<button key=${id} type="button" class=${`chip ${on ? 'on' : ''}`} aria-pressed=${on}
+                    title=${locked ? 'Registre a devolução antes de remover a posse física' : undefined}
+                    onClick=${() => toggleOwned(id)}>${label}</button>`;
                 })}
               </div>
+              ${activeLoan
+                ? html`<div class="book-loan-box">
+                    <div class="book-loan-copy">
+                      <span class="book-loan-line"><${Icon.loan} /> <span>Emprestado para <strong>${activeLoan.borrower}</strong></span></span>
+                      <small>desde ${formatDate(activeLoan.lent_on)}</small>
+                      ${activeLoan.notes && html`<p class="book-loan-note">${activeLoan.notes}</p>`}
+                    </div>
+                    <div class="book-loan-actions">
+                      <button type="button" class="btn small primary" disabled=${returningLoan} onClick=${markReturned}>${returningLoan ? 'Salvando…' : 'Marcar devolvido'}</button>
+                      <button type="button" class="link-btn" onClick=${() => setEditLoan(activeLoan)}>Editar</button>
+                    </div>
+                  </div>`
+                : ownedSet.has('physical') && html`<div class="book-loan-bar">
+                    <button type="button" class="book-loan-trigger" onClick=${() => setSheet('loan')}><${Icon.loan} /> Emprestar exemplar</button>
+                  </div>`}
             </div>
             <${SeriesBanner} book=${book} savedCollections=${collections} onAddCollection=${() => setSheet('add-collection')} />
             ${book.status === 'reading' && html`<div>
@@ -321,6 +357,21 @@ function BookLoaded({ data, sheet, setSheet }) {
             ${progress.map((entry) => html`<li key=${entry.id}>
               <time datetime=${entry.on_day}>${formatDate(entry.on_day)}</time>
               <span>Página ${num(entry.page)}${entry.pending ? ' · aguardando sincronização' : ''}</span>
+            </li>`)}
+          </ul>
+        </details>`}
+        ${pastLoans.length > 0 && html`<details class="section progress-history loan-history">
+          <summary>Histórico de empréstimos (${num(pastLoans.length)})</summary>
+          <ul>
+            ${pastLoans.map((ln) => html`<li key=${ln.id}>
+              <div class="loan-history-main">
+                <strong>${ln.borrower}</strong>
+                ${ln.notes && html`<span class="loan-history-note">${ln.notes}</span>`}
+              </div>
+              <div class="loan-history-meta">
+                <span>${formatDate(ln.lent_on)} a ${formatDate(ln.returned_on)}</span>
+                <button type="button" class="link-btn" onClick=${() => setEditLoan(ln)}>Editar</button>
+              </div>
             </li>`)}
           </ul>
         </details>`}
@@ -371,6 +422,8 @@ function BookLoaded({ data, sheet, setSheet }) {
 
     ${sheet === 'log' && html`<${LogSheet} book=${book} onClose=${() => setSheet(null)} />`}
     ${editLog && html`<${LogSheet} book=${book} log=${editLog} onClose=${() => setEditLog(null)} />`}
+    ${sheet === 'loan' && html`<${LoanSheet} book=${book} onClose=${() => setSheet(null)} />`}
+    ${editLoan && html`<${LoanSheet} book=${book} loan=${editLoan} onClose=${() => setEditLoan(null)} />`}
     ${sheet === 'progress' && html`<${ProgressSheet} book=${book} onClose=${() => setSheet(null)} onFinish=${() => setSheet('log')} />`}
     ${sheet === 'quote' && html`<${QuoteSheet} book=${book} onClose=${() => setSheet(null)} />`}
     ${sheet === 'list' && html`<${ListPickerSheet} book=${book} memberOf=${lists} onClose=${() => setSheet(null)} />`}

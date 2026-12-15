@@ -74,16 +74,28 @@ export function presentBook(row) {
     } : {}),
     ...(row.my_rating !== undefined ? { rating: row.my_rating } : {}),
     ...(row.last_finished !== undefined ? { last_finished: row.last_finished } : {}),
+    ...(row.active_loan_id !== undefined ? {
+      active_loan: row.active_loan_id ? {
+        id: row.active_loan_id,
+        borrower: row.active_loan_borrower,
+        lent_on: row.active_loan_lent_on,
+        notes: row.active_loan_notes ?? null,
+      } : null,
+    } : {}),
   };
 }
 
-// Colunas extras usadas em toda listagem: estado da estante + última nota.
+// Colunas extras usadas em toda listagem: estado da estante + última nota + empréstimo ativo.
 const BOOK_SELECT = `
   SELECT b.*, s.status, s.liked, s.current_page, s.started_on, s.owned_formats,
     (SELECT rating FROM logs l WHERE l.book_id = b.id AND l.rating IS NOT NULL
       ORDER BY COALESCE(l.finished_on, l.created_at) DESC, l.id DESC LIMIT 1) AS my_rating,
-    (SELECT MAX(finished_on) FROM logs l WHERE l.book_id = b.id) AS last_finished
-  FROM books b LEFT JOIN shelf s ON s.book_id = b.id`;
+    (SELECT MAX(finished_on) FROM logs l WHERE l.book_id = b.id) AS last_finished,
+    al.id AS active_loan_id, al.borrower AS active_loan_borrower,
+    al.lent_on AS active_loan_lent_on, al.notes AS active_loan_notes
+  FROM books b
+  LEFT JOIN shelf s ON s.book_id = b.id
+  LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL`;
 
 export function getBookRow(id) {
   return db.prepare(`${BOOK_SELECT} WHERE b.id = ?`).get(id);
@@ -152,7 +164,8 @@ export function searchLocal(q) {
       OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.book_id = b.id)
       OR EXISTS (SELECT 1 FROM favorites f WHERE f.book_id = b.id)
       OR EXISTS (SELECT 1 FROM quotes q WHERE q.book_id = b.id)
-      OR EXISTS (SELECT 1 FROM progress p WHERE p.book_id = b.id))
+      OR EXISTS (SELECT 1 FROM progress p WHERE p.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = b.id))
     LIMIT 5`).all(`%${q.trim()}%`).map(presentBook);
 }
 
@@ -212,6 +225,7 @@ export async function bookPage(id) {
     },
     progress,
     logs: db.prepare('SELECT * FROM logs WHERE book_id = ? ORDER BY COALESCE(finished_on, created_at) DESC, id DESC').all(id).map(presentLog),
+    loans: db.prepare('SELECT * FROM loans WHERE book_id = ? ORDER BY (returned_on IS NOT NULL), lent_on DESC, id DESC').all(id).map(presentLoan),
     quotes: db.prepare('SELECT * FROM quotes WHERE book_id = ? ORDER BY COALESCE(page, 999999), id').all(id),
     lists: db.prepare('SELECT l.id, l.title FROM lists l JOIN list_items i ON i.list_id = l.id WHERE i.book_id = ?').all(id),
     collections: bookCollections(id),
@@ -276,7 +290,12 @@ const asInt = (v) => {
 };
 const asDate = (v) => {
   if (v === undefined || v === null || v === '') return null;
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(v))) throw new HttpError(400, 'Data inválida.');
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) throw new HttpError(400, 'Data inválida.');
+  const [y, m, d] = v.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+    throw new HttpError(400, 'Data inválida.');
+  }
   return v;
 };
 const asIsbn = (v) => {
@@ -447,6 +466,9 @@ export function updateShelf(bookId, body) {
     if (replayed) return replayed;
     const existing = requireBook(bookId);
     checkShelfConflict(existing, body.expected);
+    if (owned !== undefined && !owned.includes('physical') && hasActiveLoan(bookId)) {
+      throw new HttpError(409, 'Registre a devolução antes de remover a posse física.', { code: 'active_loan' });
+    }
     ensureShelf(bookId);
     const prev = db.prepare('SELECT status FROM shelf WHERE book_id = ?').get(bookId);
     if (body.status !== undefined) {
@@ -549,14 +571,111 @@ function readingEstimate(book, progress, day, after) {
 }
 
 export function shelfList({ status, q }) {
-  const where = [`(s.status IS NOT NULL OR s.owned_formats != '[]' OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id))`];
+  const where = [`(s.status IS NOT NULL OR s.owned_formats != '[]' OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id) OR al.id IS NOT NULL)`];
   const args = [];
-  if (status && status !== 'all') { where.push('s.status = ?'); args.push(status); }
+  if (status === 'lent') {
+    where.push('al.id IS NOT NULL');
+  } else if (status && status !== 'all') {
+    where.push('s.status = ?');
+    args.push(status);
+  }
   if (q) { where.push('(b.title LIKE ? OR b.authors LIKE ?)'); args.push(`%${q}%`, `%${q}%`); }
+  const orderBy = status === 'lent'
+    ? 'al.lent_on DESC, al.id DESC'
+    : 'COALESCE((SELECT MAX(finished_on) FROM logs l WHERE l.book_id = b.id), s.updated_at, b.created_at) DESC';
   return db.prepare(`${BOOK_SELECT} WHERE ${where.join(' AND ')}
-    ORDER BY COALESCE((SELECT MAX(finished_on) FROM logs l WHERE l.book_id = b.id), s.updated_at, b.created_at) DESC`)
+    ORDER BY ${orderBy}`)
     // Os gêneros escolhem a tipografia da lombada.
     .all(...args).map((row) => ({ ...presentBook(row), genres: rec.genresOf(JSON.parse(row.subjects || '[]')) }));
+}
+
+// ---- Empréstimos ----
+
+function presentLoan(row) {
+  return {
+    id: row.id,
+    book_id: row.book_id,
+    borrower: row.borrower,
+    lent_on: row.lent_on,
+    returned_on: row.returned_on ?? null,
+    notes: row.notes ?? null,
+    created_at: row.created_at,
+  };
+}
+
+function hasActiveLoan(bookId) {
+  return !!db.prepare('SELECT 1 FROM loans WHERE book_id = ? AND returned_on IS NULL LIMIT 1').get(bookId);
+}
+
+export function createLoan(bookId, body = {}) {
+  const borrower = clampText(body.borrower, 120);
+  if (!borrower) throw new HttpError(400, 'Informe para quem o livro foi emprestado.');
+  const lentOn = body.lent_on !== undefined && body.lent_on !== null && body.lent_on !== '' ? asDate(body.lent_on) : today();
+  const notes = clampText(body.notes, 500);
+  return transaction(() => {
+    const book = requireBook(bookId);
+    if (!parseOwnedFormats(book.owned_formats).includes('physical')) {
+      throw new HttpError(400, 'Marque a posse física antes de registrar um empréstimo.');
+    }
+    if (hasActiveLoan(bookId)) {
+      throw new HttpError(409, 'Este exemplar já está emprestado.', { code: 'active_loan' });
+    }
+    const { lastInsertRowid } = db.prepare('INSERT INTO loans (book_id, borrower, lent_on, notes) VALUES (?, ?, ?, ?)')
+      .run(bookId, borrower, lentOn, notes);
+    return presentLoan(db.prepare('SELECT * FROM loans WHERE id = ?').get(lastInsertRowid));
+  });
+}
+
+export function updateLoan(id, body = {}) {
+  const existing = db.prepare('SELECT * FROM loans WHERE id = ?').get(id);
+  if (!existing) throw new HttpError(404, 'Empréstimo não encontrado.');
+  const borrower = body.borrower !== undefined ? clampText(body.borrower, 120) : existing.borrower;
+  if (!borrower) throw new HttpError(400, 'Informe para quem o livro foi emprestado.');
+  const lentOn = body.lent_on !== undefined ? asDate(body.lent_on) : existing.lent_on;
+  if (!lentOn) throw new HttpError(400, 'Informe a data do empréstimo.');
+  const notes = body.notes !== undefined ? clampText(body.notes, 500) : existing.notes;
+  const returnedOn = body.returned_on !== undefined ? asDate(body.returned_on) : existing.returned_on;
+  if (returnedOn && returnedOn < lentOn) {
+    throw new HttpError(400, 'A devolução não pode ser antes da data do empréstimo.');
+  }
+  return transaction(() => {
+    if (existing.returned_on !== null && returnedOn === null) {
+      const book = requireBook(existing.book_id);
+      if (!parseOwnedFormats(book.owned_formats).includes('physical')) {
+        throw new HttpError(400, 'Marque a posse física antes de reabrir o empréstimo.');
+      }
+      const conflict = db.prepare('SELECT 1 FROM loans WHERE book_id = ? AND returned_on IS NULL AND id != ? LIMIT 1')
+        .get(existing.book_id, id);
+      if (conflict) throw new HttpError(409, 'Este exemplar já está emprestado.', { code: 'active_loan' });
+    }
+    db.prepare('UPDATE loans SET borrower = ?, lent_on = ?, returned_on = ?, notes = ? WHERE id = ?')
+      .run(borrower, lentOn, returnedOn, notes, id);
+    return presentLoan(db.prepare('SELECT * FROM loans WHERE id = ?').get(id));
+  });
+}
+
+export function returnLoan(id, body = {}) {
+  const existing = db.prepare('SELECT * FROM loans WHERE id = ?').get(id);
+  if (!existing) throw new HttpError(404, 'Empréstimo não encontrado.');
+  if (existing.returned_on) throw new HttpError(409, 'Este empréstimo já foi marcado como devolvido.');
+  let returnedOn;
+  if (body?.returned_on !== undefined && body.returned_on !== null && body.returned_on !== '') {
+    returnedOn = asDate(body.returned_on);
+    if (returnedOn < existing.lent_on) {
+      throw new HttpError(400, 'A devolução não pode ser antes da data do empréstimo.');
+    }
+  } else {
+    const nowDay = today();
+    returnedOn = nowDay < existing.lent_on ? existing.lent_on : nowDay;
+  }
+  db.prepare('UPDATE loans SET returned_on = ? WHERE id = ?').run(returnedOn, id);
+  return presentLoan(db.prepare('SELECT * FROM loans WHERE id = ?').get(id));
+}
+
+export function deleteLoan(id) {
+  const existing = db.prepare('SELECT id FROM loans WHERE id = ?').get(id);
+  if (!existing) throw new HttpError(404, 'Empréstimo não encontrado.');
+  db.prepare('DELETE FROM loans WHERE id = ?').run(id);
 }
 
 // ---- Diário ----
@@ -780,11 +899,14 @@ function presentCollection(row) {
       (SELECT rating FROM logs l WHERE l.book_id = b.id AND l.rating IS NOT NULL
         ORDER BY COALESCE(l.finished_on, l.created_at) DESC, l.id DESC LIMIT 1) AS my_rating,
       (SELECT MAX(finished_on) FROM logs l WHERE l.book_id = b.id) AS last_finished,
+      al.id AS active_loan_id, al.borrower AS active_loan_borrower,
+      al.lent_on AS active_loan_lent_on, al.notes AS active_loan_notes,
       EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id) AS has_log,
       ci.position, ci.volume_label, ci.volume_key
     FROM collection_items ci
     JOIN books b ON b.id = ci.book_id
     LEFT JOIN shelf s ON s.book_id = b.id
+    LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
     WHERE ci.collection_id = ?
     ORDER BY ci.position, b.year IS NULL, b.year, b.title`).all(row.id)
     .map((r) => ({
@@ -901,6 +1023,9 @@ function applyShelfRule(bookId, { status, owned, isPrimary, applyOwnershipToAll,
   }
   if (owned !== undefined) {
     if (isPrimary) {
+      if (!owned.includes('physical') && hasActiveLoan(bookId)) {
+        throw new HttpError(409, 'Registre a devolução antes de remover a posse física.', { code: 'active_loan' });
+      }
       db.prepare(`UPDATE shelf SET owned_formats = ?, updated_at = datetime('now') WHERE book_id = ?`)
         .run(JSON.stringify(owned), bookId);
     } else if (applyOwnershipToAll && owned.length) {
@@ -987,7 +1112,8 @@ export function createCollection(body) {
           ? db.prepare(`SELECT ci.book_id,
                 (s.status IN ('reading', 'read', 'dropped') OR s.owned_formats != '[]'
                   OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = ci.book_id)
-                  OR EXISTS (SELECT 1 FROM quotes q WHERE q.book_id = ci.book_id)) AS has_personal
+                  OR EXISTS (SELECT 1 FROM quotes q WHERE q.book_id = ci.book_id)
+                  OR EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = ci.book_id)) AS has_personal
               FROM collection_items ci
               JOIN books b ON b.id = ci.book_id
               LEFT JOIN shelf s ON s.book_id = ci.book_id
@@ -999,7 +1125,8 @@ export function createCollection(body) {
           const incomingHasPersonal = !!db.prepare(`SELECT 1 FROM books b LEFT JOIN shelf s ON s.book_id = b.id
             WHERE b.id = ? AND (s.status IN ('reading', 'read', 'dropped') OR s.owned_formats != '[]'
               OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
-              OR EXISTS (SELECT 1 FROM quotes q WHERE q.book_id = b.id))`).get(item.bookId);
+              OR EXISTS (SELECT 1 FROM quotes q WHERE q.book_id = b.id)
+              OR EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = b.id))`).get(item.bookId);
           if (sameVolume.has_personal && !incomingHasPersonal && item.bookId !== primaryId) {
             db.prepare(`UPDATE collection_items SET
                 volume_label = COALESCE(volume_label, ?),
@@ -1255,6 +1382,7 @@ export function profile() {
       (SELECT COUNT(*) FROM lists) AS lists,
       (SELECT COUNT(*) FROM collections) AS collections,
       (SELECT COUNT(*) FROM quotes) AS quotes,
+      (SELECT COUNT(*) FROM loans WHERE returned_on IS NULL) AS lent,
       (SELECT COALESCE(SUM(b.pages), 0) FROM logs l JOIN books b ON b.id = l.book_id) AS pages`).get();
   return {
     name: getSetting('name', 'Leitor'),
@@ -1481,9 +1609,11 @@ export function exportAll() {
       EXISTS (SELECT 1 FROM shelf s WHERE s.book_id = b.id) OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
       OR EXISTS (SELECT 1 FROM list_items i WHERE i.book_id = b.id) OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.book_id = b.id)
       OR EXISTS (SELECT 1 FROM quotes c WHERE c.book_id = b.id) OR EXISTS (SELECT 1 FROM favorites f WHERE f.book_id = b.id)
-      OR EXISTS (SELECT 1 FROM progress p WHERE p.book_id = b.id) OR EXISTS (SELECT 1 FROM drops d WHERE d.book_id = b.id)`),
+      OR EXISTS (SELECT 1 FROM progress p WHERE p.book_id = b.id) OR EXISTS (SELECT 1 FROM drops d WHERE d.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = b.id)`),
     shelf: q('SELECT * FROM shelf'),
     logs: q('SELECT * FROM logs'),
+    loans: q('SELECT * FROM loans'),
     drops: q('SELECT * FROM drops'),
     progress: q('SELECT * FROM progress'),
     quotes: q('SELECT * FROM quotes'),
@@ -1504,17 +1634,29 @@ const csvCell = (v) => {
 };
 
 export function exportCsv() {
-  const rows = db.prepare(`SELECT b.title, b.authors, b.isbn, b.pages, b.year, l.rating, l.finished_on, l.started_on, l.reread, l.format, l.review, s.status, s.liked, s.owned_formats
-    FROM logs l JOIN books b ON b.id = l.book_id LEFT JOIN shelf s ON s.book_id = b.id
+  const rows = db.prepare(`SELECT b.title, b.authors, b.isbn, b.pages, b.year, l.rating, l.finished_on, l.started_on, l.reread, l.format, l.review, s.status, s.liked, s.owned_formats,
+      al.borrower AS loan_borrower, al.lent_on AS loan_lent_on, al.notes AS loan_notes
+    FROM logs l JOIN books b ON b.id = l.book_id
+    LEFT JOIN shelf s ON s.book_id = b.id
+    LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
     UNION ALL
-    SELECT b.title, b.authors, b.isbn, b.pages, b.year, NULL, NULL, s.started_on, 0, NULL, NULL, s.status, s.liked, s.owned_formats
-    FROM shelf s JOIN books b ON b.id = s.book_id
-    WHERE (s.status IS NOT NULL OR s.owned_formats != '[]') AND NOT EXISTS (SELECT 1 FROM logs l WHERE l.book_id = s.book_id)`).all();
-  const header = ['Título', 'Autores', 'ISBN', 'Páginas', 'Ano', 'Nota', 'Terminado em', 'Começado em', 'Releitura', 'Formato', 'Resenha', 'Status', 'Marcou', 'Posse'];
+    SELECT b.title, b.authors, b.isbn, b.pages, b.year, NULL, NULL, s.started_on, 0, NULL, NULL, s.status, s.liked, s.owned_formats,
+      al.borrower AS loan_borrower, al.lent_on AS loan_lent_on, al.notes AS loan_notes
+    FROM books b
+    LEFT JOIN shelf s ON s.book_id = b.id
+    LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
+    WHERE (s.status IS NOT NULL OR (s.owned_formats IS NOT NULL AND s.owned_formats != '[]') OR al.id IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)`).all();
+  const header = [
+    'Título', 'Autores', 'ISBN', 'Páginas', 'Ano', 'Nota', 'Terminado em', 'Começado em',
+    'Releitura', 'Formato', 'Resenha', 'Status', 'Marcou', 'Posse',
+    'Emprestado para', 'Emprestado em', 'Obs. empréstimo',
+  ];
   const lines = rows.map((r) => [
     r.title, JSON.parse(r.authors || '[]').join('; '), r.isbn, r.pages, r.year,
     r.rating ? r.rating / 2 : '', r.finished_on, r.started_on, r.reread ? 'sim' : '', r.format, r.review, r.status, r.liked ? 'sim' : '',
     parseOwnedFormats(r.owned_formats).join('; '),
+    r.loan_borrower, r.loan_lent_on, r.loan_notes,
   ].map(csvCell).join(','));
   return [header.join(','), ...lines].join('\n');
 }
@@ -1522,7 +1664,7 @@ export function exportCsv() {
 // ---- Dados de exemplo ----
 
 export function hasDemoData() {
-  return !!db.prepare(`SELECT 1 FROM logs WHERE demo = 1 UNION SELECT 1 FROM shelf WHERE demo = 1 UNION SELECT 1 FROM lists WHERE demo = 1 UNION SELECT 1 FROM collections WHERE demo = 1 LIMIT 1`).get();
+  return !!db.prepare(`SELECT 1 FROM logs WHERE demo = 1 UNION SELECT 1 FROM shelf WHERE demo = 1 UNION SELECT 1 FROM lists WHERE demo = 1 UNION SELECT 1 FROM collections WHERE demo = 1 UNION SELECT 1 FROM loans WHERE demo = 1 LIMIT 1`).get();
 }
 
 // Remove só o que foi semeado; o que o usuário registrou continua lá.
@@ -1535,8 +1677,11 @@ export function clearDemoData() {
       DELETE FROM quotes WHERE demo = 1;
       DELETE FROM progress WHERE demo = 1;
       DELETE FROM drops WHERE demo = 1;
+      DELETE FROM loans WHERE demo = 1;
       DELETE FROM logs WHERE demo = 1;
-      DELETE FROM shelf WHERE demo = 1 AND NOT EXISTS (SELECT 1 FROM logs l WHERE l.book_id = shelf.book_id);
+      DELETE FROM shelf WHERE demo = 1
+        AND NOT EXISTS (SELECT 1 FROM logs l WHERE l.book_id = shelf.book_id)
+        AND NOT EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = shelf.book_id);
       UPDATE shelf SET demo = 0;
     `);
     // A meta só é apagada se ainda for a da demonstração, não uma que o usuário definiu.

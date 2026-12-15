@@ -7,6 +7,10 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
+### Adicionado
+
+- Controle de empréstimos de exemplares físicos (`loans`), com registro de destinatário, data e observação na página do livro, devolução em um toque com histórico recolhido, bloqueio de remoção da posse física enquanto emprestado, aba e filtros de Emprestados com indicadores nas lombadas, capas e BookPeek, além de exportação/restauração JSON e CSV (com proteção contra fórmulas).
+
 ## [1.2.0] - 2026-12-10
 
 ### Adicionado

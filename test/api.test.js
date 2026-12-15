@@ -1453,3 +1453,257 @@ test('abandono sincronizado da fila offline usa on_day como data, e dropped_on e
   await call('PUT', `/books/${explicit.id}/shelf`, { status: 'dropped', on_day: '2026-01-02', dropped_on: '2025-06-01' });
   assert.equal(db.prepare('SELECT dropped_on FROM drops WHERE book_id = ?').get(explicit.id).dropped_on, '2025-06-01');
 });
+
+test('empréstimos: exige posse física, bloqueia duplicata e preserva status ao devolver', async () => {
+  const book = await newBook('Livro Emprestável', { isbn: '9788500000901' });
+
+  // Sem posse física não pode emprestar.
+  const noPhysical = await call('POST', `/books/${book.id}/loans`, { borrower: 'Ana', lent_on: '2026-05-01' });
+  assert.equal(noPhysical.status, 400);
+
+  await call('PUT', `/books/${book.id}/shelf`, { status: 'want', owned_formats: ['ebook'] });
+  const onlyEbook = await call('POST', `/books/${book.id}/loans`, { borrower: 'Ana', lent_on: '2026-05-01' });
+  assert.equal(onlyEbook.status, 400);
+
+  // Marca posse física + validações de entrada.
+  await call('PUT', `/books/${book.id}/shelf`, { owned_formats: ['physical', 'ebook'] });
+  assert.equal((await call('POST', `/books/${book.id}/loans`, { borrower: '   ' })).status, 400);
+  assert.equal((await call('POST', `/books/${book.id}/loans`, { borrower: 'Ana', lent_on: '2026-02-30' })).status, 400);
+  assert.equal((await call('POST', `/books/inexistente/loans`, { borrower: 'Ana' })).status, 404);
+
+  // Cria empréstimo ativo.
+  const created = await call('POST', `/books/${book.id}/loans`, {
+    borrower: '  Ana Silva  ',
+    lent_on: '2026-05-10',
+    notes: '  Edição capa dura  ',
+  });
+  assert.equal(created.status, 200);
+  assert.equal(created.json.borrower, 'Ana Silva');
+  assert.equal(created.json.lent_on, '2026-05-10');
+  assert.equal(created.json.returned_on, null);
+  assert.equal(created.json.notes, 'Edição capa dura');
+
+  // Segundo empréstimo ativo no mesmo livro falha com 409.
+  const dup = await call('POST', `/books/${book.id}/loans`, { borrower: 'Bruno', lent_on: '2026-05-11' });
+  assert.equal(dup.status, 409);
+  assert.equal(dup.json.code, 'active_loan');
+
+  // Não permite remover posse física enquanto emprestado (mas permite alterar outros formatos).
+  const removePhysical = await call('PUT', `/books/${book.id}/shelf`, { owned_formats: ['ebook'] });
+  assert.equal(removePhysical.status, 409);
+  assert.equal(removePhysical.json.code, 'active_loan');
+
+  const removePhysicalViaCol = await call('POST', '/collections', {
+    title: 'Coleção Teste Empréstimo',
+    items: [{ book_id: book.id }],
+    apply_shelf: { primary_book_id: book.id, owned_formats: ['ebook'] },
+  });
+  assert.equal(removePhysicalViaCol.status, 409);
+
+  const dropEbookOnly = await call('PUT', `/books/${book.id}/shelf`, { owned_formats: ['physical'] });
+  assert.equal(dropEbookOnly.status, 200);
+  assert.deepEqual(dropEbookOnly.json.owned_formats, ['physical']);
+  assert.equal(dropEbookOnly.json.active_loan.borrower, 'Ana Silva');
+
+  // Estante, livro e perfil refletem o empréstimo ativo sem alterar o status de leitura.
+  const page = (await call('GET', `/books/${book.id}`)).json;
+  assert.equal(page.book.status, 'want');
+  assert.equal(page.book.active_loan.id, created.json.id);
+  assert.equal(page.loans.length, 1);
+
+  const lentShelf = (await call('GET', '/shelf?status=lent')).json;
+  assert.ok(lentShelf.some((b) => b.id === book.id && b.active_loan?.borrower === 'Ana Silva'));
+  assert.ok((await call('GET', '/profile')).json.counts.lent >= 1);
+
+  // Edição do empréstimo ativo e validações.
+  assert.equal((await call('PATCH', `/loans/${created.json.id}`, { borrower: '' })).status, 400);
+  assert.equal((await call('PATCH', `/loans/${created.json.id}`, { lent_on: 'ontem' })).status, 400);
+  const edited = await call('PATCH', `/loans/${created.json.id}`, { borrower: 'Ana Clara', notes: 'Devolver em junho' });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.json.borrower, 'Ana Clara');
+  assert.equal(edited.json.notes, 'Devolver em junho');
+
+  // Devolução rejeita data anterior ao empréstimo; devolução válida mantém posse e status e registra histórico.
+  assert.equal((await call('POST', `/loans/${created.json.id}/return`, { returned_on: '2026-05-09' })).status, 400);
+  const returned = await call('POST', `/loans/${created.json.id}/return`, { returned_on: '2026-05-20' });
+  assert.equal(returned.status, 200);
+  assert.equal(returned.json.returned_on, '2026-05-20');
+  assert.equal((await call('POST', `/loans/${created.json.id}/return`, {})).status, 409);
+
+  const afterReturn = (await call('GET', `/books/${book.id}`)).json;
+  assert.equal(afterReturn.book.status, 'want');
+  assert.deepEqual(afterReturn.book.owned_formats, ['physical']);
+  assert.equal(afterReturn.book.active_loan, null);
+  assert.equal(afterReturn.loans.length, 1);
+  assert.equal(afterReturn.loans[0].returned_on, '2026-05-20');
+
+  // Novo empréstimo após devolução funciona e fica antes do histórico.
+  const second = await call('POST', `/books/${book.id}/loans`, { borrower: 'Carlos', lent_on: '2026-06-01' });
+  assert.equal(second.status, 200);
+  const withHistory = (await call('GET', `/books/${book.id}`)).json;
+  assert.equal(withHistory.book.active_loan.borrower, 'Carlos');
+  assert.deepEqual(withHistory.loans.map((l) => [l.borrower, l.returned_on]), [
+    ['Carlos', null],
+    ['Ana Clara', '2026-05-20'],
+  ]);
+
+  // Não pode reabrir empréstimo antigo enquanto houver outro ativo.
+  assert.equal((await call('PATCH', `/loans/${created.json.id}`, { returned_on: null })).status, 409);
+
+  // Excluir empréstimo ativo libera o exemplar e permite remover posse física.
+  assert.equal((await call('DELETE', '/loans/999999')).status, 404);
+  assert.equal((await call('DELETE', `/loans/${second.json.id}`)).status, 200);
+  assert.equal((await call('PUT', `/books/${book.id}/shelf`, { owned_formats: [] })).status, 200);
+
+  // Sem posse física não pode reabrir empréstimo devolvido.
+  assert.equal((await call('PATCH', `/loans/${created.json.id}`, { returned_on: null })).status, 400);
+});
+
+test('empréstimos: livro só no acervo, exportação/restauração JSON e CSV seguros contra fórmulas e clearDemoData', async () => {
+  db.exec(`DELETE FROM loans; DELETE FROM drops; DELETE FROM logs; DELETE FROM progress; DELETE FROM quotes; DELETE FROM favorites; DELETE FROM list_items; DELETE FROM lists; DELETE FROM collection_items; DELETE FROM collections; DELETE FROM shelf; DELETE FROM books;`);
+
+  // Livro apenas no acervo físico (sem status e sem logs) com caracteres perigosos para CSV.
+  const onlyOwned = await newBook('Acervo Sem Status', { isbn: '9788500000910', owned_formats: ['physical'] });
+  const loan1 = (await call('POST', `/books/${onlyOwned.id}/loans`, {
+    borrower: '=HYPERLINK("http://evil")',
+    lent_on: '2026-04-01',
+    notes: '+1+2@teste',
+  })).json;
+
+  // Livro com múltiplas leituras + empréstimo devolvido + empréstimo ativo.
+  const withLogs = await newBook('Com Leituras e Empréstimos', { isbn: '9788500000911', owned_formats: ['physical'] });
+  await call('POST', `/books/${withLogs.id}/logs`, { finished_on: '2025-01-10', rating: 8 });
+  await call('POST', `/books/${withLogs.id}/logs`, { finished_on: '2026-01-10', rating: 10, reread: true });
+  const past = (await call('POST', `/books/${withLogs.id}/loans`, { borrower: 'Diana', lent_on: '2026-02-01', notes: 'Voltou intacto' })).json;
+  await call('POST', `/loans/${past.id}/return`, { returned_on: '2026-02-15' });
+  await call('POST', `/books/${withLogs.id}/loans`, { borrower: 'Eduardo', lent_on: '2026-04-12' });
+
+  // Livro só-acervo aparece em /shelf?status=all e /shelf?status=lent mesmo sem status.
+  const shelfAll = (await call('GET', '/shelf?status=all')).json;
+  const onlyOwnedOnShelf = shelfAll.find((b) => b.id === onlyOwned.id);
+  assert.ok(onlyOwnedOnShelf);
+  assert.equal(onlyOwnedOnShelf.status, null);
+  assert.equal(onlyOwnedOnShelf.active_loan.id, loan1.id);
+
+  // Exportação CSV inclui o livro só-acervo e neutraliza fórmulas nos campos de empréstimo.
+  const csv = (await call('GET', '/export.csv')).text;
+  const rows = parseCsv(csv);
+  const onlyRow = rows.find((r) => r['Título'] === 'Acervo Sem Status');
+  assert.ok(onlyRow, 'livro só-acervo entra no CSV');
+  assert.equal(onlyRow['Status'], '');
+  assert.equal(onlyRow['Posse'], 'physical');
+  assert.equal(onlyRow['Emprestado para'], `'=HYPERLINK("http://evil")`);
+  assert.equal(onlyRow['Emprestado em'], '2026-04-01');
+  assert.equal(onlyRow['Obs. empréstimo'], `'+1+2@teste`);
+
+  // Exportação JSON inclui a tabela loans completa (ativo + histórico).
+  const exportedJson = (await call('GET', '/export.json')).json;
+  assert.equal(exportedJson.loans.length, 3);
+
+  // Restauração JSON idempotente (preserva ativo e histórico).
+  db.exec(`DELETE FROM loans; DELETE FROM logs; DELETE FROM shelf; DELETE FROM books;`);
+  const impJson1 = await call('POST', '/import', JSON.stringify(exportedJson));
+  assert.equal(impJson1.status, 200);
+  const impJson2 = await call('POST', '/import', JSON.stringify(exportedJson));
+  assert.equal(impJson2.status, 200);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM loans').get().n, 3);
+  const restoredOnly = (await call('GET', `/books/${onlyOwned.id}`)).json;
+  assert.equal(restoredOnly.book.status, null);
+  assert.equal(restoredOnly.book.active_loan.borrower, '=HYPERLINK("http://evil")');
+  assert.equal(restoredOnly.book.active_loan.notes, '+1+2@teste');
+  const restoredWithLogs = (await call('GET', `/books/${withLogs.id}`)).json;
+  assert.equal(restoredWithLogs.loans.length, 2);
+  assert.equal(restoredWithLogs.book.active_loan.borrower, 'Eduardo');
+
+  // Reimportação CSV idempotente (inclusive livro com 2 linhas de log e fórmulas desescapadas).
+  db.exec(`DELETE FROM loans; DELETE FROM logs; DELETE FROM shelf; DELETE FROM books;`);
+  assert.equal((await call('POST', '/import', csv)).status, 200);
+  assert.equal((await call('POST', '/import', csv)).status, 200);
+  const afterCsv = (await call('GET', '/shelf?status=lent')).json;
+  assert.equal(afterCsv.length, 2);
+  const csvOnly = afterCsv.find((b) => b.title === 'Acervo Sem Status');
+  assert.equal(csvOnly.status, null);
+  assert.deepEqual(csvOnly.owned_formats, ['physical']);
+  assert.equal(csvOnly.active_loan.borrower, '=HYPERLINK("http://evil")');
+  assert.equal(csvOnly.active_loan.notes, '+1+2@teste');
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM loans').get().n, 2);
+
+  // clearDemoData remove empréstimos demo e preserva empréstimos reais (e a posse do livro demo).
+  const demoBook = await newBook('Livro Demo Empréstimo');
+  db.prepare(`INSERT INTO shelf (book_id, status, owned_formats, demo) VALUES (?, 'read', '["physical"]', 1)`).run(demoBook.id);
+  db.prepare(`INSERT INTO loans (book_id, borrower, lent_on, demo) VALUES (?, 'Demo Amigo', '2026-03-01', 1)`).run(demoBook.id);
+  const demoWithRealLoan = await newBook('Livro Demo Com Empréstimo Real');
+  db.prepare(`INSERT INTO shelf (book_id, status, owned_formats, demo) VALUES (?, NULL, '["physical"]', 1)`).run(demoWithRealLoan.id);
+  await call('POST', `/books/${demoWithRealLoan.id}/loans`, { borrower: 'Pessoa Real', lent_on: '2026-04-20' });
+  await call('POST', '/demo/clear');
+  assert.equal((await call('GET', `/books/${demoBook.id}`)).json.loans.length, 0);
+  const kept = (await call('GET', `/books/${demoWithRealLoan.id}`)).json;
+  assert.equal(kept.book.active_loan?.borrower, 'Pessoa Real');
+  assert.deepEqual(kept.book.owned_formats, ['physical']);
+});
+
+test('migração automática cria tabela loans em banco existente sem perder dados', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { DatabaseSync } = await import('node:sqlite');
+  const legacyDir = mkdtempSync(join(tmpdir(), 'orelha-legacy-loans-'));
+  try {
+    const legacyDb = new DatabaseSync(join(legacyDir, 'orelha.sqlite'));
+    legacyDb.exec(`
+      CREATE TABLE books (
+        id TEXT PRIMARY KEY,
+        ol_key TEXT UNIQUE,
+        title TEXT NOT NULL,
+        title_is_pt INTEGER NOT NULL DEFAULT 0,
+        original_title TEXT,
+        subtitle TEXT,
+        authors TEXT NOT NULL DEFAULT '[]',
+        year INTEGER,
+        pages INTEGER,
+        isbn TEXT,
+        cover_id INTEGER,
+        cover_isbn TEXT,
+        cover_file TEXT,
+        color TEXT,
+        description TEXT,
+        subjects TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT 'openlibrary',
+        user_edited INTEGER NOT NULL DEFAULT 0,
+        details_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE shelf (
+        book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+        status TEXT CHECK (status IN ('want','reading','read','dropped')),
+        liked INTEGER NOT NULL DEFAULT 0,
+        current_page INTEGER,
+        started_on TEXT,
+        owned_formats TEXT NOT NULL DEFAULT '[]',
+        demo INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO books (id, title, authors, source) VALUES ('leg_1', 'Livro Antigo', '["Autora"]', 'manual');
+      INSERT INTO shelf (book_id, status, owned_formats) VALUES ('leg_1', 'read', '["physical"]');
+    `);
+    legacyDb.close();
+
+    const script = `
+      import assert from 'node:assert/strict';
+      const { db } = await import('./server/db.js');
+      const { createLoan, bookPage } = await import('./server/library.js');
+      const loan = createLoan('leg_1', { borrower: 'Mariana', lent_on: '2026-05-05' });
+      assert.equal(loan.borrower, 'Mariana');
+      const page = await bookPage('leg_1');
+      assert.equal(page.book.title, 'Livro Antigo');
+      assert.equal(page.book.status, 'read');
+      assert.equal(page.book.active_loan.borrower, 'Mariana');
+      db.close();
+    `;
+    execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: join(import.meta.dirname, '..'),
+      env: { ...process.env, ORELHA_DATA_DIR: legacyDir, ORELHA_NO_ENRICH: '1', ORELHA_NO_QUOTES: '1' },
+      stdio: 'pipe',
+    });
+  } finally {
+    rmSync(legacyDir, { recursive: true, force: true });
+  }
+});

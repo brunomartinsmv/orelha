@@ -142,6 +142,19 @@ CREATE TABLE IF NOT EXISTS drops (
 CREATE INDEX IF NOT EXISTS drops_book ON drops(book_id);
 CREATE INDEX IF NOT EXISTS drops_date ON drops(dropped_on);
 
+CREATE TABLE IF NOT EXISTS loans (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  borrower TEXT NOT NULL,
+  lent_on TEXT NOT NULL,
+  returned_on TEXT,
+  notes TEXT,
+  demo INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS loans_book ON loans(book_id);
+CREATE UNIQUE INDEX IF NOT EXISTS loans_active_book ON loans(book_id) WHERE returned_on IS NULL;
+
 CREATE TABLE IF NOT EXISTS api_cache (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,

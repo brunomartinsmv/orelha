@@ -399,9 +399,14 @@ export function BookPickerSheet({ title, onPick, onClose }) {
   <//>`;
 }
 
-export function OwnedPicker({ value = [], onChange, label = 'Você já tem este livro?' }) {
+export function OwnedPicker({ value = [], onChange, label = 'Você já tem este livro?', lockedFormats = [], onLocked }) {
   const set = new Set(value);
+  const locked = new Set(lockedFormats);
   const toggle = (id) => {
+    if (set.has(id) && locked.has(id)) {
+      onLocked?.(id);
+      return;
+    }
     const next = new Set(set);
     if (next.has(id)) next.delete(id);
     else next.add(id);
@@ -611,7 +616,11 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
             </div>
           </div>`}
 
-      <${OwnedPicker} value=${owned} onChange=${setOwned} />
+      <${OwnedPicker}
+        value=${owned}
+        onChange=${setOwned}
+        lockedFormats=${book.active_loan ? ['physical'] : []}
+        onLocked=${() => toast('Registre a devolução antes de remover a posse física.', 'err')} />
 
       <div class="field">
         <span class="field-label">Coleção</span>
@@ -791,6 +800,90 @@ export function MissingPagesSheet({ books, onClose }) {
       <div class="sticky-save">
         <button class="btn primary block" disabled=${saving || !filledEntries.length}>
           ${saving ? 'Salvando…' : filledEntries.length ? `Salvar ${plural(filledEntries.length, 'livro', 'livros')}` : 'Preencha ao menos um livro'}
+        </button>
+      </div>
+    </form>
+  <//>`;
+}
+
+export function LoanSheet({ book, loan = null, onClose }) {
+  const editing = !!loan;
+  const today = localDate();
+  const yesterday = localDate(-1);
+  const [borrower, setBorrower] = useState(loan?.borrower ?? '');
+  const [lentOn, setLentOn] = useState(loan?.lent_on ?? today);
+  const [returnedOn, setReturnedOn] = useState(loan?.returned_on ?? '');
+  const [notes, setNotes] = useState(loan?.notes ?? '');
+  const [saving, setSaving] = useState(false);
+
+  const mode = lentOn === today ? 'today' : lentOn === yesterday ? 'yesterday' : 'other';
+
+  const save = async (e) => {
+    e.preventDefault();
+    if (!borrower.trim() || !lentOn || saving) return;
+    if (editing && loan.returned_on && returnedOn && returnedOn < lentOn) {
+      toast('A devolução não pode ser antes da data do empréstimo.', 'err');
+      return;
+    }
+    setSaving(true);
+    const body = {
+      borrower: borrower.trim(),
+      lent_on: lentOn,
+      notes: notes.trim() || null,
+      ...(editing && loan.returned_on ? { returned_on: returnedOn || null } : {}),
+    };
+    const result = await act(
+      () => (editing
+        ? api(`/loans/${loan.id}`, { method: 'PATCH', body })
+        : api(`/books/${encodeURIComponent(book.id)}/loans`, { method: 'POST', body })),
+      editing ? 'Empréstimo atualizado.' : 'Empréstimo registrado.',
+    );
+    setSaving(false);
+    if (result) onClose();
+  };
+
+  const remove = async () => {
+    if (!confirm('Apagar este registro de empréstimo?')) return;
+    const ok = await act(() => api(`/loans/${loan.id}`, { method: 'DELETE' }), 'Registro de empréstimo apagado.');
+    if (ok) onClose();
+  };
+
+  return html`<${Sheet} title=${editing ? 'Editar empréstimo' : 'Emprestar exemplar'} onClose=${onClose}>
+    <form onSubmit=${save}>
+      <div class="sheet-log-book">
+        <${Cover} book=${book} />
+        <div><div class="t">${book.title}</div><div class="muted" style="font-size:14px">${authorLine(book)}</div></div>
+      </div>
+
+      <label class="field">
+        <span>Para quem</span>
+        <input class="input" required maxlength="120" autofocus=${!editing} placeholder="Nome de quem pegou o livro" value=${borrower} onInput=${(e) => setBorrower(e.target.value)} />
+      </label>
+
+      <div class="field">
+        <span class="field-label">Emprestado em</span>
+        <div class="seg">
+          <button type="button" class=${mode === 'today' ? 'on' : ''} onClick=${() => setLentOn(today)}>Hoje</button>
+          <button type="button" class=${mode === 'yesterday' ? 'on' : ''} onClick=${() => setLentOn(yesterday)}>Ontem</button>
+          <button type="button" class=${mode === 'other' ? 'on' : ''} onClick=${() => { if (mode !== 'other') setLentOn(localDate(-2)); }}>Outro dia</button>
+        </div>
+        ${mode === 'other' && html`<input class="input" style="margin-top:8px" type="date" required aria-label="Data do empréstimo" max=${loan?.lent_on && loan.lent_on > today ? loan.lent_on : today} value=${lentOn} onInput=${(e) => setLentOn(e.target.value)} />`}
+      </div>
+
+      ${editing && loan.returned_on && html`<label class="field">
+        <span>Devolvido em</span>
+        <input class="input" type="date" required min=${lentOn} max=${loan.returned_on > today ? loan.returned_on : today} value=${returnedOn} onInput=${(e) => setReturnedOn(e.target.value)} />
+      </label>`}
+
+      <label class="field">
+        <span>Observação (opcional)</span>
+        <textarea class="input" rows="3" maxlength="500" placeholder="Ex.: combinado devolver no próximo encontro." value=${notes} onInput=${(e) => setNotes(e.target.value)}></textarea>
+      </label>
+
+      ${editing && html`<button type="button" class="btn danger block" style="margin-top:18px" onClick=${remove}><${Icon.trash} /> Apagar registro</button>`}
+      <div class="sticky-save">
+        <button class="btn primary block" disabled=${saving || !borrower.trim() || !lentOn || (editing && loan.returned_on && !returnedOn)}>
+          ${saving ? 'Salvando…' : editing ? 'Salvar alterações' : 'Registrar empréstimo'}
         </button>
       </div>
     </form>

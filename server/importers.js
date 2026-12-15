@@ -290,6 +290,9 @@ function fromPortugueseCsv(r) {
     liked: parseBool(get('marcou', 'favorito', 'curtiu')) || shelf.liked,
     format: parseFormat(get('formato', 'tipo', 'midia')),
     owned_formats: parseOwnedCell(get('posse', 'tenho', 'owned', 'owned formats')),
+    loan_borrower: unescapeCsvCell(get('emprestado para', 'borrower')) || null,
+    loan_lent_on: normalizeDate(get('emprestado em', 'data emprestimo', 'data do emprestimo', 'lent on')),
+    loan_notes: unescapeCsvCell(get('obs emprestimo', 'observacao emprestimo', 'nota emprestimo', 'loan notes')) || null,
   };
 }
 
@@ -408,6 +411,22 @@ export function importCsv(text) {
         const existingOwned = parseOwnedFormats(curShelf?.owned_formats);
         const merged = OWNED_FORMATS.filter((f) => existingOwned.includes(f) || item.owned_formats.includes(f));
         db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(merged), bookId);
+      }
+      const loanBorrower = item.loan_borrower ? item.loan_borrower.trim().slice(0, 120) : null;
+      if (loanBorrower) {
+        const curShelf = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
+        const existingOwned = parseOwnedFormats(curShelf?.owned_formats);
+        if (!existingOwned.includes('physical')) {
+          const nextOwned = OWNED_FORMATS.filter((f) => f === 'physical' || existingOwned.includes(f));
+          db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(nextOwned), bookId);
+        }
+        const existingActive = db.prepare('SELECT id FROM loans WHERE book_id = ? AND returned_on IS NULL LIMIT 1').get(bookId);
+        if (!existingActive) {
+          const lentOn = item.loan_lent_on || new Date().toLocaleDateString('en-CA');
+          const loanNotes = item.loan_notes ? item.loan_notes.trim().slice(0, 500) : null;
+          db.prepare('INSERT INTO loans (book_id, borrower, lent_on, notes) VALUES (?, ?, ?, ?)')
+            .run(bookId, loanBorrower, lentOn, loanNotes);
+        }
       }
       if (effectiveStatus || item.liked) {
         // Quando a linha tem um registro de diário, startedOn pertence a esse registro e não à leitura em andamento.
@@ -545,6 +564,8 @@ export function importOrelhaJson(data) {
 
     const preexistingLogs = db.prepare('SELECT * FROM logs').all();
     const usedLogIds = new Set();
+    const preexistingLoans = db.prepare('SELECT * FROM loans').all();
+    const usedLoanIds = new Set();
     const preexistingDrops = db.prepare('SELECT * FROM drops').all();
     const usedDropIds = new Set();
     const preexistingProgress = db.prepare('SELECT * FROM progress').all();
@@ -1054,6 +1075,49 @@ export function importOrelhaJson(data) {
       }
       db.prepare('INSERT INTO collection_items (collection_id, book_id, position, volume_label, volume_key) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING')
         .run(colId, bookId, pos, volLabel, volKey);
+    }
+
+    for (const ln of Array.isArray(data.loans) ? data.loans : []) {
+      const bookId = bookIdMap.get(safeBookId(ln?.book_id));
+      const borrower = ln?.borrower ? String(ln.borrower).trim().slice(0, 120) : '';
+      const lentOn = normalizeDate(ln?.lent_on);
+      const hasRawReturned = ln?.returned_on !== null && ln?.returned_on !== undefined && String(ln.returned_on).trim() !== '';
+      const returnedOn = hasRawReturned ? normalizeDate(ln.returned_on) : null;
+      if (!bookId || !borrower || !lentOn || (hasRawReturned && !returnedOn) || (returnedOn && returnedOn < lentOn)) {
+        result.skipped++;
+        continue;
+      }
+      const notes = ln?.notes ? String(ln.notes).trim().slice(0, 500) : null;
+      const demo = ln.demo ? 1 : 0;
+      const createdAt = safeTimestamp(ln.created_at);
+      const match = preexistingLoans.find((c) => !usedLoanIds.has(c.id)
+        && c.book_id === bookId
+        && c.borrower === borrower
+        && c.lent_on === lentOn
+        && (c.returned_on ?? null) === returnedOn
+        && (c.notes ?? null) === notes
+        && (!createdAt || c.created_at === createdAt));
+      if (match) {
+        usedLoanIds.add(match.id);
+        continue;
+      }
+      if (returnedOn === null) {
+        const active = db.prepare('SELECT 1 FROM loans WHERE book_id = ? AND returned_on IS NULL LIMIT 1').get(bookId);
+        if (active) {
+          result.skipped++;
+          continue;
+        }
+        db.prepare('INSERT INTO shelf (book_id) VALUES (?) ON CONFLICT(book_id) DO NOTHING').run(bookId);
+        const curShelf = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
+        const curOwned = parseOwnedFormats(curShelf?.owned_formats);
+        if (!curOwned.includes('physical')) {
+          const nextOwned = OWNED_FORMATS.filter((f) => f === 'physical' || curOwned.includes(f));
+          db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(nextOwned), bookId);
+        }
+      }
+      db.prepare(`INSERT INTO loans (book_id, borrower, lent_on, returned_on, notes, demo, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`)
+        .run(bookId, borrower, lentOn, returnedOn, notes, demo, createdAt);
     }
   });
 
