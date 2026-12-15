@@ -136,12 +136,13 @@ export function DiarySection({ onOpen, focus }) {
           <h3 class="month-head">${monthName(g.m)} ${g.y} <small>${plural(g.entries.length, 'livro', 'livros')}</small></h3>
           ${g.entries.map((entry) => {
             const { d, weekday } = parseDate(entry.finished_on);
-            return html`<a key=${entry.id} class="diary-row" href=${`/livro/${encodeURIComponent(entry.book.id)}`} onClick=${open(entry.book)}>
+            return html`<a key=${entry.id} class=${`diary-row ${entry.pending ? 'pending' : ''}`} href=${`/livro/${encodeURIComponent(entry.book.id)}`} onClick=${open(entry.book)}>
               <div class="diary-day">${d}<small>${weekday}</small></div>
               <${Cover} book=${entry.book} />
               <div style="min-width:0">
                 <div class="diary-title">${entry.book.title}</div>
                 <${Stars} value=${entry.rating} size=${13} />
+                ${entry.pending && html`<div class="muted" style="font-size:12px;margin-top:2px">aguardando sincronização</div>`}
               </div>
               <div class="diary-marks">
                 ${entry.reread && html`<span title="Releitura" aria-label="Releitura"><${Icon.reread} /></span>`}

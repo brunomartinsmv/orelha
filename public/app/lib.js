@@ -4,10 +4,10 @@ import {
   applyPendingToPath,
   classifyHttpResponse,
   createIndexedDbStore,
+  createMemoryCache,
   createMemoryStore,
   createStorageLock,
   createSyncEngine,
-  patchDataWithConfirmed,
 } from './sync.js';
 
 // ---------- API ----------
@@ -16,7 +16,7 @@ const listeners = { invalidate: new Set(), patch: new Set(), route: new Set(), t
 const emit = (name, value) => listeners[name].forEach((fn) => fn(value));
 const subscribe = (name, fn) => { listeners[name].add(fn); return () => listeners[name].delete(fn); };
 
-export let isOffline = false;
+export let isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
 function setOffline(value) {
   if (value !== isOffline) { isOffline = value; emit('offline', value); }
 }
@@ -57,7 +57,7 @@ export const onOffline = (fn) => subscribe('offline', fn);
 export const invalidate = () => emit('invalidate');
 
 // Mostra a última resposta na hora e revalida ao montar ou após qualquer mudança.
-const memory = new Map();
+const memory = createMemoryCache();
 
 // ---------- Fila de sincronização offline ----------
 
@@ -79,8 +79,8 @@ async function browserTransport({ method, path, body }) {
   const res = await fetch(`/api${path}`, {
     method,
     signal: AbortSignal.timeout(8_000),
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => null);
   return classifyHttpResponse(res, data);
@@ -117,11 +117,18 @@ async function revalidateAffectedCaches(confirmedOps) {
     if (!dataKeys.length) return;
     const opened = await Promise.all(dataKeys.map((k) => caches.open(k)));
     const paths = new Set(confirmedOps.flatMap(affectedPathsForOp));
+    const affectsDiaryOrStats = confirmedOps.some((op) => (
+      op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log' || op.kind === 'shelf'
+    ));
     for (const cache of opened) {
       const keys = await cache.keys();
       for (const req of keys) {
-        const pathname = new URL(req.url).pathname;
-        if (/^\/api\/collections\/\d+$/.test(pathname)) paths.add(pathname.slice(4));
+        const url = new URL(req.url);
+        const { pathname, search } = url;
+        if (/^\/api\/collections\/\d+$/.test(pathname)) paths.add(`${pathname.slice(4)}${search}`);
+        if (affectsDiaryOrStats && (pathname === '/api/diary' || pathname === '/api/diary/calendar' || pathname === '/api/stats')) {
+          paths.add(`${pathname.slice(4)}${search}`);
+        }
       }
     }
     await Promise.all([...paths].map(async (path) => {
@@ -144,10 +151,7 @@ const sync = createSyncEngine({
   },
   onItemConfirmed: (item, serverResult) => {
     setOffline(false);
-    for (const [path, entry] of memory.entries()) {
-      const patched = patchDataWithConfirmed(path, entry.data, item, serverResult);
-      if (patched !== entry.data) memory.set(path, { data: patched, fromCache: false });
-    }
+    memory.patchConfirmed(item, serverResult);
     emit('patch');
   },
   onDrained: (confirmedOps) => {
@@ -177,15 +181,17 @@ function scheduleRetry(state = sync.getState()) {
   }, delay);
 }
 
-// Outra aba mexeu na fila: recarrega os itens e os dados, para que uma confirmação feita lá
-// não faça esta aba voltar a mostrar a versão antiga (e gerar conflito falso na próxima edição).
+// Outra aba mexeu na fila: rebaixa o cache em memória para não preferir cópia antiga
+// sobre o cache atualizado do Service Worker se o servidor cair antes desta aba revalidar.
 function refreshFromOtherTab() {
+  memory.demoteAll();
   sync.reloadFromStore().catch(() => {}).finally(() => invalidate());
 }
 
 export async function initSync() {
   if (syncInitialized) return sync.getState();
   syncInitialized = true;
+  if (navigator.onLine === false) setOffline(true);
 
   if (typeof BroadcastChannel !== 'undefined') {
     try {
@@ -214,12 +220,16 @@ export async function initSync() {
     const state = sync.getState();
     if (state.pendingCount > 0 && !state.blockedItem) {
       sync.flush({ reason }).catch(() => {});
-    } else if (reason === 'online' || (reason === 'focus' && isOffline)) {
+    } else if (reason === 'online' || ((reason === 'focus' || reason === 'visible') && isOffline)) {
       invalidate();
     }
   };
 
   window.addEventListener('online', () => resume('online'));
+  window.addEventListener('offline', () => {
+    clearRetryTimer();
+    setOffline(true);
+  });
   window.addEventListener('focus', () => resume('focus'));
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') resume('visible');
@@ -296,6 +306,74 @@ export function queueShelfUpdate(book, { status, owned_formats } = {}) {
   });
 }
 
+export function queueCreateLog(book, payload, { hadLog = false } = {}) {
+  backoffStep = 0;
+  return sync.enqueue({
+    kind: 'log',
+    book,
+    payload,
+    meta: { had_log: !!hadLog },
+    expected: null,
+    waitMs: fastWait(),
+  });
+}
+
+export function queueUpdateLog(book, log, payload, { isLatestRated = false } = {}) {
+  backoffStep = 0;
+  return sync.enqueue({
+    kind: 'update_log',
+    book,
+    targetId: log.id,
+    payload,
+    expected: {
+      finished_on: log.finished_on ?? null,
+      started_on: log.started_on ?? null,
+      rating: log.rating ?? null,
+      review: log.review ?? null,
+      spoilers: !!log.spoilers,
+      reread: !!log.reread,
+      format: log.format ?? null,
+    },
+    meta: {
+      prev_finished_on: log.finished_on ?? null,
+      prev_rating: log.rating ?? null,
+      is_latest_rated: isLatestRated,
+    },
+    waitMs: fastWait(),
+  });
+}
+
+export function queueDeleteLog(book, log, { remainingLogs = null } = {}) {
+  backoffStep = 0;
+  return sync.enqueue({
+    kind: 'delete_log',
+    book,
+    targetId: log.id,
+    meta: {
+      finished_on: log.finished_on ?? null,
+      rating: log.rating ?? null,
+      remaining_logs: remainingLogs,
+    },
+    expected: null,
+    waitMs: fastWait(),
+  });
+}
+
+export function queueDeleteQuote(book, quote) {
+  backoffStep = 0;
+  return sync.enqueue({
+    kind: 'delete_quote',
+    book,
+    targetId: quote.id,
+    meta: {
+      text: quote.text || '',
+      page: quote.page ?? null,
+    },
+    expected: null,
+    waitMs: fastWait(),
+  });
+}
+
 export function syncNow() {
   backoffStep = 0;
   clearRetryTimer();
@@ -317,7 +395,7 @@ export function discardSyncItem(seq) {
 export function useFetch(path) {
   const syncState = useSyncState();
   const [state, setState] = useState(() => ({
-    raw: path ? memory.get(path)?.data : undefined,
+    raw: path ? memory.get(path) : undefined,
     error: null,
     loading: !!path,
   }));
@@ -326,24 +404,19 @@ export function useFetch(path) {
   useEffect(() => subscribe('invalidate', () => setVersion((v) => v + 1)), []);
   useEffect(() => subscribe('patch', () => {
     if (!path) return;
-    const entry = memory.get(path);
-    if (entry) setState((s) => (s.raw === entry.data ? s : { ...s, raw: entry.data }));
+    const nextRaw = memory.get(path);
+    if (nextRaw !== undefined) setState((s) => (s.raw === nextRaw ? s : { ...s, raw: nextRaw }));
   }), [path]);
 
   useEffect(() => {
     if (!path) { setState({ raw: undefined, error: null, loading: false }); return undefined; }
     const controller = new AbortController();
-    const cached = memory.get(path)?.data;
+    const cached = memory.get(path);
     setState((s) => ({ raw: cached ?? (version ? s.raw : undefined), error: null, loading: true }));
     apiDetailed(path, { signal: controller.signal })
       .then(({ data, fromCache }) => {
-        const prev = memory.get(path);
-        if (fromCache && prev && !prev.fromCache) {
-          setState({ raw: prev.data, error: null, loading: false });
-          return;
-        }
-        memory.set(path, { data, fromCache });
-        setState({ raw: data, error: null, loading: false });
+        const saved = memory.receive(path, data, { fromCache });
+        setState({ raw: saved, error: null, loading: false });
       })
       .catch((error) => { if (error.name !== 'AbortError') setState((s) => ({ ...s, error, loading: false })); });
     return () => controller.abort();

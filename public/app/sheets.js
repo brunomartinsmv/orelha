@@ -5,15 +5,20 @@ import {
   api,
   authorLine,
   discardSyncItem,
+  formatDate,
   invalidate,
   localDate,
   num,
   OWNED_FORMATS,
   ownedSummary,
   plural,
+  queueCreateLog,
+  queueDeleteLog,
   queueProgress,
   queueQuote,
   queueShelfUpdate,
+  queueUpdateLog,
+  ratingText,
   retrySyncItem,
   STATUS,
   syncNow,
@@ -35,7 +40,7 @@ function suggestedLogFormat(book) {
   return null;
 }
 
-export function LogSheet({ book, log, onClose, onSaved }) {
+export function LogSheet({ book, log, logs = null, onClose, onSaved }) {
   const editing = !!log;
   const [rating, setRating] = useState(log?.rating ?? null);
   const [finished, setFinished] = useState(editing ? log.finished_on : localDate());
@@ -52,26 +57,48 @@ export function LogSheet({ book, log, onClose, onSaved }) {
 
   const save = async (e) => {
     e.preventDefault();
+    if (saving) return;
     if (started && finished && started > finished) {
       toast('O início não pode ser depois do fim.', 'err');
       return;
     }
     setSaving(true);
     const body = { rating, finished_on: finished, started_on: started, review, spoilers, reread, format };
-    const result = await act(
-      () => (editing
-        ? api(`/logs/${log.id}`, { method: 'PATCH', body })
-        : api(`/books/${encodeURIComponent(book.id)}/logs`, { method: 'POST', body })),
-      editing ? 'Registro atualizado.' : 'Está no seu diário.',
-    );
+    const isLatestRated = editing && Array.isArray(logs) ? logs.find((l) => l.rating != null)?.id === log.id : false;
+    const hadLog = Array.isArray(logs) ? logs.length > 0 : (book.status === 'read' || book.last_finished != null);
+    const res = editing
+      ? await queueUpdateLog(book, log, body, { isLatestRated })
+      : await queueCreateLog(book, body, { hadLog });
     setSaving(false);
-    if (result) { onClose(); onSaved?.(); }
+    if (res.status === 'synced') {
+      toast(editing ? 'Registro atualizado.' : 'Está no seu diário.');
+      onClose();
+      onSaved?.();
+    } else if (res.status === 'queued') {
+      toast(editing ? 'Alteração salva na fila de sincronização.' : 'Leitura salva na fila de sincronização.');
+      onClose();
+      onSaved?.();
+    } else {
+      toast(res.error?.message || (editing ? 'Não foi possível atualizar o registro.' : 'Não foi possível registrar a leitura.'), 'err');
+      if (res.status === 'conflict') onClose();
+    }
   };
 
   const remove = async () => {
-    if (!confirm('Apagar este registro do diário?')) return;
-    const ok = await act(() => api(`/logs/${log.id}`, { method: 'DELETE' }), 'Registro apagado.');
-    if (ok) onClose();
+    if (saving || !confirm('Apagar este registro do diário?')) return;
+    setSaving(true);
+    const remainingLogs = Array.isArray(logs) ? Math.max(0, logs.length - 1) : null;
+    const res = await queueDeleteLog(book, log, { remainingLogs });
+    setSaving(false);
+    if (res.status === 'synced') {
+      toast('Registro apagado.');
+      onClose();
+    } else if (res.status === 'queued') {
+      toast('Exclusão salva na fila de sincronização.');
+      onClose();
+    } else {
+      toast(res.error?.message || 'Não foi possível apagar o registro.', 'err');
+    }
   };
 
   return html`<${Sheet} title=${editing ? 'Editar registro' : 'Registrar leitura'} onClose=${onClose}>
@@ -115,7 +142,7 @@ export function LogSheet({ book, log, onClose, onSaved }) {
         <input class="input" type="date" max=${finished || today} value=${started || ''} onInput=${(e) => setStarted(e.target.value || null)} />
       </label>
 
-      ${editing && html`<button type="button" class="btn danger block" style="margin-top:18px" onClick=${remove}><${Icon.trash} /> Apagar registro</button>`}
+      ${editing && html`<button type="button" class="btn danger block" style="margin-top:18px" disabled=${saving} onClick=${remove}><${Icon.trash} /> Apagar registro</button>`}
       <div class="sticky-save">
         <button class="btn primary block" disabled=${saving}>${saving ? 'Salvando…' : editing ? 'Salvar alterações' : 'Salvar no diário'}</button>
       </div>
@@ -252,6 +279,32 @@ function describeOp(item) {
     const prefix = item.payload.page != null ? `Trecho (p. ${num(item.payload.page)}): ` : 'Trecho: ';
     return `${prefix}“${preview}”`;
   }
+  if (item.kind === 'delete_quote') {
+    const clean = String(item.meta?.text || '').trim();
+    if (!clean) return 'Apagar trecho';
+    const preview = clean.length > 72 ? `${clean.slice(0, 69)}…` : clean;
+    return `Apagar trecho: “${preview}”`;
+  }
+  if (item.kind === 'log') {
+    return [
+      item.payload?.reread ? 'Registrar releitura' : 'Registrar leitura',
+      item.payload?.rating ? `${ratingText(item.payload.rating)} estrelas` : null,
+      item.payload?.finished_on ? formatDate(item.payload.finished_on) : null,
+    ].filter(Boolean).join(' · ');
+  }
+  if (item.kind === 'update_log') {
+    return [
+      'Editar registro do diário',
+      item.payload?.rating ? `${ratingText(item.payload.rating)} estrelas` : null,
+      item.payload?.finished_on ? formatDate(item.payload.finished_on) : null,
+    ].filter(Boolean).join(' · ');
+  }
+  if (item.kind === 'delete_log') {
+    return [
+      'Apagar registro do diário',
+      item.meta?.finished_on ? formatDate(item.meta.finished_on) : null,
+    ].filter(Boolean).join(' · ');
+  }
   if (item.payload.status !== undefined) {
     const statusText = item.payload.status
       ? `Status: ${STATUS[item.payload.status] || item.payload.status}`
@@ -267,8 +320,15 @@ function describeOp(item) {
   return 'Atualizar estante';
 }
 
-function describeServerState(current) {
+function describeServerState(current, item = null) {
   if (!current) return 'Alterado em outro aparelho';
+  if (item?.kind === 'update_log') {
+    return [
+      current.finished_on ? formatDate(current.finished_on) : 'sem data',
+      current.rating ? `${ratingText(current.rating)} estrelas` : null,
+      current.review ? 'com resenha' : null,
+    ].filter(Boolean).join(' · ');
+  }
   const parts = [current.status ? (STATUS[current.status] || current.status) : 'Sem status na estante'];
   if (current.current_page != null) parts.push(`pág. ${num(current.current_page)}`);
   return parts.join(' · ');
@@ -303,7 +363,7 @@ export function SyncSheet({ onClose }) {
             <p class="sync-item-meta">${describeOp(item)}</p>
             ${item.state === 'conflict' && html`<div class="sync-item-error">
               <p>${item.error?.message || 'Este livro foi alterado em outro aparelho antes da sincronização.'}</p>
-              <p class="muted" style="margin-top:4px">No servidor agora: ${describeServerState(item.error?.current)}</p>
+              <p class="muted" style="margin-top:4px">No servidor agora: ${describeServerState(item.error?.current, item)}</p>
             </div>`}
             ${item.state === 'error' && html`<div class="sync-item-error">
               <p>${item.error?.message || 'Não foi possível concluir a alteração.'}</p>
