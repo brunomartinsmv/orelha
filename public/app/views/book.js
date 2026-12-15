@@ -1,5 +1,5 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, formatDate, localDate, navigate, num, OWNED_FORMATS, plural, queueShelfStatus, queueShelfUpdate, ratingText, toast, useBookTone, useFetch } from '../lib.js';
+import { act, api, authorLine, formatDate, localDate, navigate, num, OWNED_FORMATS, plural, queueDeleteQuote, queueShelfStatus, queueShelfUpdate, ratingText, toast, useBookTone, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, Stars } from '../ui.js';
 import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteSheet, GenrePicker } from '../sheets.js';
 
@@ -275,7 +275,13 @@ function BookLoaded({ data, sheet, setSheet }) {
     setReturningLoan(false);
   };
   const removeFavorite = () => act(() => api(`/favorites/${favoriteSlot}`, { method: 'PUT', body: { book_id: null } }), 'Saiu dos 4 favoritos.');
-  const removeQuote = (q) => confirm('Apagar este trecho?') && act(() => api(`/quotes/${q.id}`, { method: 'DELETE' }));
+  const removeQuote = async (q) => {
+    if (!confirm('Apagar este trecho?')) return;
+    const res = await queueDeleteQuote(book, q);
+    if (res.status === 'synced') toast('Trecho apagado.');
+    else if (res.status === 'queued') toast('Exclusão salva na fila de sincronização.');
+    else toast(res.error?.message || 'Não foi possível apagar o trecho.', 'err');
+  };
 
   const pct = book.pages && book.current_page ? Math.round((book.current_page / book.pages) * 100) : 0;
   const ownedSet = new Set(ownedLocal);
@@ -379,12 +385,12 @@ function BookLoaded({ data, sheet, setSheet }) {
 
         ${logs.length > 0 && html`<section class="section">
           <h2 class="section-title">Seu diário</h2>
-          ${logs.map((log) => html`<article key=${log.id} class="entry">
+          ${logs.map((log) => html`<article key=${log.id} class=${`entry ${log.pending ? 'pending' : ''}`}>
             <div class="entry-top">
-              <span>${log.reread ? 'Releu' : 'Leu'} em ${formatDate(log.finished_on)}${log.format ? ` · ${FORMAT_LABEL[log.format]}` : ''}</span>
+              <span>${log.reread ? 'Releu' : 'Leu'} em ${formatDate(log.finished_on)}${log.format ? ` · ${FORMAT_LABEL[log.format]}` : ''}${log.pending ? ' · aguardando sincronização' : ''}</span>
               <span style="display:flex;align-items:center;gap:6px">
                 <${Stars} value=${log.rating} />
-                <button class="link-btn" onClick=${() => setEditLog(log)}>Editar</button>
+                ${!log.pending && html`<button class="link-btn" onClick=${() => setEditLog(log)}>Editar</button>`}
               </span>
             </div>
             <${Review} log=${log} />
@@ -420,8 +426,8 @@ function BookLoaded({ data, sheet, setSheet }) {
 
     <${Related} id=${book.id} />
 
-    ${sheet === 'log' && html`<${LogSheet} book=${book} onClose=${() => setSheet(null)} />`}
-    ${editLog && html`<${LogSheet} book=${book} log=${editLog} onClose=${() => setEditLog(null)} />`}
+    ${sheet === 'log' && html`<${LogSheet} book=${book} logs=${logs} onClose=${() => setSheet(null)} />`}
+    ${editLog && html`<${LogSheet} book=${book} log=${editLog} logs=${logs} onClose=${() => setEditLog(null)} />`}
     ${sheet === 'loan' && html`<${LoanSheet} book=${book} onClose=${() => setSheet(null)} />`}
     ${editLoan && html`<${LoanSheet} book=${book} loan=${editLoan} onClose=${() => setEditLoan(null)} />`}
     ${sheet === 'progress' && html`<${ProgressSheet} book=${book} onClose=${() => setSheet(null)} onFinish=${() => setSheet('log')} />`}

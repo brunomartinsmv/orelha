@@ -97,11 +97,11 @@ export function createApp(config) {
   route('POST', '/api/books/:id/quotes', ({ params, body }) => lib.addQuote(params.id, body));
   route('POST', '/api/books/:id/cover', ({ params, raw }) => uploadCover(params.id, raw), { raw: MAX_UPLOAD });
   route('PATCH', '/api/logs/:id', ({ params, body }) => lib.updateLog(id(params.id), body));
-  route('DELETE', '/api/logs/:id', ({ params }) => lib.deleteLog(id(params.id)));
+  route('DELETE', '/api/logs/:id', ({ params, query }) => lib.deleteLog(id(params.id), query.get('op_id')));
   route('PATCH', '/api/loans/:id', ({ params, body }) => lib.updateLoan(id(params.id), body));
   route('POST', '/api/loans/:id/return', ({ params, body }) => lib.returnLoan(id(params.id), body));
   route('DELETE', '/api/loans/:id', ({ params }) => lib.deleteLoan(id(params.id)));
-  route('DELETE', '/api/quotes/:id', ({ params }) => lib.deleteQuote(id(params.id)));
+  route('DELETE', '/api/quotes/:id', ({ params, query }) => lib.deleteQuote(id(params.id), query.get('op_id')));
 
   route('GET', '/api/lists', () => lib.allLists());
   route('POST', '/api/lists', ({ body }) => lib.createList(body));

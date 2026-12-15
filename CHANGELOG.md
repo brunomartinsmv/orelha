@@ -10,6 +10,11 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 ### Adicionado
 
 - Controle de empréstimos de exemplares físicos (`loans`), com registro de destinatário, data e observação na página do livro, devolução em um toque com histórico recolhido, bloqueio de remoção da posse física enquanto emprestado, aba e filtros de Emprestados com indicadores nas lombadas, capas e BookPeek, além de exportação/restauração JSON e CSV (com proteção contra fórmulas).
+- Suporte offline na fila de sincronização em IndexedDB para criar, editar e apagar registros do diário (`POST /api/books/:id/logs`, `PATCH /api/logs/:id`, `DELETE /api/logs/:id`) e apagar trechos (`DELETE /api/quotes/:id`), com idempotência por `op_id`, detecção de conflito (`409`) na edição de registros e projeção otimista em Home, livro, Estante, Diário, calendário, Coleções, Trechos e Perfil.
+
+### Corrigido
+
+- Detecção imediata do estado offline na interface (leitura inicial de `navigator.onLine`, evento `offline` do navegador e revalidação ao retornar ao app visível) e rebaixamento do cache em memória em abas secundárias após sincronizações em outra aba.
 
 ## [1.2.0] - 2026-12-10
 

@@ -476,6 +476,7 @@ a.goal-label:hover .goal-count { color: var(--ink); }
 .entry-review { margin-top: 8px; }
 .spoiler { filter: blur(6px); cursor: pointer; transition: filter .2s; }
 .spoiler.shown { filter: none; }
+.entry.pending .entry-review, .diary-row.pending { opacity: .88; }
 .quote-item { padding: 14px 0; border-bottom: 1px solid var(--line); }
 .quote-item.pending blockquote { opacity: .88; }
 .quote-item blockquote { margin: 0; font: italic 400 17px/1.5 var(--read); }

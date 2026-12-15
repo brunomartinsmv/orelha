@@ -16,6 +16,7 @@ const {
   affectedPathsForOp,
   applyPendingToPath,
   classifyHttpResponse,
+  createMemoryCache,
   createMemoryStore,
   createStorageLock,
   createSyncEngine,
@@ -60,8 +61,8 @@ function makeLiveTransport() {
   return async ({ method, path, body }) => {
     const res = await fetch(`${base}/api${path}`, {
       method,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const data = await res.json().catch(() => null);
     return classifyHttpResponse(res, data);
@@ -660,4 +661,440 @@ test('projeção offline preserva active_loan na estante e na página do livro',
 
   const projLent = applyPendingToPath('/shelf?status=lent', shelfLent, pending);
   assert.equal(projLent.find((b) => b.id === created.id)?.active_loan?.borrower, 'Lúcia');
+});
+
+test('registrar leitura offline projeta em todas as telas, sobrevive a recarregamento e drena em ordem', async () => {
+  const year = new Date().getFullYear();
+  const finishDay = `${year}-11-15`;
+  const finishMonth = `${year}-11`;
+  const book = await createBook('Leitura Concluída Offline', { pages: 320 });
+  const col = (await apiJson('POST', '/collections', { title: 'Saga Offline', items: [{ book_id: book.id }] })).json;
+  await apiJson('PUT', `/books/${book.id}/shelf`, { status: 'reading', on_day: `${year}-11-01` });
+  await apiJson('POST', `/books/${book.id}/progress`, { page: 120, on_day: `${year}-11-10` });
+
+  const initialHome = (await apiJson('GET', '/home')).json;
+  const initialBook = (await apiJson('GET', `/books/${book.id}`)).json;
+  const initialShelfAll = (await apiJson('GET', '/shelf?status=all')).json;
+  const initialDiary = (await apiJson('GET', '/diary')).json;
+  const initialDiaryYear = (await apiJson('GET', `/diary?year=${year}`)).json;
+  const initialCalendar = (await apiJson('GET', `/diary/calendar?month=${finishMonth}`)).json;
+  const initialCol = (await apiJson('GET', `/collections/${col.id}`)).json;
+  const initialProfile = (await apiJson('GET', '/profile')).json;
+
+  const store = createMemoryStore();
+  const offlineEngine = createSyncEngine({
+    store,
+    transport: async () => { throw new TypeError('Failed to fetch'); },
+  });
+  await offlineEngine.init();
+
+  await offlineEngine.enqueue({
+    kind: 'progress',
+    book: initialBook.book,
+    payload: { page: 300, on_day: `${year}-11-14` },
+    expected: { status: 'reading', current_page: 120 },
+    waitMs: 0,
+  });
+
+  const afterProg = applyPendingToPath(`/books/${book.id}`, initialBook, offlineEngine.getState().items).book;
+  await offlineEngine.enqueue({
+    kind: 'log',
+    book: afterProg,
+    payload: {
+      rating: 9,
+      finished_on: finishDay,
+      started_on: `${year}-11-01`,
+      review: '  Excelente final.  ',
+      spoilers: false,
+      reread: false,
+      format: 'paper',
+    },
+    meta: { had_log: false },
+    waitMs: 0,
+  });
+
+  // Recarrega offline sobre o mesmo store.
+  const reloaded = createSyncEngine({
+    store,
+    transport: async () => { throw new TypeError('Failed to fetch'); },
+  });
+  const state = await reloaded.init();
+  assert.equal(state.pendingCount, 2);
+
+  const items = state.items;
+  const home = applyPendingToPath('/home', initialHome, items);
+  assert.equal(home.reading.some((b) => b.id === book.id), false);
+  assert.equal(home.recent[0].book.id, book.id);
+  assert.equal(home.recent[0].pending, true);
+  assert.equal(home.goal.done, initialHome.goal.done + 1);
+
+  const bookView = applyPendingToPath(`/books/${book.id}`, initialBook, items);
+  assert.equal(bookView.book.status, 'read');
+  assert.equal(bookView.book.current_page, null);
+  assert.equal(bookView.book.rating, 9);
+  assert.deepEqual(bookView.progress, []);
+  assert.equal(bookView.logs.length, 1);
+  assert.equal(bookView.logs[0].pending, true);
+  assert.equal(bookView.logs[0].review, 'Excelente final.');
+  assert.equal(bookView.collections[0].read, 1);
+
+  const shelfAll = applyPendingToPath('/shelf?status=all', initialShelfAll, items);
+  assert.equal(shelfAll.find((b) => b.id === book.id)?.status, 'read');
+  assert.equal(shelfAll.find((b) => b.id === book.id)?.rating, 9);
+
+  const diaryAll = applyPendingToPath('/diary', initialDiary, items);
+  assert.ok(diaryAll.years.includes(year));
+  assert.equal(diaryAll.entries[0].book.id, book.id);
+  assert.equal(diaryAll.entries[0].pending, true);
+
+  const diaryYear = applyPendingToPath(`/diary?year=${year}`, initialDiaryYear, items);
+  assert.equal(diaryYear.entries[0].book.id, book.id);
+
+  const cal = applyPendingToPath(`/diary/calendar?month=${finishMonth}`, initialCalendar, items);
+  assert.ok(cal.finishes.some((f) => f.book.id === book.id && f.finished_on === finishDay));
+
+  const colView = applyPendingToPath(`/collections/${col.id}`, initialCol, items);
+  assert.equal(colView.read, 1);
+  assert.equal(colView.reading, 0);
+
+  const profileView = applyPendingToPath('/profile', initialProfile, items);
+  assert.equal(profileView.counts.books, initialProfile.counts.books + 1);
+  assert.equal(profileView.counts.reading, initialProfile.counts.reading - 1);
+  assert.equal(profileView.counts.pages, initialProfile.counts.pages + 320);
+  assert.equal(profileView.goal.done, initialProfile.goal.done + 1);
+
+  // Drena online usando createMemoryCache e garante ausência de duplicação.
+  const cache = createMemoryCache();
+  cache.receive('/home', initialHome, { fromCache: true });
+  cache.receive(`/books/${book.id}`, initialBook, { fromCache: true });
+  cache.receive('/diary', initialDiary, { fromCache: true });
+  cache.receive(`/diary/calendar?month=${finishMonth}`, initialCalendar, { fromCache: true });
+  cache.receive(`/collections/${col.id}`, initialCol, { fromCache: true });
+  cache.receive('/profile', initialProfile, { fromCache: true });
+
+  const onlineEngine = createSyncEngine({
+    store,
+    transport: makeLiveTransport(),
+    onItemConfirmed: (item, result) => { cache.patchConfirmed(item, result); },
+  });
+  await onlineEngine.init();
+  const drained = await onlineEngine.flush({ reason: 'online' });
+  assert.equal(drained.pendingCount, 0);
+
+  assert.equal(cache.get(`/books/${book.id}`).book.status, 'read');
+  assert.equal(cache.get(`/books/${book.id}`).logs.length, 1);
+  assert.equal(cache.get(`/books/${book.id}`).logs[0].pending, undefined);
+  assert.equal(cache.get('/diary').entries.filter((e) => e.book.id === book.id).length, 1);
+  assert.equal(cache.get(`/diary/calendar?month=${finishMonth}`).finishes.filter((f) => f.book.id === book.id).length, 1);
+  assert.equal(cache.get(`/collections/${col.id}`).read, 1);
+  assert.equal(cache.get('/profile').counts.books, initialProfile.counts.books + 1);
+
+  // Mesmo se applyPendingToPath rodar com a operação já confirmada, confirmed_op_id evita duplicata.
+  const confirmedLogOp = items[1];
+  const dedupedBook = applyPendingToPath(`/books/${book.id}`, cache.get(`/books/${book.id}`), [confirmedLogOp]);
+  assert.equal(dedupedBook.logs.length, 1);
+  const dedupedHome = applyPendingToPath('/home', cache.get('/home'), [confirmedLogOp]);
+  assert.equal(dedupedHome.goal.done, initialHome.goal.done + 1);
+
+  const liveBook = (await apiJson('GET', `/books/${book.id}`)).json;
+  assert.equal(liveBook.book.status, 'read');
+  assert.equal(liveBook.logs.length, 1);
+  assert.equal(liveBook.logs[0].review, 'Excelente final.');
+  assert.ok(affectedPathsForOp(confirmedLogOp).includes(`/diary?year=${year}`));
+  assert.ok(affectedPathsForOp(confirmedLogOp).includes(`/diary/calendar?month=${finishMonth}`));
+});
+
+test('editar e apagar registros do diário offline trata encadeamento, conflito 409 e resposta perdida', async () => {
+  const year = new Date().getFullYear();
+  const book = await createBook('Diário Edição Offline', { pages: 210 });
+  const log = (await apiJson('POST', `/books/${book.id}/logs`, {
+    rating: 6,
+    finished_on: `${year}-05-10`,
+    review: 'Primeira impressão',
+    format: 'ebook',
+  })).json;
+
+  const initialBook = (await apiJson('GET', `/books/${book.id}`)).json;
+  const initialDiary = (await apiJson('GET', '/diary')).json;
+  const initialHome = (await apiJson('GET', '/home')).json;
+  const initialProfile = (await apiJson('GET', '/profile')).json;
+
+  const store = createMemoryStore();
+  let allowNetwork = false;
+  let dropOnce = false;
+  const live = makeLiveTransport();
+
+  const engine = createSyncEngine({
+    store,
+    transport: async (req) => {
+      if (!allowNetwork) throw new Error('offline');
+      const res = await live(req);
+      if (dropOnce) {
+        dropOnce = false;
+        throw new Error('queda após commit');
+      }
+      return res;
+    },
+  });
+  await engine.init();
+
+  // Duas edições encadeadas offline no mesmo log (com espaços extras na resenha).
+  await engine.enqueue({
+    kind: 'update_log',
+    book: initialBook.book,
+    targetId: log.id,
+    payload: { rating: 8, finished_on: `${year}-05-12`, started_on: null, review: '  Melhor na releitura  ', spoilers: false, reread: false, format: 'ebook' },
+    expected: { rating: 6, finished_on: `${year}-05-10`, started_on: null, review: 'Primeira impressão', spoilers: false, reread: false, format: 'ebook' },
+    meta: { prev_finished_on: `${year}-05-10`, prev_rating: 6, is_latest_rated: true },
+    waitMs: 0,
+  });
+
+  const afterFirst = applyPendingToPath(`/books/${book.id}`, initialBook, engine.getState().items);
+  assert.equal(afterFirst.logs[0].rating, 8);
+  assert.equal(afterFirst.logs[0].review, 'Melhor na releitura');
+
+  await engine.enqueue({
+    kind: 'update_log',
+    book: afterFirst.book,
+    targetId: log.id,
+    payload: { rating: 10, finished_on: `${year}-06-01`, started_on: null, review: 'Obra-prima', spoilers: true, reread: false, format: 'ebook' },
+    expected: {
+      rating: afterFirst.logs[0].rating,
+      finished_on: afterFirst.logs[0].finished_on,
+      started_on: afterFirst.logs[0].started_on,
+      review: afterFirst.logs[0].review,
+      spoilers: afterFirst.logs[0].spoilers,
+      reread: afterFirst.logs[0].reread,
+      format: afterFirst.logs[0].format,
+    },
+    meta: { prev_finished_on: `${year}-05-12`, prev_rating: 8, is_latest_rated: true },
+    waitMs: 0,
+  });
+
+  allowNetwork = true;
+  await engine.flush({ reason: 'online' });
+  assert.equal(engine.getState().pendingCount, 0);
+  let liveBook = (await apiJson('GET', `/books/${book.id}`)).json;
+  assert.equal(liveBook.logs[0].rating, 10);
+  assert.equal(liveBook.logs[0].finished_on, `${year}-06-01`);
+  assert.equal(liveBook.logs[0].review, 'Obra-prima');
+  assert.equal(liveBook.logs[0].spoilers, true);
+
+  // Conflito 409 em update_log quando outro aparelho editou o mesmo registro.
+  await apiJson('PATCH', `/logs/${log.id}`, { rating: 7, finished_on: `${year}-06-01`, review: 'Editado no Mac' });
+  const conflict = await engine.enqueue({
+    kind: 'update_log',
+    book: liveBook.book,
+    targetId: log.id,
+    payload: { rating: 9, finished_on: `${year}-06-02`, started_on: null, review: 'Editado no iPhone', spoilers: false, reread: false, format: 'ebook' },
+    expected: { rating: 10, finished_on: `${year}-06-01`, started_on: null, review: 'Obra-prima', spoilers: true, reread: false, format: 'ebook' },
+    meta: { prev_finished_on: `${year}-06-01`, prev_rating: 10, is_latest_rated: true },
+    waitMs: 500,
+  });
+  assert.equal(conflict.status, 'conflict');
+  assert.equal(conflict.error.current.rating, 7);
+  await engine.retryItem(engine.getState().blockedItem.seq, { force: true });
+  assert.equal(engine.getState().pendingCount, 0);
+  liveBook = (await apiJson('GET', `/books/${book.id}`)).json;
+  assert.equal(liveBook.logs[0].rating, 9);
+
+  // Exclusão offline do único log + resposta perdida pós-commit reenvia sem 404.
+  allowNetwork = false;
+  await engine.enqueue({
+    kind: 'delete_log',
+    book: liveBook.book,
+    targetId: log.id,
+    meta: { finished_on: `${year}-06-02`, rating: 9, remaining_logs: 0 },
+    waitMs: 0,
+  });
+
+  const pendingBook = applyPendingToPath(`/books/${book.id}`, liveBook, engine.getState().items);
+  assert.equal(pendingBook.logs.length, 0);
+  assert.equal(pendingBook.book.status, null);
+  assert.equal(pendingBook.book.rating, null);
+
+  const pendingDiary = applyPendingToPath('/diary', initialDiary, engine.getState().items);
+  assert.equal(pendingDiary.entries.some((e) => e.id === log.id), false);
+
+  const pendingHome = applyPendingToPath('/home', initialHome, engine.getState().items);
+  assert.equal(pendingHome.goal.done, initialHome.goal.done - 1);
+
+  const pendingProfile = applyPendingToPath('/profile', initialProfile, engine.getState().items);
+  assert.equal(pendingProfile.counts.books, initialProfile.counts.books - 1);
+  assert.equal(pendingProfile.counts.pages, initialProfile.counts.pages - 210);
+
+  // Aguarda a tentativa disparada no enqueue (ainda offline) terminar antes de religar a rede.
+  await engine.flush({ reason: 'offline-drain' });
+  assert.equal(engine.getState().pendingCount, 1);
+
+  allowNetwork = true;
+  dropOnce = true;
+  await engine.flush({ reason: 'online' });
+  // 1ª tentativa gravou no servidor mas a resposta caiu: item segue na fila.
+  assert.equal(engine.getState().pendingCount, 1);
+  assert.equal(engine.getState().blockedItem, null);
+
+  // 2ª tentativa reenvia DELETE com o mesmo op_id e recebe 200 sem 404.
+  await engine.flush({ reason: 'retry' });
+  assert.equal(engine.getState().pendingCount, 0);
+  liveBook = (await apiJson('GET', `/books/${book.id}`)).json;
+  assert.equal(liveBook.logs.length, 0);
+  assert.equal(liveBook.book.status, null);
+});
+
+test('apagar trecho offline projeta remoção imediata e sincroniza com idempotência', async () => {
+  const book = await createBook('Trecho Apagado Offline');
+  const quote = (await apiJson('POST', `/books/${book.id}/quotes`, { text: 'Frase que será apagada.', page: 33 })).json;
+
+  const initialBook = (await apiJson('GET', `/books/${book.id}`)).json;
+  const initialQuotes = (await apiJson('GET', '/quotes')).json;
+  const initialProfile = (await apiJson('GET', '/profile')).json;
+
+  const store = createMemoryStore();
+  let allowNetwork = false;
+  let dropOnce = true;
+  const live = makeLiveTransport();
+
+  const engine = createSyncEngine({
+    store,
+    transport: async (req) => {
+      if (!allowNetwork) throw new Error('offline');
+      const res = await live(req);
+      if (dropOnce) {
+        dropOnce = false;
+        throw new Error('queda após commit');
+      }
+      return res;
+    },
+  });
+  await engine.init();
+
+  await engine.enqueue({
+    kind: 'delete_quote',
+    book: initialBook.book,
+    targetId: quote.id,
+    meta: { text: quote.text, page: quote.page },
+    waitMs: 0,
+  });
+
+  assert.equal(applyPendingToPath(`/books/${book.id}`, initialBook, engine.getState().items).quotes.length, 0);
+  assert.equal(applyPendingToPath('/quotes', initialQuotes, engine.getState().items).some((q) => q.id === quote.id), false);
+  assert.equal(applyPendingToPath('/profile', initialProfile, engine.getState().items).counts.quotes, initialProfile.counts.quotes - 1);
+
+  await engine.flush({ reason: 'offline-drain' });
+  assert.equal(engine.getState().pendingCount, 1);
+
+  allowNetwork = true;
+  await engine.flush({ reason: 'online' });
+  assert.equal(engine.getState().pendingCount, 1);
+
+  await engine.flush({ reason: 'retry' });
+  assert.equal(engine.getState().pendingCount, 0);
+  assert.equal((await apiJson('GET', `/books/${book.id}`)).json.quotes.length, 0);
+});
+
+test('createMemoryCache rebaixa rotas de outras abas para não preferir cópia antiga sobre o cache do SW', async () => {
+  const book = await createBook('Livro Duas Abas Cache', { pages: 300 });
+  await apiJson('PUT', `/books/${book.id}/shelf`, { status: 'reading', on_day: '2026-12-01' });
+  await apiJson('POST', `/books/${book.id}/progress`, { page: 10, on_day: '2026-12-01' });
+  const path = `/books/${book.id}`;
+  const v10 = (await apiJson('GET', path)).json;
+
+  await apiJson('POST', `/books/${book.id}/progress`, { page: 40, on_day: '2026-12-02' });
+  const v40 = (await apiJson('GET', path)).json;
+
+  // Aba B havia visitado o livro quando estava na pág. 10 (fromCache: false).
+  const tabBMemory = createMemoryCache();
+  tabBMemory.receive(path, v10, { fromCache: false });
+
+  // Sem demoteAll, uma resposta vinda do SW (fromCache: true) seria descartada.
+  assert.equal(tabBMemory.receive(path, v40, { fromCache: true }).book.current_page, 10);
+
+  // Ao receber aviso de outra aba, demoteAll rebaixa entradas em memória sem apagar o render imediato.
+  tabBMemory.demoteAll();
+  assert.equal(tabBMemory.get(path).book.current_page, 10);
+  assert.equal(tabBMemory.receive(path, v40, { fromCache: true }).book.current_page, 40);
+
+  // Já na aba que confirmou a própria operação (pág. 60), patchConfirmed protege contra resposta velha do SW.
+  const op = { kind: 'progress', op_id: 'op-local-60', book_id: book.id, payload: { page: 60, on_day: '2026-12-03' } };
+  tabBMemory.patchConfirmed(op, { ...v40.book, current_page: 60 });
+  assert.equal(tabBMemory.get(path).book.current_page, 60);
+  assert.equal(tabBMemory.receive(path, v40, { fromCache: true }).book.current_page, 60);
+});
+
+test('refinamentos de projeção de diário, batching síncrono e DELETE já apagado em outro aparelho', async () => {
+  // 1) Editar log antigo com mesma nota não sobrescreve book.rating; mover data mais recente usa other_last_finished e fallback_rating.
+  const book = { id: 'b_multi', title: 'Releitura', status: 'read', rating: 8, last_finished: '2026-10-01', pages: 200 };
+  const editOlderSameRating = {
+    kind: 'update_log',
+    op_id: 'op-old-rating',
+    book_id: book.id,
+    target_id: 1,
+    book_snapshot: book,
+    payload: { rating: 4, finished_on: '2025-02-01' },
+    meta: { prev_rating: 8, prev_finished_on: '2025-02-01', is_latest_rated: false, was_latest_rated: false, fallback_rating: 8, other_last_finished: '2026-10-01' },
+  };
+  const shelfAfterOlder = applyPendingToPath('/shelf?status=all', [book], [editOlderSameRating]);
+  assert.equal(shelfAfterOlder[0].rating, 8);
+  assert.equal(shelfAfterOlder[0].last_finished, '2026-10-01');
+
+  const moveLatestEarlier = {
+    kind: 'update_log',
+    op_id: 'op-move-latest',
+    book_id: book.id,
+    target_id: 2,
+    book_snapshot: book,
+    payload: { rating: 10, finished_on: '2024-01-01' },
+    meta: { prev_rating: 8, prev_finished_on: '2026-10-01', is_latest_rated: false, was_latest_rated: true, fallback_rating: 7, other_last_finished: '2025-02-01' },
+  };
+  const shelfAfterMove = applyPendingToPath('/shelf?status=all', [book], [moveLatestEarlier]);
+  assert.equal(shelfAfterMove[0].rating, 7);
+  assert.equal(shelfAfterMove[0].last_finished, '2025-02-01');
+
+  // 2) Apagar último log de livro em releitura (status = reading) preserva reading em applyOpsToProfile.
+  const rereadBook = { id: 'b_reread', title: 'Reler', status: 'reading', pages: 150 };
+  const profileBase = { counts: { books: 3, want: 0, reading: 1, quotes: 0, pages: 500 }, goal: { year: 2026, done: 1 }, favorites: [null, null, null, null] };
+  const delRereadLog = { kind: 'delete_log', op_id: 'op-del-reread', book_id: rereadBook.id, target_id: 9, book_snapshot: rereadBook, meta: { finished_on: '2026-03-01', remaining_logs: 0 } };
+  const stopReread = { kind: 'shelf', op_id: 'op-stop-reread', book_id: rereadBook.id, book_snapshot: rereadBook, payload: { status: 'want' }, expected: { status: 'reading', current_page: null } };
+  const projectedProfile = applyPendingToPath('/profile', profileBase, [delRereadLog, stopReread]);
+  assert.equal(projectedProfile.counts.books, 2);
+  assert.equal(projectedProfile.counts.reading, 0);
+  assert.equal(projectedProfile.counts.want, 1);
+
+  // 3) Apagar último registro de um ano remove o ano de diary.years.
+  const diary = { years: [2026, 2025], entries: [{ id: 9, finished_on: '2026-03-01', book: rereadBook }, { id: 8, finished_on: '2025-06-01', book }] };
+  const diaryAfterDel = applyPendingToPath('/diary', diary, [delRereadLog]);
+  assert.deepEqual(diaryAfterDel.years, [2025]);
+
+  // 4) onItemConfirmed síncrono e notify() executam no mesmo turno síncrono (sem microtask intermediária).
+  const liveBook = await createBook('Livro Batch Síncrono');
+  const log = (await apiJson('POST', `/books/${liveBook.id}/logs`, { rating: 8, finished_on: '2026-07-01' })).json;
+  // Outro aparelho já apagou o registro antes de o cliente sincronizar.
+  await apiJson('DELETE', `/logs/${log.id}`);
+
+  const events = [];
+  const engine = createSyncEngine({
+    store: createMemoryStore(),
+    transport: makeLiveTransport(),
+    onItemConfirmed: () => {
+      events.push('confirmed');
+      queueMicrotask(() => events.push('microtask'));
+    },
+  });
+  await engine.init();
+  engine.subscribe((s) => {
+    if (events.includes('confirmed') && !events.includes('notify')) events.push(`notify:${s.pendingCount}`);
+  });
+
+  const delRes = await engine.enqueue({
+    kind: 'delete_log',
+    book: { ...liveBook, status: 'read' },
+    targetId: log.id,
+    meta: { finished_on: '2026-07-01', remaining_logs: 0 },
+    waitMs: 500,
+  });
+  assert.equal(delRes.status, 'synced');
+  assert.equal(delRes.result.already_deleted, true);
+  assert.equal(engine.getState().pendingCount, 0);
+  assert.deepEqual(events.slice(0, 3), ['confirmed', 'notify:0', 'microtask']);
 });

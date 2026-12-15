@@ -32,7 +32,7 @@ A maioria dos apps de leitura disputa sua atenção com feed, ranking social e a
 ### Seu, portátil e pronto para ficar offline
 
 - **Traga sua estante de onde estiver:** importação idempotente de CSV do **Skoob**, **Goodreads**, **StoryGraph** e do próprio Orelha (com busca gradual de capas em segundo plano), além de exportação completa em CSV ou JSON e restauração de backups JSON pela interface.
-- **PWA com fila offline real:** instalável na Tela de Início do iOS e Android, com tema claro/escuro automático ou manual, cache via Service Worker e fila local em IndexedDB. Atualize a página atual, guarde um trecho ou mude o status de um livro mesmo com o servidor desligado — tudo sincroniza em ordem quando ele voltar.
+- **PWA com fila offline real:** instalável na Tela de Início do iOS e Android, com tema claro/escuro automático ou manual, cache via Service Worker e fila local em IndexedDB. Atualize a página atual, guarde ou apague trechos, mude o status ou registre, edite e apague leituras no diário mesmo com o servidor desligado — tudo sincroniza em ordem quando ele voltar.
 
 ---
 
