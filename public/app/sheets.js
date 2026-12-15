@@ -64,10 +64,20 @@ export function LogSheet({ book, log, logs = null, onClose, onSaved }) {
     }
     setSaving(true);
     const body = { rating, finished_on: finished, started_on: started, review, spoilers, reread, format };
-    const isLatestRated = editing && Array.isArray(logs) ? logs.find((l) => l.rating != null)?.id === log.id : false;
+    let updateMeta = {};
+    if (editing && Array.isArray(logs)) {
+      const otherLogs = logs.filter((l) => l.id !== log.id);
+      const otherRated = otherLogs.find((l) => l.rating != null) || null;
+      const editedKey = finished || log.created_at || '';
+      const otherKey = otherRated ? (otherRated.finished_on || otherRated.created_at || '') : '';
+      const isLatestRated = !otherRated || editedKey > otherKey || (editedKey === otherKey && Number(log.id) >= Number(otherRated.id));
+      const wasLatestRated = logs.find((l) => l.rating != null)?.id === log.id;
+      const otherLastFinished = otherLogs.reduce((max, l) => (l.finished_on && (!max || l.finished_on > max) ? l.finished_on : max), null);
+      updateMeta = { isLatestRated, wasLatestRated, fallbackRating: otherRated?.rating ?? null, otherLastFinished };
+    }
     const hadLog = Array.isArray(logs) ? logs.length > 0 : (book.status === 'read' || book.last_finished != null);
     const res = editing
-      ? await queueUpdateLog(book, log, body, { isLatestRated })
+      ? await queueUpdateLog(book, log, body, updateMeta)
       : await queueCreateLog(book, body, { hadLog });
     setSaving(false);
     if (res.status === 'synced') {

@@ -985,3 +985,80 @@ test('createMemoryCache rebaixa rotas de outras abas para não preferir cópia a
   assert.equal(tabBMemory.get(path).book.current_page, 60);
   assert.equal(tabBMemory.receive(path, v40, { fromCache: true }).book.current_page, 60);
 });
+
+test('refinamentos de projeção de diário, batching síncrono e DELETE já apagado em outro aparelho', async () => {
+  // 1) Editar log antigo com mesma nota não sobrescreve book.rating; mover data mais recente usa other_last_finished e fallback_rating.
+  const book = { id: 'b_multi', title: 'Releitura', status: 'read', rating: 8, last_finished: '2026-10-01', pages: 200 };
+  const editOlderSameRating = {
+    kind: 'update_log',
+    op_id: 'op-old-rating',
+    book_id: book.id,
+    target_id: 1,
+    book_snapshot: book,
+    payload: { rating: 4, finished_on: '2025-02-01' },
+    meta: { prev_rating: 8, prev_finished_on: '2025-02-01', is_latest_rated: false, was_latest_rated: false, fallback_rating: 8, other_last_finished: '2026-10-01' },
+  };
+  const shelfAfterOlder = applyPendingToPath('/shelf?status=all', [book], [editOlderSameRating]);
+  assert.equal(shelfAfterOlder[0].rating, 8);
+  assert.equal(shelfAfterOlder[0].last_finished, '2026-10-01');
+
+  const moveLatestEarlier = {
+    kind: 'update_log',
+    op_id: 'op-move-latest',
+    book_id: book.id,
+    target_id: 2,
+    book_snapshot: book,
+    payload: { rating: 10, finished_on: '2024-01-01' },
+    meta: { prev_rating: 8, prev_finished_on: '2026-10-01', is_latest_rated: false, was_latest_rated: true, fallback_rating: 7, other_last_finished: '2025-02-01' },
+  };
+  const shelfAfterMove = applyPendingToPath('/shelf?status=all', [book], [moveLatestEarlier]);
+  assert.equal(shelfAfterMove[0].rating, 7);
+  assert.equal(shelfAfterMove[0].last_finished, '2025-02-01');
+
+  // 2) Apagar último log de livro em releitura (status = reading) preserva reading em applyOpsToProfile.
+  const rereadBook = { id: 'b_reread', title: 'Reler', status: 'reading', pages: 150 };
+  const profileBase = { counts: { books: 3, want: 0, reading: 1, quotes: 0, pages: 500 }, goal: { year: 2026, done: 1 }, favorites: [null, null, null, null] };
+  const delRereadLog = { kind: 'delete_log', op_id: 'op-del-reread', book_id: rereadBook.id, target_id: 9, book_snapshot: rereadBook, meta: { finished_on: '2026-03-01', remaining_logs: 0 } };
+  const stopReread = { kind: 'shelf', op_id: 'op-stop-reread', book_id: rereadBook.id, book_snapshot: rereadBook, payload: { status: 'want' }, expected: { status: 'reading', current_page: null } };
+  const projectedProfile = applyPendingToPath('/profile', profileBase, [delRereadLog, stopReread]);
+  assert.equal(projectedProfile.counts.books, 2);
+  assert.equal(projectedProfile.counts.reading, 0);
+  assert.equal(projectedProfile.counts.want, 1);
+
+  // 3) Apagar último registro de um ano remove o ano de diary.years.
+  const diary = { years: [2026, 2025], entries: [{ id: 9, finished_on: '2026-03-01', book: rereadBook }, { id: 8, finished_on: '2025-06-01', book }] };
+  const diaryAfterDel = applyPendingToPath('/diary', diary, [delRereadLog]);
+  assert.deepEqual(diaryAfterDel.years, [2025]);
+
+  // 4) onItemConfirmed síncrono e notify() executam no mesmo turno síncrono (sem microtask intermediária).
+  const liveBook = await createBook('Livro Batch Síncrono');
+  const log = (await apiJson('POST', `/books/${liveBook.id}/logs`, { rating: 8, finished_on: '2026-07-01' })).json;
+  // Outro aparelho já apagou o registro antes de o cliente sincronizar.
+  await apiJson('DELETE', `/logs/${log.id}`);
+
+  const events = [];
+  const engine = createSyncEngine({
+    store: createMemoryStore(),
+    transport: makeLiveTransport(),
+    onItemConfirmed: () => {
+      events.push('confirmed');
+      queueMicrotask(() => events.push('microtask'));
+    },
+  });
+  await engine.init();
+  engine.subscribe((s) => {
+    if (events.includes('confirmed') && !events.includes('notify')) events.push(`notify:${s.pendingCount}`);
+  });
+
+  const delRes = await engine.enqueue({
+    kind: 'delete_log',
+    book: { ...liveBook, status: 'read' },
+    targetId: log.id,
+    meta: { finished_on: '2026-07-01', remaining_logs: 0 },
+    waitMs: 500,
+  });
+  assert.equal(delRes.status, 'synced');
+  assert.equal(delRes.result.already_deleted, true);
+  assert.equal(engine.getState().pendingCount, 0);
+  assert.deepEqual(events.slice(0, 3), ['confirmed', 'notify:0', 'microtask']);
+});

@@ -1535,7 +1535,7 @@ test('op_id e expected cobrem criação, edição e exclusão de registros do di
   assert.equal(forcedUpd.status, 200);
   assert.equal(forcedUpd.json.rating, 10);
 
-  // DELETE de registro com op_id é idempotente no replay; inexistente sem op_id continua 404.
+  // DELETE de registro com op_id é idempotente no replay e quando outro aparelho já apagou; sem op_id continua 404.
   const delLog1 = await call('DELETE', `/logs/${log1.json.id}?op_id=op-log-del-1`);
   const delLogReplay = await call('DELETE', `/logs/${log1.json.id}?op_id=op-log-del-1`);
   assert.equal(delLog1.status, 200);
@@ -1544,6 +1544,10 @@ test('op_id e expected cobrem criação, edição e exclusão de registros do di
   assert.equal(delLog1.json.book.status, null);
   assert.equal(delLogReplay.status, 200);
   assert.deepEqual(delLogReplay.json, delLog1.json);
+  const delAlreadyGone = await call('DELETE', `/logs/${log1.json.id}?op_id=op-log-del-other-device`);
+  assert.equal(delAlreadyGone.status, 200);
+  assert.equal(delAlreadyGone.json.ok, true);
+  assert.equal(delAlreadyGone.json.already_deleted, true);
   assert.equal((await call('DELETE', '/logs/999999')).status, 404);
 
   // DELETE de trecho com op_id é idempotente.

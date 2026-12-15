@@ -318,7 +318,7 @@ export function queueCreateLog(book, payload, { hadLog = false } = {}) {
   });
 }
 
-export function queueUpdateLog(book, log, payload, { isLatestRated = false } = {}) {
+export function queueUpdateLog(book, log, payload, { isLatestRated, wasLatestRated, fallbackRating, otherLastFinished } = {}) {
   backoffStep = 0;
   return sync.enqueue({
     kind: 'update_log',
@@ -337,7 +337,10 @@ export function queueUpdateLog(book, log, payload, { isLatestRated = false } = {
     meta: {
       prev_finished_on: log.finished_on ?? null,
       prev_rating: log.rating ?? null,
-      is_latest_rated: isLatestRated,
+      ...(typeof isLatestRated === 'boolean' ? { is_latest_rated: isLatestRated } : {}),
+      ...(typeof wasLatestRated === 'boolean' ? { was_latest_rated: wasLatestRated } : {}),
+      ...(fallbackRating !== undefined ? { fallback_rating: fallbackRating } : {}),
+      ...(otherLastFinished !== undefined ? { other_last_finished: otherLastFinished } : {}),
     },
     waitMs: fastWait(),
   });

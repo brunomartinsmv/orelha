@@ -162,11 +162,20 @@ export function applyBookOp(book, op) {
     const next = { ...book };
     const prevRating = op.meta?.prev_rating ?? null;
     const nextRating = op.payload?.rating ?? null;
-    if (op.meta?.is_latest_rated || book.rating === prevRating || book.rating == null) {
+    if (typeof op.meta?.is_latest_rated === 'boolean') {
+      if (op.meta.is_latest_rated) {
+        next.rating = nextRating !== null ? nextRating : (op.meta.fallback_rating ?? null);
+      } else if (op.meta.was_latest_rated) {
+        next.rating = op.meta.fallback_rating ?? null;
+      }
+    } else if (book.rating === prevRating || book.rating == null) {
       next.rating = nextRating;
     }
     const finished = op.payload?.finished_on ?? null;
-    if (finished && (!book.last_finished || finished > book.last_finished)) {
+    if (op.meta && 'other_last_finished' in op.meta) {
+      const other = op.meta.other_last_finished ?? null;
+      next.last_finished = finished && (!other || finished > other) ? finished : other;
+    } else if (finished && (!book.last_finished || finished > book.last_finished)) {
       next.last_finished = finished;
     } else if (op.meta?.prev_finished_on && book.last_finished === op.meta.prev_finished_on && finished !== op.meta.prev_finished_on) {
       next.last_finished = finished;
@@ -337,7 +346,8 @@ function applyUpdateLogToHome(data, op, updatedRow) {
     const existing = recent.find((r) => r.id === op.target_id);
     const without = recent.filter((r) => r.id !== op.target_id);
     if (updatedRow.finished_on) {
-      const book = existing?.book ? applyBookOp(existing.book, op) : op.book_snapshot;
+      const baseBook = existing?.book || op.book_snapshot;
+      const book = baseBook ? applyBookOp(baseBook, op) : null;
       if (book) {
         recent = sortLogs([...without, { ...(existing || {}), ...updatedRow, book }]).slice(0, 10);
       } else {
@@ -388,16 +398,27 @@ function applyUpdateLogToDiary(data, yearFilter, op, updatedRow) {
     const y = Number(updatedRow.finished_on.slice(0, 4));
     years = addYearDesc(years, y);
     if (!yearFilter || String(yearFilter) === String(y)) {
-      const book = existing?.book ? applyBookOp(existing.book, op) : op.book_snapshot;
+      const baseBook = existing?.book || op.book_snapshot;
+      const book = baseBook ? applyBookOp(baseBook, op) : null;
       if (book) entries = sortLogs([...without, { ...(existing || {}), ...updatedRow, book }]);
     }
   }
   return { ...data, years, entries };
 }
 
-function applyDeleteLogToDiary(data, op) {
+function applyDeleteLogToDiary(data, yearFilter, op) {
   if (!data || !Array.isArray(data.entries)) return data;
-  return { ...data, entries: data.entries.filter((e) => e.id !== op.target_id) };
+  const entries = data.entries.filter((e) => e.id !== op.target_id);
+  let years = data.years;
+  if (Array.isArray(years)) {
+    const deletedYear = yearOf(op.meta?.finished_on);
+    if (!yearFilter && deletedYear && !entries.some((e) => yearOf(e.finished_on) === deletedYear)) {
+      years = years.filter((y) => String(y) !== deletedYear);
+    } else if (yearFilter && entries.length === 0) {
+      years = years.filter((y) => String(y) !== String(yearFilter));
+    }
+  }
+  return { ...data, years, entries };
 }
 
 function applyLogToCalendar(data, month, op, logRow) {
@@ -422,7 +443,8 @@ function applyUpdateLogToCalendar(data, month, op, finishedOn, id = op.target_id
   const existing = data.finishes.find((f) => f.id === op.target_id);
   const without = data.finishes.filter((f) => f.id !== op.target_id);
   if (finishedOn?.slice(0, 7) === month) {
-    const book = existing?.book ? applyBookOp(existing.book, op) : op.book_snapshot;
+    const baseBook = existing?.book || op.book_snapshot;
+    const book = baseBook ? applyBookOp(baseBook, op) : null;
     return { ...data, finishes: book ? upsertCalendarFinish(without, { id, finished_on: finishedOn, book }) : without };
   }
   return without.length !== data.finishes.length ? { ...data, finishes: without } : data;
@@ -434,6 +456,27 @@ function applyLogToBookPage(data, op, logRow) {
   const book = deriveBookFromLogs(applyBookOp(data.book, op), logs);
   const collections = !wasRead && logs.length > data.logs.length ? adjustBookCollectionsRead(data.collections, 1) : data.collections;
   return { ...data, book, logs, progress: [], collections };
+}
+
+function patchCollectionPending(col, op) {
+  const hasLog = op.kind === 'log' ? true : (op.kind === 'delete_log' && op.meta?.remaining_logs === 0 ? false : undefined);
+  return applyBookToCollection(col, op.book_id, (cur) => applyBookOp(cur, op), { hasLog });
+}
+
+function patchCollectionConfirmed(col, op, serverResult, result) {
+  if (op.kind === 'progress' || op.kind === 'shelf') {
+    return applyBookToCollection(col, op.book_id, (cur) => mergeConfirmedBook(cur, result, op.kind));
+  }
+  if (op.kind === 'log' || op.kind === 'update_log') {
+    return applyBookToCollection(col, op.book_id, (cur) => applyBookOp(cur, op), { hasLog: op.kind === 'log' ? true : undefined });
+  }
+  if (op.kind === 'delete_log') {
+    if (serverResult.book) {
+      return applyBookToCollection(col, op.book_id, (cur) => mergeConfirmedBook(cur, serverResult.book, 'delete_log'), { hasLog: !!serverResult.has_log });
+    }
+    return patchCollectionPending(col, op);
+  }
+  return col;
 }
 
 function applyBookToCollection(col, bookId, updateFn, { hasLog: nextHasLog } = {}) {
@@ -582,11 +625,14 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
     }
 
     if (op.kind === 'delete_log') {
-      const remaining = confirmed ? (confirmed.has_log ? 1 : 0) : op.meta?.remaining_logs;
+      const prevStatus = statusByBook.has(op.book_id)
+        ? statusByBook.get(op.book_id)
+        : (favBook?.status ?? op.book_snapshot?.status ?? null);
+      const remaining = confirmed && confirmed.has_log != null ? (confirmed.has_log ? 1 : 0) : op.meta?.remaining_logs;
       if (remaining === 0) {
         booksDelta -= 1;
         readByBook.set(op.book_id, false);
-        statusByBook.set(op.book_id, confirmed?.book?.status ?? null);
+        statusByBook.set(op.book_id, confirmed?.book ? (confirmed.book.status ?? null) : (prevStatus === 'read' ? null : prevStatus));
       }
       pagesDelta -= op.book_snapshot?.pages || 0;
       if (goalYear && yearOf(op.meta?.finished_on) === goalYear) goalDoneDelta -= 1;
@@ -668,7 +714,7 @@ export function applyPendingToPath(path, data, items) {
       } else if (op.kind === 'update_log') {
         next = applyUpdateLogToDiary(next, parsed.year, op, applyUpdateLogRow({ id: op.target_id }, op));
       } else if (op.kind === 'delete_log') {
-        next = applyDeleteLogToDiary(next, op);
+        next = applyDeleteLogToDiary(next, parsed.year, op);
       }
     } else if (parsed.route === 'calendar') {
       if (op.kind === 'log') {
@@ -713,13 +759,11 @@ export function applyPendingToPath(path, data, items) {
       }
     } else if (parsed.route === 'collections') {
       if ((op.kind === 'progress' || op.kind === 'shelf' || op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') && Array.isArray(next)) {
-        const hasLog = op.kind === 'log' ? true : (op.kind === 'delete_log' && op.meta?.remaining_logs === 0 ? false : undefined);
-        next = next.map((col) => applyBookToCollection(col, op.book_id, (cur) => applyBookOp(cur, op), { hasLog }));
+        next = next.map((col) => patchCollectionPending(col, op));
       }
     } else if (parsed.route === 'collection') {
       if (op.kind === 'progress' || op.kind === 'shelf' || op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {
-        const hasLog = op.kind === 'log' ? true : (op.kind === 'delete_log' && op.meta?.remaining_logs === 0 ? false : undefined);
-        next = applyBookToCollection(next, op.book_id, (cur) => applyBookOp(cur, op), { hasLog });
+        next = patchCollectionPending(next, op);
       }
     } else if (parsed.route === 'quotes') {
       if (op.kind === 'quote') {
@@ -749,7 +793,7 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
   if (parsed.route === 'diary') {
     if (op.kind === 'log') return applyLogToDiary(data, parsed.year, op, { ...serverResult, confirmed_op_id: op.op_id });
     if (op.kind === 'update_log') return applyUpdateLogToDiary(data, parsed.year, op, serverResult);
-    if (op.kind === 'delete_log') return applyDeleteLogToDiary(data, op);
+    if (op.kind === 'delete_log') return applyDeleteLogToDiary(data, parsed.year, op);
   }
   if (parsed.route === 'calendar') {
     if (op.kind === 'progress') {
@@ -778,9 +822,10 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
     }
     if (op.kind === 'delete_log' && data.book && Array.isArray(data.logs)) {
       const logs = data.logs.filter((l) => l.id !== op.target_id);
-      const book = serverResult.book
+      let book = serverResult.book
         ? mergeConfirmedBook(data.book, serverResult.book, 'delete_log')
         : deriveBookFromLogs(data.book, logs);
+      if (!serverResult.book && logs.length === 0 && book.status === 'read') book = { ...book, status: null };
       const becameUnread = data.logs.length > 0 && logs.length === 0 && book.status !== 'read';
       const collections = becameUnread ? adjustBookCollectionsRead(data.collections, -1) : data.collections;
       return { ...data, book, logs, collections };
@@ -802,31 +847,19 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
         return base ? applyBookOp(base, op) : null;
       });
     }
-    if (op.kind === 'delete_log' && serverResult.book) {
-      return applyBookToShelf(data, op.book_id, parsed.status, parsed.q, (cur) => mergeConfirmedBook(cur || op.book_snapshot, serverResult.book, 'delete_log'));
+    if (op.kind === 'delete_log') {
+      return applyBookToShelf(data, op.book_id, parsed.status, parsed.q, (cur) => {
+        const base = cur || op.book_snapshot;
+        if (!base) return null;
+        return serverResult.book ? mergeConfirmedBook(base, serverResult.book, 'delete_log') : applyBookOp(base, op);
+      });
     }
   }
   if (parsed.route === 'collections' && Array.isArray(data)) {
-    if (op.kind === 'progress' || op.kind === 'shelf') {
-      return data.map((col) => applyBookToCollection(col, op.book_id, (cur) => mergeConfirmedBook(cur, result, op.kind)));
-    }
-    if (op.kind === 'log' || op.kind === 'update_log') {
-      return data.map((col) => applyBookToCollection(col, op.book_id, (cur) => applyBookOp(cur, op), { hasLog: op.kind === 'log' ? true : undefined }));
-    }
-    if (op.kind === 'delete_log' && serverResult.book) {
-      return data.map((col) => applyBookToCollection(col, op.book_id, (cur) => mergeConfirmedBook(cur, serverResult.book, 'delete_log'), { hasLog: !!serverResult.has_log }));
-    }
+    return data.map((col) => patchCollectionConfirmed(col, op, serverResult, result));
   }
   if (parsed.route === 'collection') {
-    if (op.kind === 'progress' || op.kind === 'shelf') {
-      return applyBookToCollection(data, op.book_id, (cur) => mergeConfirmedBook(cur, result, op.kind));
-    }
-    if (op.kind === 'log' || op.kind === 'update_log') {
-      return applyBookToCollection(data, op.book_id, (cur) => applyBookOp(cur, op), { hasLog: op.kind === 'log' ? true : undefined });
-    }
-    if (op.kind === 'delete_log' && serverResult.book) {
-      return applyBookToCollection(data, op.book_id, (cur) => mergeConfirmedBook(cur, serverResult.book, 'delete_log'), { hasLog: !!serverResult.has_log });
-    }
+    return patchCollectionConfirmed(data, op, serverResult, result);
   }
   if (parsed.route === 'quotes') {
     if (op.kind === 'quote') {
@@ -1235,7 +1268,8 @@ export function createSyncEngine({
         if (res.ok) {
           await store.delete(head.seq);
           items = items.filter((i) => i.seq !== head.seq);
-          await onItemConfirmed?.(head, res.data);
+          const confirmed = onItemConfirmed?.(head, res.data);
+          if (confirmed && typeof confirmed.then === 'function') await confirmed;
           confirmedOps.push(head);
           settleWaiter(head.op_id, { status: 'synced', item: head, result: res.data });
           notify();

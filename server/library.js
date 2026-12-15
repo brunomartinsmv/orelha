@@ -653,7 +653,12 @@ export function deleteLog(id, rawOpId = null) {
     const replayed = findSyncOp(opId, 'delete_log', scope);
     if (replayed) return replayed;
     const existing = db.prepare('SELECT * FROM logs WHERE id = ?').get(id);
-    if (!existing) throw new HttpError(404, 'Registro não encontrado.');
+    if (!existing) {
+      if (!opId) throw new HttpError(404, 'Registro não encontrado.');
+      const result = { ok: true, id, already_deleted: true, book_id: null, has_log: null, book: null };
+      saveSyncOp(opId, 'delete_log', scope, result);
+      return result;
+    }
     db.prepare('DELETE FROM logs WHERE id = ?').run(id);
     const left = db.prepare('SELECT COUNT(*) AS n FROM logs WHERE book_id = ?').get(existing.book_id).n;
     if (!left) db.prepare(`UPDATE shelf SET status = NULL WHERE book_id = ? AND status = 'read'`).run(existing.book_id);
