@@ -367,18 +367,36 @@ function describeServerState(current, item = null) {
   }
   const parts = [current.status ? (STATUS[current.status] || current.status) : 'Sem status na estante'];
   if (current.current_page != null) parts.push(`pág. ${num(current.current_page)}`);
+  if (item?.payload?.owned_formats !== undefined) {
+    parts.push(`posse: ${ownedSummary(current.owned_formats)}`);
+  }
   return parts.join(' · ');
 }
 
-function stateBadge(item, isHead, syncing) {
+function firstRunnableSeq(items) {
+  const blockedEntities = new Set();
+  for (const item of items) {
+    const key = item.book_id ?? item.target_id ?? item.seq;
+    if (item.state === 'conflict' || item.state === 'error') {
+      blockedEntities.add(key);
+      continue;
+    }
+    if (item.state === 'pending' && !blockedEntities.has(key)) return item.seq;
+  }
+  return null;
+}
+
+function stateBadge(item, isActive, syncing) {
   if (item.state === 'conflict') return 'Conflito';
   if (item.state === 'error') return 'Falhou';
-  if (syncing && isHead) return 'Sincronizando…';
+  if (syncing && isActive) return 'Sincronizando…';
   return 'Aguardando';
 }
 
 export function SyncSheet({ onClose }) {
-  const { items, syncing, blockedItem } = useSyncState();
+  const { items, syncing, blockedItem, runnableCount } = useSyncState();
+  const activeSeq = firstRunnableSeq(items);
+  const canSync = typeof runnableCount === 'number' ? runnableCount > 0 : (!blockedItem && items.length > 0);
   const discard = (item) => {
     const hasText = item.kind === 'log' || item.kind === 'update_log' || item.kind === 'quote';
     const msg = hasText
@@ -394,30 +412,33 @@ export function SyncSheet({ onClose }) {
       : html`
         <div class="sync-summary">
           <p class="muted" style="font-size:14px">${plural(items.length, 'alteração pendente', 'alterações pendentes')}. Elas são enviadas em ordem assim que o servidor responder.</p>
-          ${!blockedItem && html`<button type="button" class="btn small primary" disabled=${syncing} onClick=${() => syncNow()}>
+          ${canSync && html`<button type="button" class="btn small primary" disabled=${syncing} onClick=${() => syncNow()}>
             ${syncing ? 'Sincronizando…' : 'Sincronizar agora'}
           </button>`}
         </div>
         <div class="sync-list">
-          ${items.map((item, idx) => html`<article key=${item.seq} class=${`sync-item ${item.state}`}>
-            <div class="sync-item-head">
-              <strong class="sync-item-title">${item.book_title}</strong>
-              <span class=${`sync-badge ${item.state}`}>${stateBadge(item, idx === 0, syncing)}</span>
-            </div>
-            <p class="sync-item-meta">${describeOp(item)}</p>
-            ${item.state === 'conflict' && html`<div class="sync-item-error">
-              <p>${item.error?.message || 'Este livro foi alterado em outro aparelho antes da sincronização.'}</p>
-              <p class="muted" style="margin-top:4px">No servidor agora: ${describeServerState(item.error?.current, item)}</p>
-            </div>`}
-            ${item.state === 'error' && html`<div class="sync-item-error">
-              <p>${item.error?.message || 'Não foi possível concluir a alteração.'}</p>
-            </div>`}
-            <div class="sync-item-actions">
-              ${item.state === 'conflict' && html`<button type="button" class="btn small primary" disabled=${syncing} onClick=${() => retrySyncItem(item.seq, { force: true })}>Aplicar mesmo assim</button>`}
-              ${item.state === 'error' && html`<button type="button" class="btn small primary" disabled=${syncing} onClick=${() => retrySyncItem(item.seq)}>Tentar de novo</button>`}
-              <button type="button" class="btn small danger" disabled=${syncing && idx === 0 && item.state === 'pending'} onClick=${() => discard(item)}>Descartar</button>
-            </div>
-          </article>`)}
+          ${items.map((item) => {
+            const isActive = item.seq === activeSeq;
+            return html`<article key=${item.seq} class=${`sync-item ${item.state}`}>
+              <div class="sync-item-head">
+                <strong class="sync-item-title">${item.book_title}</strong>
+                <span class=${`sync-badge ${item.state}`}>${stateBadge(item, isActive, syncing)}</span>
+              </div>
+              <p class="sync-item-meta">${describeOp(item)}</p>
+              ${item.state === 'conflict' && html`<div class="sync-item-error">
+                <p>${item.error?.message || 'Este livro foi alterado em outro aparelho antes da sincronização.'}</p>
+                <p class="muted" style="margin-top:4px">No servidor agora: ${describeServerState(item.error?.current, item)}</p>
+              </div>`}
+              ${item.state === 'error' && html`<div class="sync-item-error">
+                <p>${item.error?.message || 'Não foi possível concluir a alteração.'}</p>
+              </div>`}
+              <div class="sync-item-actions">
+                ${item.state === 'conflict' && html`<button type="button" class="btn small primary" disabled=${syncing} onClick=${() => retrySyncItem(item.seq, { force: true })}>Aplicar mesmo assim</button>`}
+                ${item.state === 'error' && html`<button type="button" class="btn small primary" disabled=${syncing} onClick=${() => retrySyncItem(item.seq)}>Tentar de novo</button>`}
+                <button type="button" class="btn small danger" disabled=${syncing && isActive} onClick=${() => discard(item)}>Descartar</button>
+              </div>
+            </article>`;
+          })}
         </div>
       `}
   <//>`;

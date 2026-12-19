@@ -10,24 +10,24 @@
 @font-face { font-family: 'Playfair Display'; src: url('/fonts/playfair-italic.woff') format('woff'); font-weight: 500; font-style: italic; font-display: swap; }
 
 :root {
-  color-scheme: dark;
-  --bg: light-dark(#f2efe3, #0e1714);
-  --bg-raised: light-dark(#eae6d6, #15211d);
-  --surface: light-dark(#fbf9f1, #1b2a25);
-  --surface-2: light-dark(#e7e2d0, #243630);
-  --line: light-dark(#d5cfba, #2d413a);
-  --ink: light-dark(#14231e, #f0ebdc);
-  --ink-2: light-dark(#47574f, #b9c0af);
-  --ink-3: light-dark(#4f5e55, #8b9a8e);
-  --brass: light-dark(#855800, #e9b949);
-  --brass-ink: light-dark(#fffaf0, #1b1505);
-  --coral: light-dark(#b33519, #ff7f61);
-  --coral-ink: light-dark(#fffaf8, #1d0a05);
-  --plank: light-dark(#9a7650, #33261a);
-  --plank-edge: light-dark(#b8946c, #4a3726);
-  --logo-ear: light-dark(#d4940f, #e9b949);
-  --shadow: 0 12px 34px light-dark(rgb(40 40 20 / .18), rgb(0 0 0 / .42));
-  --cover-shadow: 0 8px 20px light-dark(rgb(40 40 20 / .24), rgb(0 0 0 / .45)), 0 1px 2px light-dark(rgb(40 40 20 / .3), rgb(0 0 0 / .5));
+  color-scheme: dark light;
+  --bg: #0e1714;
+  --bg-raised: #15211d;
+  --surface: #1b2a25;
+  --surface-2: #243630;
+  --line: #2d413a;
+  --ink: #f0ebdc;
+  --ink-2: #b9c0af;
+  --ink-3: #8b9a8e;
+  --brass: #e9b949;
+  --brass-ink: #1b1505;
+  --coral: #ff7f61;
+  --coral-ink: #1d0a05;
+  --plank: #33261a;
+  --plank-edge: #4a3726;
+  --logo-ear: #e9b949;
+  --shadow: 0 12px 34px rgb(0 0 0 / .42);
+  --cover-shadow: 0 8px 22px rgb(0 0 0 / .45), 0 1px 2px rgb(0 0 0 / .5);
   --display: 'Young Serif', Georgia, serif;
   --read: 'Literata', Georgia, serif;
   --ui: 'Instrument Sans', -apple-system, system-ui, sans-serif;
@@ -41,11 +41,50 @@
 }
 :root.standalone { --vh: 100lvh; }
 
-/* Claro: segue o sistema, a menos que você tenha escolhido no botão do topo. */
+/* Claro: segue o sistema, a menos que você tenha escolhido no botão do topo.
+   Declarações explícitas preservam suporte a Safari/iOS 16.2–17.4. */
 @media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) { color-scheme: light; }
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --bg: #f2efe3;
+    --bg-raised: #eae6d6;
+    --surface: #fbf9f1;
+    --surface-2: #e7e2d0;
+    --line: #d5cfba;
+    --ink: #14231e;
+    --ink-2: #47574f;
+    --ink-3: #4f5e55;
+    --brass: #855800;
+    --brass-ink: #fffaf0;
+    --coral: #b33519;
+    --coral-ink: #fffaf8;
+    --plank: #9a7650;
+    --plank-edge: #b8946c;
+    --logo-ear: #d4940f;
+    --shadow: 0 12px 34px rgb(40 40 20 / .18);
+    --cover-shadow: 0 8px 20px rgb(40 40 20 / .24), 0 1px 2px rgb(40 40 20 / .3);
+  }
 }
-:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f2efe3;
+  --bg-raised: #eae6d6;
+  --surface: #fbf9f1;
+  --surface-2: #e7e2d0;
+  --line: #d5cfba;
+  --ink: #14231e;
+  --ink-2: #47574f;
+  --ink-3: #4f5e55;
+  --brass: #855800;
+  --brass-ink: #fffaf0;
+  --coral: #b33519;
+  --coral-ink: #fffaf8;
+  --plank: #9a7650;
+  --plank-edge: #b8946c;
+  --logo-ear: #d4940f;
+  --shadow: 0 12px 34px rgb(40 40 20 / .18);
+  --cover-shadow: 0 8px 20px rgb(40 40 20 / .24), 0 1px 2px rgb(40 40 20 / .3);
+}
 :root[data-theme="dark"] { color-scheme: dark; }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }

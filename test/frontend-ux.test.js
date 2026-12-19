@@ -83,38 +83,46 @@ test('spineLayout reutiliza cache e spineFontKey permanece estável ao reordenar
   assert.doesNotMatch(spineSrc, /function fit\([^)]*\)\s*\{[\s\S]*?bestSplit\(/, 'bestSplit foi movido para fora de fit()');
 });
 
-test('tokens do tema claro em public/styles.css atendem contraste WCAG AA (>= 4,5:1) e não duplicam bloco', () => {
+test('tokens do tema claro em public/styles.css atendem contraste WCAG AA (>= 4,5:1) sem depender de light-dark()', () => {
   const css = read('public', 'styles.css');
-  const rootBlock = css.match(/:root\s*\{([\s\S]*?)\n\}/);
-  assert.ok(rootBlock, 'bloco :root encontrado');
+  assert.doesNotMatch(css, /\blight-dark\(/, 'não usa light-dark() para preservar Safari/iOS 16.2–17.4');
 
-  const tokens = {};
-  for (const m of rootBlock[1].matchAll(/(--[a-z0-9-]+):\s*light-dark\((#[0-9a-fA-F]{6}),\s*(#[0-9a-fA-F]{6})\)/g)) {
-    tokens[m[1]] = { light: m[2], dark: m[3] };
-  }
+  const parseHexTokens = (block) => {
+    const out = {};
+    for (const m of block.matchAll(/(--[a-z0-9-]+):\s*(#[0-9a-fA-F]{6})\b/g)) {
+      out[m[1]] = m[2];
+    }
+    return out;
+  };
+
+  const mediaLight = css.match(/@media \(prefers-color-scheme: light\)\s*\{\s*:root:not\(\[data-theme="dark"\]\)\s*\{([\s\S]*?)\}\s*\}/);
+  const explicitLight = css.match(/:root\[data-theme="light"\]\s*\{([\s\S]*?)\}/);
+  assert.ok(mediaLight && explicitLight, 'blocos de tema claro encontrados');
+
+  const tokens = parseHexTokens(explicitLight[1]);
+  assert.deepEqual(parseHexTokens(mediaLight[1]), tokens, 'tokens do tema claro automático e manual permanecem idênticos');
 
   for (const name of ['--bg', '--bg-raised', '--surface', '--surface-2', '--ink', '--ink-2', '--ink-3', '--brass', '--brass-ink', '--coral', '--coral-ink']) {
-    assert.ok(tokens[name], `token ${name} definido com light-dark()`);
+    assert.ok(tokens[name], `token ${name} definido no tema claro`);
   }
 
   const surfaces = ['--bg', '--bg-raised', '--surface', '--surface-2'];
   for (const fg of ['--ink', '--ink-2', '--ink-3', '--brass', '--coral']) {
     for (const bg of surfaces) {
-      const ratio = contrastRatio(tokens[fg].light, tokens[bg].light);
-      assert.ok(ratio >= 4.5, `modo claro ${fg} (${tokens[fg].light}) sobre ${bg} (${tokens[bg].light}) = ${ratio.toFixed(2)} < 4.5`);
+      const ratio = contrastRatio(tokens[fg], tokens[bg]);
+      assert.ok(ratio >= 4.5, `modo claro ${fg} (${tokens[fg]}) sobre ${bg} (${tokens[bg]}) = ${ratio.toFixed(2)} < 4.5`);
     }
   }
 
   assert.ok(
-    contrastRatio(tokens['--brass-ink'].light, tokens['--brass'].light) >= 4.5,
+    contrastRatio(tokens['--brass-ink'], tokens['--brass']) >= 4.5,
     'contraste de --brass-ink sobre --brass no modo claro >= 4.5',
   );
   assert.ok(
-    contrastRatio(tokens['--coral-ink'].light, tokens['--coral'].light) >= 4.5,
+    contrastRatio(tokens['--coral-ink'], tokens['--coral']) >= 4.5,
     'contraste de --coral-ink sobre --coral no modo claro >= 4.5',
   );
 
-  assert.equal((css.match(/--brass:/g) || []).length, 1, 'bloco de tokens do tema claro não está duplicado');
   assert.match(css, /\.toast\.err\s*\{\s*background:\s*var\(--coral\);\s*color:\s*var\(--coral-ink\);/, '.toast.err usa --coral-ink');
 });
 
@@ -158,6 +166,10 @@ test('invariantes de sheets.js, peek.js e views corrigidas', () => {
   assert.match(sheets, /function DateChoiceField\(/, 'DateChoiceField mantém mode em useState próprio');
   assert.match(sheets, /const \[mode, setMode\] = useState\(\(\) => initialDateMode\(/, 'mode em useState independente do valor da data');
   assert.match(sheets, /const discard = \(item\) => \{[\s\S]*?if \(!confirm\(msg\)\) return;\s*discardSyncItem\(item\.seq\);/, 'SyncSheet pede confirmação antes de descartar');
+  assert.match(sheets, /item\?\.payload\?\.owned_formats !== undefined[\s\S]*?ownedSummary\(current\.owned_formats\)/, 'describeServerState exibe posse atual do servidor em conflitos 409');
+  assert.match(sheets, /const \{ items, syncing, blockedItem, runnableCount \} = useSyncState\(\);/, 'SyncSheet lê runnableCount de useSyncState()');
+  assert.match(sheets, /const canSync = typeof runnableCount === 'number' \? runnableCount > 0 : \(!blockedItem && items\.length > 0\);/, 'SyncSheet usa runnableCount com fallback seguro');
+  assert.match(sheets, /function firstRunnableSeq\(items\)/, 'SyncSheet identifica o primeiro item realmente executável por entidade');
   assert.match(sheets, /const ok = await act\([\s\S]*?if \(ok\) onClose\(\);/, 'ListPickerSheet só fecha quando act() tem sucesso');
   assert.match(sheets, /book\.ol_key \? `\/books\/\$\{encodeURIComponent\(book\.id\)\}\/series` : null/, 'AddBookSheet só consulta /series quando há ol_key');
   assert.match(sheets, /seriesError && !discovered/, 'AddBookSheet exibe erro real de série');
@@ -165,6 +177,8 @@ test('invariantes de sheets.js, peek.js e views corrigidas', () => {
   assert.match(sheets, /aria-invalid=\$\{invalid \? 'true' : undefined\}[\s\S]*?role="alert"/, 'MissingPagesSheet sinaliza valores inválidos');
 
   const peek = read('public', 'app', 'peek.js');
+  assert.match(peek, /if \(document\.querySelector\('\.sheet-backdrop'\)\) return;/, 'BookPeek ignora keydown quando há Sheet aberto');
+  assert.match(peek, /if \(!document\.querySelector\('\.sheet-backdrop'\)\)\s*\{\s*document\.body\.classList\.remove\('locked'\);/, 'BookPeek preserva body.locked se houver Sheet aberto');
   assert.match(peek, /if \(e\.key !== 'Tab' \|\| !peekRef\.current\) return;/, 'BookPeek implementa focus trap de Tab');
   assert.match(peek, /if \(!mountedRef\.current \|\| !bookRef\.current\) return;/, 'BookPeek verifica montagem entre awaits');
   assert.match(peek, /focusTargetFor\(trigger, origin, openerRef\.current\)\?\.focus\?\./, 'BookPeek devolve foco ao elemento interativo');

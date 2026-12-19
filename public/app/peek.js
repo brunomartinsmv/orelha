@@ -93,6 +93,7 @@ export function BookPeek({ book, origin, trigger = null, kind, onClosed }) {
 
   useEffect(() => {
     const onKey = (e) => {
+      if (document.querySelector('.sheet-backdrop')) return;
       if (e.key === 'Escape') { close(); return; }
       if (e.key !== 'Tab' || !peekRef.current) return;
       const list = [...peekRef.current.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null || el === closeRef.current);
@@ -115,7 +116,9 @@ export function BookPeek({ book, origin, trigger = null, kind, onClosed }) {
     return () => {
       mountedRef.current = false;
       window.removeEventListener('keydown', onKey);
-      document.body.classList.remove('locked');
+      if (!document.querySelector('.sheet-backdrop')) {
+        document.body.classList.remove('locked');
+      }
       if (origin) origin.style.visibility = '';
     };
   }, []);
