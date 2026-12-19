@@ -208,6 +208,7 @@ export function Sheet({ title, onClose, children }) {
       if (sheetStack[sheetStack.length - 1] !== entry) return;
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         e.stopImmediatePropagation?.();
         entry.close();
         return;
@@ -215,6 +216,8 @@ export function Sheet({ title, onClose, children }) {
       if (e.key === 'Tab') {
         const container = entry.sheetEl();
         if (!container) return;
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
         const focusables = getFocusable(container);
         if (!focusables.length) {
           e.preventDefault();
@@ -254,7 +257,7 @@ export function Sheet({ title, onClose, children }) {
       window.removeEventListener('keydown', onKey, true);
       sheetLockCount = Math.max(0, sheetLockCount - 1);
       if (sheetLockCount === 0) {
-        const externalStillOpen = hadExternalLock && !!document.querySelector('.peek');
+        const externalStillOpen = !!document.querySelector('.peek') || hadExternalLock && !!document.querySelector('[aria-modal="true"]');
         if (!externalStillOpen) document.body.classList.remove('locked');
         hadExternalLock = false;
       }

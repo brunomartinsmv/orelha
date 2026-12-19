@@ -778,3 +778,13 @@ test('lib.js: parseDate/formatDate, fallback de IndexedDB, expected.owned_format
     Object.assign(globalThis, prevGlobals);
   }
 });
+
+test('ui.js: Sheet bloqueia propagação de Tab e Escape em captura e preserva body.locked com .peek aberto', () => {
+  const uiSrc = readFileSync(join(PUBLIC_DIR, 'app', 'ui.js'), 'utf8');
+  assert.match(uiSrc, /window\.addEventListener\('keydown',\s*onKey,\s*true\)/);
+  const tabBlock = uiSrc.match(/if\s*\(e\.key === 'Tab'\)\s*\{[\s\S]*?getFocusable\(container\)/);
+  assert.ok(tabBlock, 'ramo Tab encontrado em Sheet');
+  assert.match(tabBlock[0], /e\.stopPropagation\(\)/);
+  assert.match(tabBlock[0], /e\.stopImmediatePropagation\?\.\(\)/);
+  assert.match(uiSrc, /document\.querySelector\('\.peek'\)/);
+});
