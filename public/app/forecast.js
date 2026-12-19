@@ -6,8 +6,11 @@ const pluralize = (n, one, many) => `${fmtNum(n)} ${n === 1 ? one : many}`;
 
 export function computeForecast(books, { minutesPerPage = 2, dailyMinutes = 30, today = new Date() } = {}) {
   const list = Array.isArray(books) ? books : [];
-  const mpp = Number(minutesPerPage) > 0 ? Number(minutesPerPage) : 2;
-  const daily = Number(dailyMinutes) > 0 ? Number(dailyMinutes) : 30;
+  const rawMpp = Number(minutesPerPage);
+  const mpp = Number.isFinite(rawMpp) && rawMpp > 0 ? rawMpp : 2;
+  const rawDaily = Number(dailyMinutes);
+  const daily = Number.isFinite(rawDaily) && rawDaily > 0 ? rawDaily : 30;
+  const refDate = today instanceof Date && !Number.isNaN(today.getTime()) ? today : new Date();
 
   const counted = [];
   const missingBooks = [];
@@ -28,7 +31,7 @@ export function computeForecast(books, { minutesPerPage = 2, dailyMinutes = 30, 
 
   let finishDate = null;
   if (daysNeeded > 0) {
-    const base = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    const base = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate());
     base.setDate(base.getDate() + daysNeeded);
     const pad = (v) => String(v).padStart(2, '0');
     finishDate = {
@@ -68,6 +71,7 @@ export function formatCalendarSpan(days) {
   if (d < 45) return pluralize(d, 'dia', 'dias');
   if (d < 365) {
     const months = Math.max(1, Math.round(d / 30.4375));
+    if (months >= 12) return pluralize(1, 'ano', 'anos');
     return pluralize(months, 'mês', 'meses');
   }
   const years = Math.floor(d / 365.25);

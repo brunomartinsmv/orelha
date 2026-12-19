@@ -1,5 +1,17 @@
-import { html, render, useEffect, useState } from '/vendor/htm-preact.js';
-import { initRouter, initSync, isOffline, onOffline, plural, syncNow, useRoute, useSyncState } from './lib.js';
+import { Component, html, render, useEffect, useState } from '/vendor/htm-preact.js';
+import {
+  initRouter,
+  initSync,
+  isMemoryFallback,
+  isOffline,
+  navigate,
+  onOffline,
+  onStorageFallback,
+  plural,
+  syncNow,
+  useRoute,
+  useSyncState,
+} from './lib.js';
 import { SyncSheet } from './sheets.js';
 import { Icon, ThemeToggle, Toaster } from './ui.js';
 import { HomeView } from './views/home.js';
@@ -13,12 +25,20 @@ import { ListsView, ListView } from './views/lists.js';
 import { CollectionsView, CollectionView } from './views/collections.js';
 import { SettingsView } from './views/settings.js';
 
+function safeDecode(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function match(path) {
   const m = (re) => path.match(re);
   let r;
   if (path === '/') return { view: HomeView, tab: 'home' };
   if (path === '/buscar') return { view: SearchView, tab: 'search' };
-  if ((r = m(/^\/livro\/([^/]+)$/))) return { view: BookView, props: { id: decodeURIComponent(r[1]) }, key: r[1] };
+  if ((r = m(/^\/livro\/([^/]+)$/))) return { view: BookView, props: { id: safeDecode(r[1]) }, key: r[1] };
   if (path === '/estante') return { view: ShelfView, tab: 'shelf' };
   if (path === '/diario') return { view: ShelfView, props: { focus: 'diary' }, tab: 'shelf' };
   if (path === '/descobrir') return { view: DiscoverView, tab: 'discover' };
@@ -35,6 +55,37 @@ function match(path) {
 
 function NotFound() {
   return html`<main class="page"><div class="empty" style="margin-top:40px"><h3>Esta página caiu atrás da estante</h3><a class="btn" href="/">Voltar ao início</a></div></main>`;
+}
+
+class ErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+
+  componentDidCatch(error) {
+    console.error('Erro na interface do Orelha:', error);
+  }
+
+  render() {
+    if (this.state.error) {
+      return html`<main class="page">
+        <div class="empty" style="margin-top:40px">
+          <h3>Algo saiu do lugar</h3>
+          <p class="muted" style="margin:8px 0 16px">${this.state.error?.message || 'Não foi possível exibir esta tela.'}</p>
+          <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+            <button type="button" class="btn primary" onClick=${() => this.setState({ error: null })}>Tentar de novo</button>
+            <button type="button" class="btn" onClick=${() => { this.setState({ error: null }); navigate('/'); }}>Voltar ao início</button>
+          </div>
+        </div>
+      </main>`;
+    }
+    return this.props.children;
+  }
 }
 
 function TabBar({ tab }) {
@@ -65,26 +116,36 @@ function settleViewport() {
   }
 }
 
-function SyncStatusPill({ offline, onOpen }) {
-  const { syncing, blockedItem, pendingCount } = useSyncState();
-  if (!offline && !pendingCount) return null;
+function SyncStatusPill({ offline, memoryFallback, onOpen }) {
+  const { syncing, blockedItem, pendingCount, runnableCount = 0 } = useSyncState();
+  if (!offline && !pendingCount && !memoryFallback) return null;
 
   const hasError = !!blockedItem;
+  const canSyncNow = runnableCount > 0 && !syncing;
   const cls = `offline-pill sync-pill ${hasError ? 'has-error' : pendingCount ? 'has-pending' : ''}`;
 
   let label;
   if (blockedItem?.state === 'conflict') {
-    label = 'Conflito na sincronização · revisar';
+    label = runnableCount > 0
+      ? `Conflito na fila · ${plural(runnableCount, 'outro pendente', 'outros pendentes')}`
+      : 'Conflito na sincronização · revisar';
   } else if (blockedItem?.state === 'error') {
-    label = 'Falha ao sincronizar · revisar';
+    label = runnableCount > 0
+      ? `Falha em 1 item · ${plural(runnableCount, 'outro pendente', 'outros pendentes')}`
+      : 'Falha ao sincronizar · revisar';
   } else if (syncing) {
     label = 'Sincronizando…';
   } else if (pendingCount > 0) {
+    const suffix = memoryFallback ? ' (só nesta aba)' : '';
     label = offline
-      ? `Sem conexão · ${plural(pendingCount, 'pendente', 'pendentes')}`
-      : `${plural(pendingCount, 'alteração aguardando', 'alterações aguardando')} sincronização`;
+      ? `Sem conexão · ${plural(pendingCount, 'pendente', 'pendentes')}${suffix}`
+      : `${plural(pendingCount, 'alteração aguardando', 'alterações aguardando')} sincronização${suffix}`;
+  } else if (offline) {
+    label = memoryFallback
+      ? 'Sem conexão · armazenamento local indisponível nesta aba'
+      : 'Sem conexão · leituras, páginas, trechos e status ficam na fila';
   } else {
-    label = 'Sem conexão · leituras, páginas, trechos e status ficam na fila';
+    label = 'Armazenamento offline indisponível · pendentes ficam só nesta aba';
   }
 
   if (!pendingCount) {
@@ -96,17 +157,22 @@ function SyncStatusPill({ offline, onOpen }) {
       <span class="sync-dot" aria-hidden="true"></span>
       <span>${label}</span>
     </button>
-    ${!hasError && !syncing && html`<button type="button" class="sync-pill-btn" onClick=${() => syncNow()}>Sincronizar</button>`}
+    ${canSyncNow && html`<button type="button" class="sync-pill-btn" onClick=${() => syncNow()}>Sincronizar</button>`}
   </div>`;
 }
 
 function App() {
   const { path, search } = useRoute();
   const [offline, setOffline] = useState(() => isOffline);
+  const [memoryFallback, setMemoryFallback] = useState(() => isMemoryFallback);
   const [syncOpen, setSyncOpen] = useState(false);
   useEffect(() => {
     setOffline(isOffline);
     return onOffline(setOffline);
+  }, []);
+  useEffect(() => {
+    setMemoryFallback(isMemoryFallback);
+    return onStorageFallback(setMemoryFallback);
   }, []);
   useEffect(() => {
     const kick = () => requestAnimationFrame(settleViewport);
@@ -127,7 +193,7 @@ function App() {
   }, []);
   const { view: View, props, tab, key } = match(path);
   return html`<div class="app">
-    <${SyncStatusPill} offline=${offline} onOpen=${() => setSyncOpen(true)} />
+    <${SyncStatusPill} offline=${offline} memoryFallback=${memoryFallback} onOpen=${() => setSyncOpen(true)} />
     <${View} key=${key || path} search=${search} ...${props} />
     <${TabBar} tab=${tab} />
     ${syncOpen && html`<${SyncSheet} onClose=${() => setSyncOpen(false)} />`}
@@ -136,10 +202,30 @@ function App() {
 }
 
 initRouter();
-initSync().catch(() => {}).finally(() => {
-  render(html`<${App} />`, document.getElementById('root'));
-});
+initSync().catch(() => {});
+render(html`<${ErrorBoundary}><${App} /><//>`, document.getElementById('root'));
 
 if ('serviceWorker' in navigator) {
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloading = false;
+  let pendingReload = false;
+  const tryReload = () => {
+    if (reloading) return;
+    const busy = document.body.classList.contains('locked')
+      || document.activeElement?.matches?.('input, textarea, select');
+    if (busy) {
+      pendingReload = true;
+      return;
+    }
+    reloading = true;
+    location.reload();
+  };
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) return;
+    tryReload();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (pendingReload && document.visibilityState === 'visible') tryReload();
+  });
   navigator.serviceWorker.register('/sw.js').catch(() => { /* só disponível em HTTPS ou localhost */ });
 }

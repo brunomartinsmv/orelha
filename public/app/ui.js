@@ -165,27 +165,112 @@ export function StarInput({ value, onChange }) {
 
 // ---------- Folha, toast, estados ----------
 
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+let sheetLockCount = 0;
+let hadExternalLock = false;
+const sheetStack = [];
+
+function getFocusable(container) {
+  if (!container) return [];
+  return [...container.querySelectorAll(FOCUSABLE_SELECTOR)].filter((el) => {
+    if (el.getAttribute('aria-hidden') === 'true') return false;
+    return el.offsetParent !== null || el === document.activeElement;
+  });
+}
+
 export function Sheet({ title, onClose, children }) {
-  const body = useRef(null);
+  const sheetRef = useRef(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+
   useEffect(() => {
+    if (sheetLockCount === 0) {
+      hadExternalLock = document.body.classList.contains('locked');
+    }
+    sheetLockCount += 1;
     document.body.classList.add('locked');
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
+
+    const entry = {
+      close: () => closeRef.current?.(),
+      sheetEl: () => sheetRef.current,
+    };
+    sheetStack.push(entry);
+
+    const onKey = (e) => {
+      if (sheetStack[sheetStack.length - 1] !== entry) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation?.();
+        entry.close();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const container = entry.sheetEl();
+        if (!container) return;
+        const focusables = getFocusable(container);
+        if (!focusables.length) {
+          e.preventDefault();
+          container.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || active === container || !container.contains(active)) {
+            e.preventDefault();
+            last.focus({ preventScroll: true });
+          }
+        } else if (active === last || !container.contains(active)) {
+          e.preventDefault();
+          first.focus({ preventScroll: true });
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKey, true);
     const opener = document.activeElement;
-    body.current?.closest('.sheet')?.focus();
+    const container = sheetRef.current;
+    if (container) {
+      const autoEl = container.querySelector('[autofocus]:not([disabled])');
+      if (autoEl && typeof autoEl.focus === 'function') {
+        autoEl.focus({ preventScroll: true });
+      } else {
+        container.focus({ preventScroll: true });
+      }
+    }
+
     return () => {
-      document.body.classList.remove('locked');
-      window.removeEventListener('keydown', onKey);
-      opener?.focus?.({ preventScroll: true });
+      const idx = sheetStack.lastIndexOf(entry);
+      if (idx >= 0) sheetStack.splice(idx, 1);
+      window.removeEventListener('keydown', onKey, true);
+      sheetLockCount = Math.max(0, sheetLockCount - 1);
+      if (sheetLockCount === 0) {
+        const externalStillOpen = hadExternalLock && !!document.querySelector('.peek');
+        if (!externalStillOpen) document.body.classList.remove('locked');
+        hadExternalLock = false;
+      }
+      if (opener && opener.isConnected !== false) {
+        opener.focus?.({ preventScroll: true });
+      }
     };
   }, []);
-  return html`<div class="sheet-backdrop" onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
-    <div class="sheet" role="dialog" aria-modal="true" aria-label=${title} tabindex="-1">
+
+  return html`<div class="sheet-backdrop" onClick=${(e) => { if (e.target === e.currentTarget) closeRef.current?.(); }}>
+    <div class="sheet" ref=${sheetRef} role="dialog" aria-modal="true" aria-label=${title} tabindex="-1">
       <div class="sheet-head">
         <h2>${title}</h2>
-        <button class="icon-btn" onClick=${onClose} aria-label="Fechar"><${Icon.close} /></button>
+        <button type="button" class="icon-btn" onClick=${() => closeRef.current?.()} aria-label="Fechar"><${Icon.close} /></button>
       </div>
-      <div class="sheet-body" ref=${body}>${children}</div>
+      <div class="sheet-body">${children}</div>
     </div>
   </div>`;
 }

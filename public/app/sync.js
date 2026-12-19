@@ -197,6 +197,14 @@ export function applyBookOp(book, op) {
   return book;
 }
 
+function safeDecode(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function parseApiPath(path) {
   if (!path) return null;
   const qIndex = path.indexOf('?');
@@ -215,8 +223,12 @@ function parseApiPath(path) {
   const colMatch = pathname.match(/^\/collections\/(\d+)$/);
   if (colMatch) return { route: 'collection', collectionId: colMatch[1] };
   const bookMatch = pathname.match(/^\/books\/([^/]+)$/);
-  if (bookMatch) return { route: 'book', bookId: decodeURIComponent(bookMatch[1]) };
+  if (bookMatch) return { route: 'book', bookId: safeDecode(bookMatch[1]) };
   return null;
+}
+
+export function isProjectedPath(path) {
+  return !!parseApiPath(path);
 }
 
 function sortReading(books) {
@@ -917,26 +929,38 @@ export function loanAffectedPaths(bookId) {
   ];
 }
 
-export function createMemoryCache() {
+export function createMemoryCache({ maxEntries = 200 } = {}) {
   const map = new Map();
+  const touch = (path, entry) => {
+    map.delete(path);
+    map.set(path, entry);
+    while (maxEntries > 0 && map.size > maxEntries) {
+      const oldest = map.keys().next().value;
+      map.delete(oldest);
+    }
+  };
   return {
     get(path) {
-      return map.get(path)?.data;
+      const entry = map.get(path);
+      if (!entry) return undefined;
+      touch(path, entry);
+      return entry.data;
     },
     receive(path, data, { fromCache = false } = {}) {
       const prev = map.get(path);
       if (fromCache && prev && !prev.fromCache) {
+        touch(path, prev);
         return prev.data;
       }
-      map.set(path, { data, fromCache });
+      touch(path, { data, fromCache });
       return data;
     },
     patchConfirmed(op, serverResult) {
       let changed = false;
-      for (const [path, entry] of map.entries()) {
+      for (const [path, entry] of [...map.entries()]) {
         const patched = patchDataWithConfirmed(path, entry.data, op, serverResult);
         if (patched !== entry.data) {
-          map.set(path, { data: patched, fromCache: false });
+          touch(path, { data: patched, fromCache: false });
           changed = true;
         }
       }
@@ -946,6 +970,17 @@ export function createMemoryCache() {
       for (const [path, entry] of map.entries()) {
         if (!entry.fromCache) map.set(path, { ...entry, fromCache: true });
       }
+    },
+    deleteMatching(predicate) {
+      for (const path of [...map.keys()]) {
+        if (predicate(path)) map.delete(path);
+      }
+    },
+    clear() {
+      map.clear();
+    },
+    size() {
+      return map.size;
     },
   };
 }
@@ -1026,63 +1061,101 @@ function txPromise(tx) {
   });
 }
 
-export function createIndexedDbStore(dbName = 'orelha-offline') {
+export function createIndexedDbStore(dbName = 'orelha-offline', { indexedDB: idbOverride } = {}) {
   const STORE = 'queue';
   let opening = null;
 
   function openDb() {
     if (opening) return opening;
     opening = new Promise((resolve, reject) => {
-      if (typeof indexedDB === 'undefined') {
+      const idb = idbOverride ?? globalThis.indexedDB;
+      if (!idb) {
+        opening = null;
         reject(new Error('IndexedDB indisponível.'));
         return;
       }
-      const req = indexedDB.open(dbName, 1);
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        opening = null;
+        reject(err);
+      };
+      let req;
+      try {
+        req = idb.open(dbName, 1);
+      } catch (err) {
+        fail(err);
+        return;
+      }
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(STORE)) {
           db.createObjectStore(STORE, { keyPath: 'seq', autoIncrement: true });
         }
       };
+      req.onblocked = () => {
+        fail(new Error('IndexedDB bloqueado por outra aba.'));
+      };
       req.onsuccess = () => {
+        if (settled) {
+          try { req.result.close(); } catch { /* ignorar */ }
+          return;
+        }
+        settled = true;
         const db = req.result;
-        db.onversionchange = () => { db.close(); opening = null; };
+        db.onversionchange = () => {
+          opening = null;
+          try { db.close(); } catch { /* ignorar */ }
+        };
+        db.onclose = () => {
+          opening = null;
+        };
         resolve(db);
       };
       req.onerror = () => {
-        opening = null;
-        reject(req.error || new Error('Não foi possível abrir o IndexedDB.'));
+        fail(req.error || new Error('Não foi possível abrir o IndexedDB.'));
       };
     });
     return opening;
   }
 
+  function isClosedDbError(err) {
+    return err?.name === 'InvalidStateError' || /closing|closed/i.test(err?.message || '');
+  }
+
+  async function withTx(mode, run) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const db = await openDb();
+      try {
+        const tx = db.transaction(STORE, mode);
+        const result = await run(tx.objectStore(STORE), tx);
+        await txPromise(tx);
+        return result;
+      } catch (err) {
+        if (attempt === 0 && isClosedDbError(err)) {
+          opening = null;
+          continue;
+        }
+        throw err;
+      }
+    }
+    return undefined;
+  }
+
   return {
     async getAll() {
-      const db = await openDb();
-      const tx = db.transaction(STORE, 'readonly');
-      const items = await reqPromise(tx.objectStore(STORE).getAll());
-      await txPromise(tx);
+      const items = await withTx('readonly', (store) => reqPromise(store.getAll()));
       return items.sort((a, b) => a.seq - b.seq);
     },
     async add(item) {
-      const db = await openDb();
-      const tx = db.transaction(STORE, 'readwrite');
-      const seq = await reqPromise(tx.objectStore(STORE).add(item));
-      await txPromise(tx);
-      return seq;
+      return withTx('readwrite', (store) => reqPromise(store.add(item)));
     },
     async put(item) {
-      const db = await openDb();
-      const tx = db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).put(item);
-      await txPromise(tx);
+      await withTx('readwrite', (store) => { store.put(item); });
     },
     async delete(seq) {
-      const db = await openDb();
-      const tx = db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).delete(seq);
-      await txPromise(tx);
+      await withTx('readwrite', (store) => { store.delete(seq); });
     },
   };
 }
@@ -1106,7 +1179,18 @@ export function createStorageLock({
 }) {
   const read = () => {
     const raw = storage.getItem(key);
-    return raw ? JSON.parse(raw) : null;
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.owner !== 'string' || typeof parsed.expiresAt !== 'number') {
+        try { storage.removeItem(key); } catch { /* modo privado */ }
+        return null;
+      }
+      return parsed;
+    } catch {
+      try { storage.removeItem(key); } catch { /* modo privado */ }
+      return null;
+    }
   };
   const heldByOther = (held) => !!held && held.owner !== ownerId && held.expiresAt > now();
   const write = () => storage.setItem(key, JSON.stringify({ owner: ownerId, expiresAt: now() + ttlMs }));
@@ -1156,6 +1240,104 @@ const defaultRandomId = () => (
   || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 );
 
+function entityKey(item) {
+  if (item.book_id) return `book:${item.book_id}`;
+  return `${item.kind}:${item.target_id ?? item.seq}`;
+}
+
+function isShelfExpectedKind(kind) {
+  return kind === 'progress' || kind === 'shelf';
+}
+
+function recalibrateExpectedFromSource(target, source, isServerState) {
+  if (!target?.expected || !source) return null;
+  const nextExpected = { ...target.expected };
+  let changed = false;
+
+  if (isShelfExpectedKind(target.kind)) {
+    if ('status' in nextExpected && 'status' in source) {
+      const val = source.status ?? null;
+      if (nextExpected.status !== val) { nextExpected.status = val; changed = true; }
+    }
+    if ('current_page' in nextExpected && 'current_page' in source) {
+      const val = source.current_page ?? null;
+      if (nextExpected.current_page !== val) { nextExpected.current_page = val; changed = true; }
+    }
+    if ('owned_formats' in nextExpected && Array.isArray(source.owned_formats)) {
+      const prev = Array.isArray(nextExpected.owned_formats) ? nextExpected.owned_formats.join(',') : '';
+      const next = source.owned_formats.join(',');
+      if (prev !== next) { nextExpected.owned_formats = [...source.owned_formats]; changed = true; }
+    }
+  } else if (target.kind === 'update_log') {
+    for (const k of ['finished_on', 'started_on', 'rating', 'review', 'format']) {
+      if (k in nextExpected && k in source) {
+        const val = source[k] ?? null;
+        if (nextExpected[k] !== val) { nextExpected[k] = val; changed = true; }
+      }
+    }
+    for (const k of ['spoilers', 'reread']) {
+      if (k in nextExpected && k in source) {
+        const val = !!source[k];
+        if (!!nextExpected[k] !== val) { nextExpected[k] = val; changed = true; }
+      }
+    }
+  }
+
+  if (!changed) return null;
+  return {
+    ...target,
+    expected: nextExpected,
+    meta: {
+      ...(target.meta || {}),
+      recalibrated: isServerState ? 'server' : 'discarded',
+    },
+  };
+}
+
+function findNextDependent(baseItem, remainingItems) {
+  const key = entityKey(baseItem);
+  for (const candidate of remainingItems) {
+    if (candidate.seq <= baseItem.seq) continue;
+    if (entityKey(candidate) !== key) continue;
+    if (candidate.state !== 'pending' || !candidate.expected) continue;
+    if (isShelfExpectedKind(baseItem.kind) && isShelfExpectedKind(candidate.kind)) return candidate;
+    if (baseItem.kind === 'update_log' && candidate.kind === 'update_log' && candidate.target_id === baseItem.target_id) return candidate;
+  }
+  return null;
+}
+
+function countRunnable(list) {
+  const blockedKeys = new Set();
+  let runnable = 0;
+  for (const item of list) {
+    const key = entityKey(item);
+    if (item.state !== 'pending') {
+      blockedKeys.add(key);
+    } else if (!blockedKeys.has(key)) {
+      runnable += 1;
+    }
+  }
+  return runnable;
+}
+
+function sameItemList(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.seq !== y.seq
+      || x.op_id !== y.op_id
+      || x.state !== y.state
+      || x.force !== y.force
+      || x.error?.status !== y.error?.status
+      || x.error?.message !== y.error?.message
+      || x.meta?.recalibrated !== y.meta?.recalibrated
+    ) return false;
+  }
+  return true;
+}
+
 export function createSyncEngine({
   store,
   transport,
@@ -1168,20 +1350,51 @@ export function createSyncEngine({
   randomId = defaultRandomId,
 } = {}) {
   let items = [];
+  let cachedItems = Object.freeze([]);
+  let cachedSnapshot = null;
   let syncing = false;
   let activeFlush = null;
   let rerunRequested = false;
   const subs = new Set();
   const waiters = new Map();
 
+  function replaceItems(next, { forceSnapshot = false } = {}) {
+    if (!forceSnapshot && sameItemList(items, next)) return false;
+    items = next;
+    cachedItems = Object.freeze(items.map((i) => ({ ...i })));
+    cachedSnapshot = null;
+    return true;
+  }
+
+  function setSyncing(next) {
+    if (syncing === next) return false;
+    syncing = next;
+    cachedSnapshot = null;
+    return true;
+  }
+
   function getState() {
-    const blockedItem = items.find((i) => i.state === 'conflict' || i.state === 'error') || null;
-    return {
-      items: items.map((i) => ({ ...i })),
+    if (cachedSnapshot) return cachedSnapshot;
+    const blockedKeys = new Set();
+    let blockedItem = null;
+    let runnableCount = 0;
+    for (const item of cachedItems) {
+      const key = entityKey(item);
+      if (item.state === 'conflict' || item.state === 'error') {
+        if (!blockedItem) blockedItem = item;
+        blockedKeys.add(key);
+      } else if (item.state === 'pending' && !blockedKeys.has(key)) {
+        runnableCount += 1;
+      }
+    }
+    cachedSnapshot = {
+      items: cachedItems,
       syncing,
       blockedItem,
-      pendingCount: items.length,
+      pendingCount: cachedItems.length,
+      runnableCount,
     };
+    return cachedSnapshot;
   }
 
   function notify() {
@@ -1222,14 +1435,15 @@ export function createSyncEngine({
   }
 
   async function init() {
-    items = await store.getAll();
+    const loaded = await store.getAll();
+    replaceItems(loaded, { forceSnapshot: true });
     notify();
     return getState();
   }
 
   async function reloadFromStore() {
-    items = await store.getAll();
-    notify();
+    const loaded = await store.getAll();
+    if (replaceItems(loaded)) notify();
     return getState();
   }
 
@@ -1255,40 +1469,62 @@ export function createSyncEngine({
     }
   }
 
+  function pickNextRunnable(list) {
+    const blockedKeys = new Set();
+    for (const item of list) {
+      const key = entityKey(item);
+      if (item.state !== 'pending') {
+        blockedKeys.add(key);
+        settleWaiter(item.op_id, { status: item.state, item, error: item.error });
+        continue;
+      }
+      if (blockedKeys.has(key)) continue;
+      return item;
+    }
+    return null;
+  }
+
   async function drainOnce() {
-    items = await store.getAll();
+    const initial = await store.getAll();
+    replaceItems(initial);
     if (!items.length) {
       notify();
       settlePendingWaiters();
       return;
     }
 
-    syncing = true;
+    setSyncing(true);
     notify();
     const confirmedOps = [];
+    let storeChanged = false;
 
     try {
       while (true) {
-        items = await store.getAll();
-        const head = items[0];
+        const current = await store.getAll();
+        replaceItems(current);
+        const head = pickNextRunnable(items);
         if (!head) break;
-
-        if (head.state !== 'pending') {
-          settleWaiter(head.op_id, { status: head.state, item: head, error: head.error });
-          break;
-        }
 
         const res = await sendItem(head);
 
         if (res.ok) {
           await store.delete(head.seq);
-          items = items.filter((i) => i.seq !== head.seq);
+          storeChanged = true;
+          let remaining = items.filter((i) => i.seq !== head.seq);
+          if (head.force && res.data) {
+            const dep = findNextDependent(head, remaining);
+            const recal = recalibrateExpectedFromSource(dep, res.data, true);
+            if (recal) {
+              await store.put(recal);
+              remaining = remaining.map((i) => (i.seq === recal.seq ? recal : i));
+            }
+          }
+          replaceItems(remaining, { forceSnapshot: true });
           const confirmed = onItemConfirmed?.(head, res.data);
           if (confirmed && typeof confirmed.then === 'function') await confirmed;
           confirmedOps.push(head);
           settleWaiter(head.op_id, { status: 'synced', item: head, result: res.data });
           notify();
-          broadcast({ type: 'updated' });
           continue;
         }
 
@@ -1306,19 +1542,23 @@ export function createSyncEngine({
         };
         const updated = { ...head, state: nextState, error: errorInfo };
         await store.put(updated);
-        items = items.map((i) => (i.seq === head.seq ? updated : i));
+        storeChanged = true;
+        replaceItems(items.map((i) => (i.seq === head.seq ? updated : i)), { forceSnapshot: true });
         settleWaiter(head.op_id, { status: nextState, item: updated, error: errorInfo });
         onStatusChange?.({ offline: false });
         notify();
-        broadcast({ type: 'updated' });
-        break;
+        // Continua o loop para drenar itens pendentes de outros livros não bloqueados.
       }
     } finally {
-      syncing = false;
-      items = await store.getAll();
+      setSyncing(false);
+      const after = await store.getAll();
+      replaceItems(after);
       if (confirmedOps.length > 0) {
         onStatusChange?.({ offline: false });
         await onDrained?.(confirmedOps);
+      }
+      if (storeChanged) {
+        broadcast({ type: 'drained', confirmed: confirmedOps.length });
       }
       notify();
     }
@@ -1365,7 +1605,7 @@ export function createSyncEngine({
     };
     const seq = await store.add(record);
     const saved = { ...record, seq };
-    items = [...items, saved].sort((a, b) => a.seq - b.seq);
+    replaceItems([...items, saved].sort((a, b) => a.seq - b.seq), { forceSnapshot: true });
     notify();
     broadcast({ type: 'updated' });
 
@@ -1387,23 +1627,50 @@ export function createSyncEngine({
   }
 
   async function retryItem(seq, { force = false } = {}) {
-    const current = items.find((i) => i.seq === seq) || (await store.getAll()).find((i) => i.seq === seq);
-    if (!current) return getState();
-    const updated = { ...current, state: 'pending', error: null, force: force || current.force };
-    await store.put(updated);
-    items = items.map((i) => (i.seq === seq ? updated : i));
-    notify();
-    broadcast({ type: 'updated' });
+    let found = false;
+    await lock(async () => {
+      const all = await store.getAll();
+      const current = all.find((i) => i.seq === seq);
+      if (!current) {
+        if (replaceItems(all)) notify();
+        return;
+      }
+      found = true;
+      const updated = { ...current, state: 'pending', error: null, force: force || current.force };
+      await store.put(updated);
+      replaceItems(all.map((i) => (i.seq === seq ? updated : i)), { forceSnapshot: true });
+      notify();
+      broadcast({ type: 'updated' });
+    });
+    if (!found) return getState();
     return flush({ reason: 'retry' });
   }
 
   async function discardItem(seq) {
-    await store.delete(seq);
-    items = items.filter((i) => i.seq !== seq);
-    notify();
-    broadcast({ type: 'updated' });
+    let shouldFlush = false;
+    await lock(async () => {
+      const all = await store.getAll();
+      const removed = all.find((i) => i.seq === seq);
+      if (!removed) {
+        if (replaceItems(all)) notify();
+        return;
+      }
+      await store.delete(seq);
+      let remaining = all.filter((i) => i.seq !== seq);
+      const dep = findNextDependent(removed, remaining);
+      const source = removed.error?.current || removed.expected || null;
+      const recal = recalibrateExpectedFromSource(dep, source, !!removed.error?.current);
+      if (recal) {
+        await store.put(recal);
+        remaining = remaining.map((i) => (i.seq === recal.seq ? recal : i));
+      }
+      replaceItems(remaining, { forceSnapshot: true });
+      shouldFlush = countRunnable(remaining) > 0;
+      notify();
+      broadcast({ type: 'updated' });
+    });
     await onDrained?.([]);
-    if (items[0]?.state === 'pending') {
+    if (shouldFlush) {
       return flush({ reason: 'discard' });
     }
     return getState();
