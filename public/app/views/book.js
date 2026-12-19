@@ -1,5 +1,5 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, formatDate, localDate, navigate, num, OWNED_FORMATS, plural, queueDeleteQuote, queueShelfStatus, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch } from '../lib.js';
+import { act, api, authorLine, formatDate, invalidate, localDate, navigate, num, OWNED_FORMATS, plural, queueDeleteQuote, queueShelfStatus, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, Stars } from '../ui.js';
 import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteSheet, GenrePicker } from '../sheets.js';
 
@@ -28,10 +28,16 @@ function Community({ data }) {
 function Review({ log }) {
   const [shown, setShown] = useState(false);
   if (!log.review) return null;
-  const hidden = log.spoilers && !shown;
+  if (log.spoilers && !shown) {
+    return html`<div class="entry-review">
+      <button type="button" class="spoiler-btn" aria-expanded="false" onClick=${() => setShown(true)}>
+        <span class="spoiler-label">Tem spoiler · revelar resenha</span>
+        <span class="prose spoiler" aria-hidden="true">${log.review}</span>
+      </button>
+    </div>`;
+  }
   return html`<div class="entry-review">
-    ${log.spoilers && !shown && html`<p class="muted" style="font-size:13px;margin-bottom:4px">Tem spoiler. Toque para revelar.</p>`}
-    <p class=${`prose ${hidden ? 'spoiler' : ''}`} onClick=${() => setShown(true)}>${log.review}</p>
+    <p class="prose">${log.review}</p>
   </div>`;
 }
 
@@ -63,18 +69,30 @@ function EditSheet({ book, onClose }) {
   const [genres, setGenres] = useState(() => initialGenres);
   const [otherSubjects, setOtherSubjects] = useState(initialOther);
   const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
   const toggleGenre = (id) => setGenres((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   const fileRef = useRef(null);
   const upload = async (e) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const bytes = await file.arrayBuffer();
-    const ok = await act(() => api(`/books/${encodeURIComponent(book.id)}/cover`, { method: 'POST', raw: bytes }), 'Capa trocada.');
+    if (!file || uploading) return;
+    setUploading(true);
+    let ok = false;
+    try {
+      const bytes = await file.arrayBuffer();
+      e.target.value = '';
+      ok = await act(() => api(`/books/${encodeURIComponent(book.id)}/cover`, { method: 'POST', raw: bytes }), 'Capa trocada.');
+    } catch {
+      e.target.value = '';
+      toast('Não consegui ler a imagem selecionada.', 'err');
+    } finally {
+      setUploading(false);
+    }
     if (ok) onClose();
   };
   const save = async (e) => {
     e.preventDefault();
+    if (saving || uploading) return;
     const body = {};
     for (const k of ['title', 'authors', 'pages', 'year', 'isbn', 'description']) {
       if (String(form[k]) !== String(initialForm[k])) body[k] = form[k];
@@ -112,7 +130,7 @@ function EditSheet({ book, onClose }) {
     if (ok) onClose();
   };
   return html`<${Sheet} title="Ajustar livro" onClose=${onClose}>
-    <button class="btn block" onClick=${() => fileRef.current.click()}><${Icon.camera} /> Usar foto da minha edição</button>
+    <button type="button" class="btn block" disabled=${uploading || saving} onClick=${() => fileRef.current.click()}><${Icon.camera} /> ${uploading ? 'Enviando foto…' : 'Usar foto da minha edição'}</button>
     <input ref=${fileRef} type="file" accept="image/jpeg,image/png,image/webp" hidden onChange=${upload} />
     <form onSubmit=${save}>
       <label class="field"><span>Título</span><input class="input" required value=${form.title} onInput=${set('title')} /></label>
@@ -171,7 +189,7 @@ export function BookView({ id }) {
   const [sheet, setSheet] = useState(null);
 
   if (error && !data) {
-    return html`<main class="page flush-top"><${BookNav} /><${ErrorBox} error=${error} onRetry=${() => location.reload()} /></main>`;
+    return html`<main class="page flush-top"><${BookNav} /><${ErrorBox} error=${error} onRetry=${invalidate} /></main>`;
   }
   if (!data) {
     return html`<main class="page flush-top">

@@ -1,13 +1,17 @@
 import { html, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, navigate, plural, useFetch } from '../lib.js';
+import { act, api, authorLine, invalidate, navigate, plural, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, PageHeader, Sheet, Toggle } from '../ui.js';
 import { BookPickerSheet } from '../sheets.js';
 
 function NewListSheet({ onClose }) {
   const [form, setForm] = useState({ title: '', description: '', ranked: false });
+  const [saving, setSaving] = useState(false);
   const save = async (e) => {
     e.preventDefault();
-    const list = await act(() => api('/lists', { method: 'POST', body: form }));
+    if (!form.title.trim() || saving) return;
+    setSaving(true);
+    const list = await act(() => api('/lists', { method: 'POST', body: { ...form, title: form.title.trim() } }));
+    setSaving(false);
     if (list) { onClose(); navigate(`/listas/${list.id}`); }
   };
   return html`<${Sheet} title="Nova lista" onClose=${onClose}>
@@ -15,7 +19,7 @@ function NewListSheet({ onClose }) {
       <label class="field"><span>Nome</span><input class="input" required autofocus placeholder="Livros para ler na praia" value=${form.title} onInput=${(e) => setForm({ ...form, title: e.target.value })} /></label>
       <label class="field"><span>Descrição (opcional)</span><textarea class="input" rows="2" style="min-height:70px" value=${form.description} onInput=${(e) => setForm({ ...form, description: e.target.value })}></textarea></label>
       <div style="margin-top:8px"><${Toggle} label="Numerada, como um ranking" checked=${form.ranked} onChange=${(ranked) => setForm({ ...form, ranked })} /></div>
-      <button class="btn primary block" style="margin-top:14px" disabled=${!form.title.trim()}>Criar lista</button>
+      <button class="btn primary block" style="margin-top:14px" disabled=${saving || !form.title.trim()}>${saving ? 'Criando…' : 'Criar lista'}</button>
     </form>
   <//>`;
 }
@@ -25,7 +29,7 @@ export function ListsView() {
   const [creating, setCreating] = useState(false);
   return html`<main class="page">
     <${PageHeader} title="Listas" back=${true} right=${html`<button class="btn small" onClick=${() => setCreating(true)}><${Icon.plus} /> Nova</button>`} />
-    ${error && !data && html`<${ErrorBox} error=${error} />`}
+    ${error && !data && html`<${ErrorBox} error=${error} onRetry=${invalidate} />`}
     ${data && !data.length && html`<div class="empty" style="margin-top:18px">
       <h3>Toda boa estante tem suas obsessões</h3>
       <p>Faça uma lista: os melhores do ano, para dar de presente, para reler na velhice.</p>
@@ -45,20 +49,46 @@ export function ListsView() {
 export function ListView({ id }) {
   const { data: list, error } = useFetch(`/lists/${id}`);
   const [adding, setAdding] = useState(false);
-  if (error && !list) return html`<main class="page"><${ErrorBox} error=${error} /></main>`;
-  if (!list) return html`<main class="page"><div class="skel" style="height:60px;margin-top:20px"></div></main>`;
+  const [reordering, setReordering] = useState(false);
+  const [removingIds, setRemovingIds] = useState(() => new Set());
+  if (error && !list) {
+    return html`<main class="page">
+      <${PageHeader} title="Lista" back=${true} />
+      <div style="margin-top:16px"><${ErrorBox} error=${error} onRetry=${invalidate} /></div>
+    </main>`;
+  }
+  if (!list) return html`<main class="page"><${PageHeader} title="Lista" back=${true} /><div class="skel" style="height:60px;margin-top:20px"></div></main>`;
 
   const add = async (book) => {
     setAdding(false);
     await act(() => api(`/lists/${id}/items`, { method: 'POST', body: { book_id: book.id } }), 'Adicionado.');
   };
-  const remove = (book) => act(() => api(`/lists/${id}/items/${encodeURIComponent(book.id)}`, { method: 'DELETE' }));
-  const move = (index, delta) => {
+  const remove = async (book) => {
+    if (removingIds.has(book.id)) return;
+    if (!confirm(`Tirar "${book.title}" desta lista?`)) return;
+    setRemovingIds((prev) => new Set(prev).add(book.id));
+    try {
+      await act(() => api(`/lists/${id}/items/${encodeURIComponent(book.id)}`, { method: 'DELETE' }), 'Removido da lista.');
+    } finally {
+      setRemovingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(book.id);
+        return next;
+      });
+    }
+  };
+  const move = async (index, delta) => {
+    if (reordering) return;
     const order = list.books.map((b) => b.id);
     const target = index + delta;
     if (target < 0 || target >= order.length) return;
     [order[index], order[target]] = [order[target], order[index]];
-    act(() => api(`/lists/${id}`, { method: 'PATCH', body: { order } }));
+    setReordering(true);
+    try {
+      await act(() => api(`/lists/${id}`, { method: 'PATCH', body: { order } }));
+    } finally {
+      setReordering(false);
+    }
   };
   const destroy = async () => {
     if (!confirm(`Apagar a lista "${list.title}"? Os livros continuam na estante.`)) return;
@@ -79,9 +109,9 @@ export function ListView({ id }) {
         <div class="result-meta">${authorLine(book)}</div>
       </a>
       <div class="row-actions">
-        ${list.ranked && html`<button class="icon-btn" disabled=${i === 0} onClick=${() => move(i, -1)} aria-label=${`Subir ${book.title}`}><${Icon.up} /></button>
-        <button class="icon-btn" disabled=${i === list.books.length - 1} onClick=${() => move(i, 1)} aria-label=${`Descer ${book.title}`}><${Icon.down} /></button>`}
-        <button class="icon-btn" onClick=${() => remove(book)} aria-label=${`Tirar ${book.title} da lista`}><${Icon.close} /></button>
+        ${list.ranked && html`<button type="button" class="icon-btn" disabled=${reordering || i === 0} onClick=${() => move(i, -1)} aria-label=${`Subir ${book.title}`}><${Icon.up} /></button>
+        <button type="button" class="icon-btn" disabled=${reordering || i === list.books.length - 1} onClick=${() => move(i, 1)} aria-label=${`Descer ${book.title}`}><${Icon.down} /></button>`}
+        <button type="button" class="icon-btn" disabled=${removingIds.has(book.id)} onClick=${() => remove(book)} aria-label=${`Tirar ${book.title} da lista`}><${Icon.close} /></button>
       </div>
     </div>`)}
     ${adding && html`<${BookPickerSheet} title="Adicionar à lista" onPick=${add} onClose=${() => setAdding(false)} />`}

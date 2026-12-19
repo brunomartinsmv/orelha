@@ -28,9 +28,34 @@ import {
   useSyncState,
 } from './lib.js';
 import { formatDailyPace, formatMinutesPerPage } from './forecast.js';
-import { Cover, Icon, Sheet, StarInput, Toggle } from './ui.js';
+import { Cover, ErrorBox, Icon, Sheet, StarInput, Toggle } from './ui.js';
 
 const FORMATS = [['paper', 'Papel'], ['ebook', 'E-book'], ['audio', 'Áudio']];
+
+function initialDateMode(value, today, yesterday, allowNone) {
+  if (!value) return allowNone ? 'none' : 'other';
+  if (value === today) return 'today';
+  if (value === yesterday) return 'yesterday';
+  return 'other';
+}
+
+function DateChoiceField({ label, groupLabel, inputLabel, value, onChange, today, yesterday, max, required = false, allowNone = false }) {
+  const [mode, setMode] = useState(() => initialDateMode(value, today, yesterday, allowNone));
+  const pick = (nextMode, nextValue) => {
+    setMode(nextMode);
+    onChange(nextValue);
+  };
+  return html`<div class="field">
+    <span class="field-label">${label}</span>
+    <div class="seg" role="group" aria-label=${groupLabel}>
+      <button type="button" class=${mode === 'today' ? 'on' : ''} aria-pressed=${mode === 'today'} onClick=${() => pick('today', today)}>Hoje</button>
+      <button type="button" class=${mode === 'yesterday' ? 'on' : ''} aria-pressed=${mode === 'yesterday'} onClick=${() => pick('yesterday', yesterday)}>Ontem</button>
+      <button type="button" class=${mode === 'other' ? 'on' : ''} aria-pressed=${mode === 'other'} onClick=${() => pick('other', mode === 'other' ? value : (value && value !== today && value !== yesterday ? value : localDate(-2)))}>Outro dia</button>
+      ${allowNone && html`<button type="button" class=${mode === 'none' ? 'on' : ''} aria-pressed=${mode === 'none'} onClick=${() => pick('none', null)}>Não sei</button>`}
+    </div>
+    ${mode === 'other' && html`<input class="input" style="margin-top:8px" type="date" required=${required} aria-label=${inputLabel} max=${max} value=${value || ''} onInput=${(e) => onChange(allowNone ? (e.target.value || null) : e.target.value)} />`}
+  </div>`;
+}
 
 function suggestedLogFormat(book) {
   const owned = book?.owned_formats;
@@ -54,7 +79,6 @@ export function LogSheet({ book, log, logs = null, onClose, onSaved }) {
 
   const today = localDate();
   const yesterday = localDate(-1);
-  const mode = !finished ? 'none' : finished === today ? 'today' : finished === yesterday ? 'yesterday' : 'other';
 
   const save = async (e) => {
     e.preventDefault();
@@ -120,16 +144,16 @@ export function LogSheet({ book, log, logs = null, onClose, onSaved }) {
       </div>
       <div class="sheet-rate"><${StarInput} value=${rating} onChange=${setRating} /></div>
 
-      <div class="field">
-        <span class="field-label">Terminei</span>
-        <div class="seg">
-          <button type="button" class=${mode === 'today' ? 'on' : ''} onClick=${() => setFinished(today)}>Hoje</button>
-          <button type="button" class=${mode === 'yesterday' ? 'on' : ''} onClick=${() => setFinished(yesterday)}>Ontem</button>
-          <button type="button" class=${mode === 'other' ? 'on' : ''} onClick=${() => { if (mode !== 'other') setFinished(localDate(-2)); }}>Outro dia</button>
-          <button type="button" class=${mode === 'none' ? 'on' : ''} onClick=${() => setFinished(null)}>Não sei</button>
-        </div>
-        ${mode === 'other' && html`<input class="input" style="margin-top:8px" type="date" aria-label="Data em que terminou" max=${today} value=${finished} onInput=${(e) => setFinished(e.target.value || null)} />`}
-      </div>
+      <${DateChoiceField}
+        label="Terminei"
+        groupLabel="Quando terminou"
+        inputLabel="Data em que terminou"
+        value=${finished}
+        onChange=${setFinished}
+        today=${today}
+        yesterday=${yesterday}
+        max=${today}
+        allowNone=${true} />
 
       <label class="field">
         <span>O que ficou? (opcional)</span>
@@ -143,8 +167,8 @@ export function LogSheet({ book, log, logs = null, onClose, onSaved }) {
 
       <div class="field">
         <span class="field-label">Formato</span>
-        <div class="seg">
-          ${FORMATS.map(([id, label]) => html`<button key=${id} type="button" class=${format === id ? 'on' : ''} onClick=${() => setFormat(format === id ? null : id)}>${label}</button>`)}
+        <div class="seg" role="group" aria-label="Formato de leitura">
+          ${FORMATS.map(([id, label]) => html`<button key=${id} type="button" class=${format === id ? 'on' : ''} aria-pressed=${format === id} onClick=${() => setFormat(format === id ? null : id)}>${label}</button>`)}
         </div>
       </div>
 
@@ -211,6 +235,7 @@ function GoalSheet({ goal, onClose }) {
   const [target, setTarget] = useState(goal.target ?? '');
   const [saving, setSaving] = useState(false);
   const write = async (value) => {
+    if (saving) return;
     setSaving(true);
     const ok = await act(() => api('/settings', { method: 'PUT', body: { goal: value } }), value ? 'Meta salva.' : 'Meta removida.');
     setSaving(false);
@@ -354,6 +379,14 @@ function stateBadge(item, isHead, syncing) {
 
 export function SyncSheet({ onClose }) {
   const { items, syncing, blockedItem } = useSyncState();
+  const discard = (item) => {
+    const hasText = item.kind === 'log' || item.kind === 'update_log' || item.kind === 'quote';
+    const msg = hasText
+      ? `Descartar "${item.book_title}" da fila? Os dados registrados offline serão perdidos.`
+      : `Descartar a alteração pendente de "${item.book_title}"?`;
+    if (!confirm(msg)) return;
+    discardSyncItem(item.seq);
+  };
 
   return html`<${Sheet} title="Fila de sincronização" onClose=${onClose}>
     ${items.length === 0
@@ -382,7 +415,7 @@ export function SyncSheet({ onClose }) {
             <div class="sync-item-actions">
               ${item.state === 'conflict' && html`<button type="button" class="btn small primary" disabled=${syncing} onClick=${() => retrySyncItem(item.seq, { force: true })}>Aplicar mesmo assim</button>`}
               ${item.state === 'error' && html`<button type="button" class="btn small primary" disabled=${syncing} onClick=${() => retrySyncItem(item.seq)}>Tentar de novo</button>`}
-              <button type="button" class="btn small danger" disabled=${syncing && idx === 0 && item.state === 'pending'} onClick=${() => discardSyncItem(item.seq)}>Descartar</button>
+              <button type="button" class="btn small danger" disabled=${syncing && idx === 0 && item.state === 'pending'} onClick=${() => discard(item)}>Descartar</button>
             </div>
           </article>`)}
         </div>
@@ -391,35 +424,46 @@ export function SyncSheet({ onClose }) {
 }
 
 export function ListPickerSheet({ book, memberOf = [], onClose }) {
-  const { data: lists } = useFetch('/lists');
+  const { data: lists, error, loading } = useFetch('/lists');
   const [title, setTitle] = useState('');
+  const [saving, setSaving] = useState(false);
   const member = new Set(memberOf.map((l) => l.id));
 
   const toggle = async (list) => {
+    if (saving) return;
+    setSaving(true);
     const has = member.has(list.id);
-    await act(() => (has
+    const ok = await act(() => (has
       ? api(`/lists/${list.id}/items/${encodeURIComponent(book.id)}`, { method: 'DELETE' })
       : api(`/lists/${list.id}/items`, { method: 'POST', body: { book_id: book.id } })),
     has ? 'Removido da lista.' : `Adicionado a ${list.title}.`);
-    onClose();
+    setSaving(false);
+    if (ok) onClose();
   };
   const create = async (e) => {
     e.preventDefault();
-    const list = await act(() => api('/lists', { method: 'POST', body: { title } }));
+    if (!title.trim() || saving) return;
+    setSaving(true);
+    const list = await act(() => api('/lists', { method: 'POST', body: { title: title.trim() } }));
     if (list) {
-      await act(() => api(`/lists/${list.id}/items`, { method: 'POST', body: { book_id: book.id } }), `Adicionado a ${list.title}.`);
-      onClose();
+      const added = await act(() => api(`/lists/${list.id}/items`, { method: 'POST', body: { book_id: book.id } }), `Adicionado a ${list.title}.`);
+      setSaving(false);
+      if (added) onClose();
+      return;
     }
+    setSaving(false);
   };
 
   return html`<${Sheet} title="Adicionar à lista" onClose=${onClose}>
-    ${(lists || []).map((list) => html`<button key=${list.id} class="picker-row" style="grid-template-columns:1fr auto;min-height:50px" onClick=${() => toggle(list)}>
+    ${error && !lists && html`<${ErrorBox} error=${error} onRetry=${invalidate} />`}
+    ${loading && !lists && html`<p class="muted" style="padding:12px 0;font-size:14px">Carregando listas…</p>`}
+    ${(lists || []).map((list) => html`<button key=${list.id} type="button" class="picker-row" style="grid-template-columns:1fr auto;min-height:50px" disabled=${saving} onClick=${() => toggle(list)}>
       <span>${list.title} <span class="muted" style="font-size:13px"> · ${plural(list.count, 'livro', 'livros')}</span></span>
       ${member.has(list.id) ? html`<span style="width:20px;color:var(--brass)"><${Icon.check} /></span>` : null}
     </button>`)}
     <form onSubmit=${create} style="display:flex;gap:8px;margin-top:14px">
       <input class="input" placeholder="Nova lista" aria-label="Nome da nova lista" value=${title} onInput=${(e) => setTitle(e.target.value)} />
-      <button class="btn" disabled=${!title.trim()}>Criar</button>
+      <button class="btn" disabled=${saving || !title.trim()}>${saving ? 'Criando…' : 'Criar'}</button>
     </form>
   <//>`;
 }
@@ -451,14 +495,15 @@ export function BookPickerSheet({ title, onPick, onClose }) {
     const t = setTimeout(() => setDebounced(q.trim()), 350);
     return () => clearTimeout(t);
   }, [q]);
-  const { data: mine } = useFetch(`/shelf?status=all${debounced ? `&q=${encodeURIComponent(debounced)}` : ''}`);
-  const { data: remote, loading } = useFetch(debounced.length >= 2 ? `/search?q=${encodeURIComponent(debounced)}` : null);
+  const { data: mine, error: mineError } = useFetch(`/shelf?status=all${debounced ? `&q=${encodeURIComponent(debounced)}` : ''}`);
+  const { data: remote, loading, error: remoteError } = useFetch(debounced.length >= 2 ? `/search?q=${encodeURIComponent(debounced)}` : null);
   const mineIds = new Set((mine || []).map((b) => b.id));
   const rows = [...(mine || []).slice(0, 30), ...(remote || []).filter((b) => !mineIds.has(b.id))];
+  const pickerError = (debounced.length >= 2 && remoteError && !remote) ? remoteError : (mineError && !mine ? mineError : null);
 
   return html`<${Sheet} title=${title} onClose=${onClose}>
     <input class="input" type="search" placeholder="Título, autor ou ISBN" aria-label="Buscar livro" autofocus value=${q} onInput=${(e) => setQ(e.target.value)} style="margin-bottom:8px" />
-    ${rows.map((b) => html`<button key=${b.id} class="picker-row" onClick=${() => onPick(b)}>
+    ${rows.map((b) => html`<button key=${b.id} type="button" class="picker-row" onClick=${() => onPick(b)}>
       <${Cover} book=${b} />
       <span style="min-width:0">
         <span class="result-title" style="font-size:15px">${b.title}</span>
@@ -466,7 +511,8 @@ export function BookPickerSheet({ title, onPick, onClose }) {
       </span>
     </button>`)}
     ${loading && debounced.length >= 2 && html`<p class="muted" style="padding:12px 0;font-size:14px">Procurando no catálogo…</p>`}
-    ${!loading && !rows.length && html`<p class="muted" style="padding:12px 0;font-size:14px">${debounced ? 'Nada encontrado.' : 'Digite para buscar.'}</p>`}
+    ${pickerError && html`<div style="margin-top:10px"><${ErrorBox} error=${pickerError} onRetry=${invalidate} /></div>`}
+    ${!loading && !pickerError && !rows.length && html`<p class="muted" style="padding:12px 0;font-size:14px">${debounced ? 'Nada encontrado.' : 'Digite para buscar.'}</p>`}
   <//>`;
 }
 
@@ -517,8 +563,10 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
   const [targetCollectionId, setTargetCollectionId] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const { data: series, loading: seriesLoading } = useFetch(`/books/${encodeURIComponent(book.id)}/series`);
-  const { data: existingCollections } = useFetch('/collections');
+  const { data: series, loading: seriesLoading, error: seriesError } = useFetch(
+    book.ol_key ? `/books/${encodeURIComponent(book.id)}/series` : null,
+  );
+  const { data: existingCollections, error: collectionsError } = useFetch('/collections');
   const discovered = series?.discovered?.books?.length >= 2 ? series.discovered : null;
 
   useEffect(() => {
@@ -740,7 +788,12 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
             ${existingCollections.map((c) => html`<option key=${c.id} value=${c.id}>${c.title} (${plural(c.total, 'livro', 'livros')})</option>`)}
           </select>
         `}
-        ${!seriesLoading && !discovered && !existingCollections?.length && html`<p class="muted" style="font-size:13px">Nenhuma série encontrada no catálogo para este livro. Você pode criar coleções na aba Quero ler.</p>`}
+        ${seriesError && !discovered && html`<div class="err-box" role="alert" style="margin-top:8px">
+          <p>Não foi possível verificar séries no catálogo agora. ${seriesError.message}</p>
+          <button type="button" class="btn small" style="margin-top:8px" onClick=${invalidate}>Tentar de novo</button>
+        </div>`}
+        ${collectionsError && !existingCollections && html`<div style="margin-top:8px"><${ErrorBox} error=${collectionsError} onRetry=${invalidate} /></div>`}
+        ${!seriesLoading && !seriesError && !collectionsError && !discovered && !existingCollections?.length && html`<p class="muted" style="font-size:13px">Nenhuma série encontrada no catálogo para este livro. Você pode criar coleções na aba Quero ler.</p>`}
       </div>
 
       <div class="sticky-save">
@@ -769,6 +822,7 @@ export function ReadingPaceSheet({ pace, onClose }) {
 
   const save = async (e) => {
     e.preventDefault();
+    if (saving) return;
     setSaving(true);
     const ok = await act(() => api('/settings', {
       method: 'PUT',
@@ -811,13 +865,22 @@ export function MissingPagesSheet({ books, onClose }) {
   const [values, setValues] = useState({});
   const [saving, setSaving] = useState(false);
 
-  const filledEntries = books
-    .map((b) => ({ book: b, pages: Number(values[b.id]) }))
-    .filter(({ book, pages }) => values[book.id] !== undefined && String(values[book.id]).trim() !== '' && Number.isInteger(pages) && pages > 0);
+  const parsedEntries = books
+    .map((b) => {
+      const raw = values[b.id];
+      const text = raw === undefined ? '' : String(raw).trim();
+      if (!text) return null;
+      const pages = Number(text);
+      const valid = Number.isInteger(pages) && pages >= 1 && pages <= 50000;
+      return { book: b, pages, valid };
+    })
+    .filter(Boolean);
+  const filledEntries = parsedEntries.filter((e) => e.valid);
+  const invalidIds = new Set(parsedEntries.filter((e) => !e.valid).map((e) => e.book.id));
 
   const saveAll = async (e) => {
     e.preventDefault();
-    if (!filledEntries.length || saving) return;
+    if (invalidIds.size > 0 || !filledEntries.length || saving) return;
     setSaving(true);
     const succeeded = [];
     const failed = [];
@@ -856,21 +919,32 @@ export function MissingPagesSheet({ books, onClose }) {
     <form onSubmit=${saveAll}>
       <p class="muted" style="font-size:14px">Estes livros ficaram fora da previsão. Preencha as páginas para incluí-los no cálculo.</p>
       <div class="missing-pages-list">
-        ${books.map((b) => html`<div key=${b.id} class="missing-pages-row">
-          <a href=${`/livro/${encodeURIComponent(b.id)}`} onClick=${onClose}><${Cover} book=${b} /></a>
-          <div style="min-width:0">
-            <a href=${`/livro/${encodeURIComponent(b.id)}`} onClick=${onClose} class="result-title" style="font-size:15px">${b.title}</a>
-            <div class="result-meta">${authorLine(b)}</div>
-          </div>
-          <input class="input missing-pages-input" type="number" inputmode="numeric" min="1" max="50000" placeholder="Pág."
-            aria-label=${`Páginas de ${b.title}`}
-            value=${values[b.id] ?? ''}
-            onInput=${(e) => setValues((prev) => ({ ...prev, [b.id]: e.target.value }))} />
-        </div>`)}
+        ${books.map((b) => {
+          const invalid = invalidIds.has(b.id);
+          return html`<div key=${b.id} class="missing-pages-row">
+            <a href=${`/livro/${encodeURIComponent(b.id)}`} onClick=${onClose}><${Cover} book=${b} /></a>
+            <div style="min-width:0">
+              <a href=${`/livro/${encodeURIComponent(b.id)}`} onClick=${onClose} class="result-title" style="font-size:15px">${b.title}</a>
+              <div class="result-meta">${authorLine(b)}</div>
+            </div>
+            <input class="input missing-pages-input" type="number" inputmode="numeric" min="1" max="50000" step="1" placeholder="Pág."
+              aria-label=${`Páginas de ${b.title}`}
+              aria-invalid=${invalid ? 'true' : undefined}
+              value=${values[b.id] ?? ''}
+              onInput=${(e) => setValues((prev) => ({ ...prev, [b.id]: e.target.value }))} />
+          </div>`;
+        })}
       </div>
+      ${invalidIds.size > 0 && html`<p class="field-error" role="alert">Informe um número inteiro entre 1 e 50.000 páginas.</p>`}
       <div class="sticky-save">
-        <button class="btn primary block" disabled=${saving || !filledEntries.length}>
-          ${saving ? 'Salvando…' : filledEntries.length ? `Salvar ${plural(filledEntries.length, 'livro', 'livros')}` : 'Preencha ao menos um livro'}
+        <button class="btn primary block" disabled=${saving || !filledEntries.length || invalidIds.size > 0}>
+          ${saving
+            ? 'Salvando…'
+            : invalidIds.size > 0
+              ? 'Corrija os valores inválidos'
+              : filledEntries.length
+                ? `Salvar ${plural(filledEntries.length, 'livro', 'livros')}`
+                : 'Preencha ao menos um livro'}
         </button>
       </div>
     </form>
@@ -886,8 +960,6 @@ export function LoanSheet({ book, loan = null, onClose }) {
   const [returnedOn, setReturnedOn] = useState(loan?.returned_on ?? '');
   const [notes, setNotes] = useState(loan?.notes ?? '');
   const [saving, setSaving] = useState(false);
-
-  const mode = lentOn === today ? 'today' : lentOn === yesterday ? 'yesterday' : 'other';
 
   const save = async (e) => {
     e.preventDefault();
@@ -955,15 +1027,16 @@ export function LoanSheet({ book, loan = null, onClose }) {
         <input class="input" required maxlength="120" autofocus=${!editing} placeholder="Nome de quem pegou o livro" value=${borrower} onInput=${(e) => setBorrower(e.target.value)} />
       </label>
 
-      <div class="field">
-        <span class="field-label">Emprestado em</span>
-        <div class="seg">
-          <button type="button" class=${mode === 'today' ? 'on' : ''} onClick=${() => setLentOn(today)}>Hoje</button>
-          <button type="button" class=${mode === 'yesterday' ? 'on' : ''} onClick=${() => setLentOn(yesterday)}>Ontem</button>
-          <button type="button" class=${mode === 'other' ? 'on' : ''} onClick=${() => { if (mode !== 'other') setLentOn(localDate(-2)); }}>Outro dia</button>
-        </div>
-        ${mode === 'other' && html`<input class="input" style="margin-top:8px" type="date" required aria-label="Data do empréstimo" max=${loan?.lent_on && loan.lent_on > today ? loan.lent_on : today} value=${lentOn} onInput=${(e) => setLentOn(e.target.value)} />`}
-      </div>
+      <${DateChoiceField}
+        label="Emprestado em"
+        groupLabel="Quando emprestou"
+        inputLabel="Data do empréstimo"
+        value=${lentOn}
+        onChange=${setLentOn}
+        today=${today}
+        yesterday=${yesterday}
+        max=${loan?.lent_on && loan.lent_on > today ? loan.lent_on : today}
+        required=${true} />
 
       ${editing && loan.returned_on && html`<label class="field">
         <span>Devolvido em</span>

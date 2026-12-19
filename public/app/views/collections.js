@@ -1,5 +1,5 @@
 import { html, useMemo, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, navigate, num, ownedSummary, plural, queueShelfStatus, STATUS, toast, useFetch } from '../lib.js';
+import { act, api, authorLine, invalidate, navigate, num, ownedSummary, plural, queueShelfStatus, STATUS, toast, useFetch } from '../lib.js';
 import { computeForecast, formatCalendarSpan, formatFinishDate, formatReadingTime } from '../forecast.js';
 import { Cover, ErrorBox, Icon, PageHeader, Sheet } from '../ui.js';
 import { BookPickerSheet, MissingPagesSheet } from '../sheets.js';
@@ -128,7 +128,7 @@ export function CollectionsPanel({ query = '', pace = null }) {
       <button type="button" class="btn small" onClick=${() => setCreating(true)}><${Icon.plus} /> Nova coleção</button>
     </div>
 
-    ${error && !collections && html`<${ErrorBox} error=${error} />`}
+    ${error && !collections && html`<${ErrorBox} error=${error} onRetry=${invalidate} />`}
 
     ${collections && !collections.length && html`<div class="empty" style="margin-top:14px">
       <h3>Nenhuma coleção ainda</h3>
@@ -169,6 +169,8 @@ export function CollectionView({ id }) {
   const [editing, setEditing] = useState(false);
   const [fixingPages, setFixingPages] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [reordering, setReordering] = useState(false);
+  const [wantingAll, setWantingAll] = useState(false);
   const [savingIds, setSavingIds] = useState(() => new Set());
 
   const unread = useMemo(() => remainingBooksForForecast(collection?.books), [collection?.books]);
@@ -178,8 +180,13 @@ export function CollectionView({ id }) {
     [unread, pace?.minutes_per_page, pace?.daily_minutes],
   );
 
-  if (error && !collection) return html`<main class="page"><${ErrorBox} error=${error} /></main>`;
-  if (!collection) return html`<main class="page"><div class="skel" style="height:80px;margin-top:20px"></div></main>`;
+  if (error && !collection) {
+    return html`<main class="page">
+      <${PageHeader} title="Coleção" back=${true} />
+      <div style="margin-top:16px"><${ErrorBox} error=${error} onRetry=${invalidate} /></div>
+    </main>`;
+  }
+  if (!collection) return html`<main class="page"><${PageHeader} title="Coleção" back=${true} /><div class="skel" style="height:80px;margin-top:20px"></div></main>`;
 
   const missingFromShelf = collection.books.filter((b) => !b.status && !b.has_log).length;
   const pct = collection.total > 0 ? Math.round((collection.read / collection.total) * 100) : 0;
@@ -190,17 +197,42 @@ export function CollectionView({ id }) {
     setAdding(false);
     await act(() => api(`/collections/${id}/items`, { method: 'POST', body: { book_id: book.id, add_to_want: true } }), 'Livro adicionado à coleção.');
   };
-  const removeBook = (book) => act(() => api(`/collections/${id}/items/${encodeURIComponent(book.id)}`, { method: 'DELETE' }));
-  const move = (index, delta) => {
+  const removeBook = async (book) => {
+    if (savingIds.has(book.id)) return;
+    if (!confirm(`Tirar "${book.title}" desta coleção? O livro continua na sua estante.`)) return;
+    setSavingIds((prev) => new Set(prev).add(book.id));
+    try {
+      await act(() => api(`/collections/${id}/items/${encodeURIComponent(book.id)}`, { method: 'DELETE' }), 'Livro removido da coleção.');
+    } finally {
+      setSavingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(book.id);
+        return next;
+      });
+    }
+  };
+  const move = async (index, delta) => {
+    if (reordering) return;
     const order = collection.books.map((b) => b.id);
     const target = index + delta;
     if (target < 0 || target >= order.length) return;
     [order[index], order[target]] = [order[target], order[index]];
-    act(() => api(`/collections/${id}`, { method: 'PATCH', body: { order } }));
+    setReordering(true);
+    try {
+      await act(() => api(`/collections/${id}`, { method: 'PATCH', body: { order } }));
+    } finally {
+      setReordering(false);
+    }
   };
   const wantAllMissing = async () => {
-    const res = await act(() => api(`/collections/${id}/want-missing`, { method: 'POST' }));
-    if (res) toast(res.added_count ? `${plural(res.added_count, 'livro colocado', 'livros colocados')} em Quero ler.` : 'Todos os volumes já estão na estante.');
+    if (wantingAll) return;
+    setWantingAll(true);
+    try {
+      const res = await act(() => api(`/collections/${id}/want-missing`, { method: 'POST' }));
+      if (res) toast(res.added_count ? `${plural(res.added_count, 'livro colocado', 'livros colocados')} em Quero ler.` : 'Todos os volumes já estão na estante.');
+    } finally {
+      setWantingAll(false);
+    }
   };
   const refresh = async () => {
     if (refreshing) return;
@@ -273,8 +305,8 @@ export function CollectionView({ id }) {
       ${collection.external_key && html`<button type="button" class="btn small" disabled=${refreshing} onClick=${refresh}>
         <${Icon.refresh} /> ${refreshing ? 'Verificando…' : 'Verificar novos volumes'}
       </button>`}
-      ${missingFromShelf > 0 && html`<button type="button" class="btn small primary" onClick=${wantAllMissing}>
-        Colocar ${missingFromShelf} em Quero ler
+      ${missingFromShelf > 0 && html`<button type="button" class="btn small primary" disabled=${wantingAll} onClick=${wantAllMissing}>
+        ${wantingAll ? 'Salvando…' : `Colocar ${missingFromShelf} em Quero ler`}
       </button>`}
     </div>
 
@@ -304,10 +336,10 @@ export function CollectionView({ id }) {
         </div>
       </a>
       <div class="row-actions">
-        ${!book.status && !book.has_log && html`<button class="icon-btn" disabled=${savingIds.has(book.id)} onClick=${() => quickWant(book)} aria-label=${`Colocar ${book.title} em Quero ler`} title="Quero ler"><${Icon.bookmark} /></button>`}
-        <button class="icon-btn" disabled=${i === 0} onClick=${() => move(i, -1)} aria-label=${`Subir ${book.title}`}><${Icon.up} /></button>
-        <button class="icon-btn" disabled=${i === collection.books.length - 1} onClick=${() => move(i, 1)} aria-label=${`Descer ${book.title}`}><${Icon.down} /></button>
-        <button class="icon-btn" onClick=${() => removeBook(book)} aria-label=${`Tirar ${book.title} da coleção`}><${Icon.close} /></button>
+        ${!book.status && !book.has_log && html`<button type="button" class="icon-btn" disabled=${savingIds.has(book.id)} onClick=${() => quickWant(book)} aria-label=${`Colocar ${book.title} em Quero ler`} title="Quero ler"><${Icon.bookmark} /></button>`}
+        <button type="button" class="icon-btn" disabled=${reordering || i === 0} onClick=${() => move(i, -1)} aria-label=${`Subir ${book.title}`}><${Icon.up} /></button>
+        <button type="button" class="icon-btn" disabled=${reordering || i === collection.books.length - 1} onClick=${() => move(i, 1)} aria-label=${`Descer ${book.title}`}><${Icon.down} /></button>
+        <button type="button" class="icon-btn" disabled=${savingIds.has(book.id)} onClick=${() => removeBook(book)} aria-label=${`Tirar ${book.title} da coleção`}><${Icon.close} /></button>
       </div>
     </div>`)}
 

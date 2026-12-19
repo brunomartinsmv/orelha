@@ -110,7 +110,7 @@ export function DiarySection({ onOpen, focus }) {
   const open = (book) => (e) => {
     if (!onOpen || e.metaKey || e.ctrlKey || e.shiftKey || e.button) return;
     e.preventDefault();
-    onOpen(book, e.currentTarget.querySelector('.cover'), 'cover');
+    onOpen(book, e.currentTarget.querySelector('.cover'), 'cover', e.currentTarget);
   };
 
   return html`<section class="section diary-section" id="diario" ref=${ref} aria-labelledby="diario-title">
@@ -128,7 +128,7 @@ export function DiarySection({ onOpen, focus }) {
         ${data.years.map((y) => html`<button key=${y} class=${`chip ${year === y ? 'on' : ''}`} aria-pressed=${year === y} onClick=${() => setYear(y)}>${y}</button>`)}
       </div>`}
 
-      ${error && !data && html`<${ErrorBox} error=${error} />`}
+      ${error && !data && html`<${ErrorBox} error=${error} onRetry=${invalidate} />`}
       ${data && !data.entries.length && html`<p class="muted" style="font-size:14px">Cada livro terminado vira uma linha aqui, com data e nota.</p>`}
 
       <div>
