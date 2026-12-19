@@ -296,7 +296,13 @@ export function checkShelfConflict(bookRow, expected) {
   const expStatus = expected.status === undefined ? actualStatus : (expected.status ?? null);
   const actualPage = bookRow.current_page ?? null;
   const expPage = expected.current_page === undefined ? actualPage : (expected.current_page ?? null);
-  if (actualStatus !== expStatus || actualPage !== expPage) {
+  let ownedMismatch = false;
+  if (expected.owned_formats !== undefined) {
+    const actualOwned = parseOwnedFormats(bookRow.owned_formats);
+    const expOwned = parseOwnedFormats(expected.owned_formats);
+    ownedMismatch = actualOwned.length !== expOwned.length || actualOwned.some((f, i) => f !== expOwned[i]);
+  }
+  if (actualStatus !== expStatus || actualPage !== expPage || ownedMismatch) {
     throw new HttpError(409, 'Este livro foi alterado em outro aparelho antes da sincronização.', {
       code: 'conflict',
       current: presentBook(bookRow),

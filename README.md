@@ -169,6 +169,7 @@ Para lançar uma versão:
 │   ├── db.js                    # Esquema SQLite nativo (node:sqlite), migrações versionadas e transações
 │   ├── library.js               # Fachada de domínio: estante, progresso, tela inicial e descoberta
 │   ├── library/                 # Submódulos de domínio (books, diary, loans, collections, stats, shared)
+│   ├── text.js                  # Normalização Unicode-safe de títulos/autores, ISBN-10/13 e chaves OL
 │   ├── openlibrary.js           # Busca e normalização de catálogo (Open Library + BrasilAPI)
 │   ├── series.js                # Descoberta e resolução de séries/coleções (Wikidata + Open Library)
 │   ├── recommend.js             # Motor local de recomendações por perfil de leitura

@@ -181,6 +181,28 @@ test('PUT /api/settings é atômico: erro em campo posterior não grava name/goa
   assert.equal(prof.reading_pace.daily_minutes, 30);
 });
 
+test('PUT /api/books/:id/shelf detecta conflito 409 em expected.owned_formats e normaliza ordem dos formatos', async () => {
+  const book = await newBook('Conflito Posse');
+  await call('PUT', `/books/${book.id}/shelf`, { status: 'want', owned_formats: ['physical', 'ebook'] });
+
+  // Ordem diferente dos mesmos formatos não gera falso conflito.
+  const sameOrderless = await call('PUT', `/books/${book.id}/shelf`, {
+    owned_formats: ['physical', 'ebook', 'audio'],
+    expected: { status: 'want', current_page: null, owned_formats: ['ebook', 'physical'] },
+  });
+  assert.equal(sameOrderless.status, 200);
+  assert.deepEqual(sameOrderless.json.owned_formats, ['physical', 'ebook', 'audio']);
+
+  // Divergência real em owned_formats devolve 409 com estado atual do servidor.
+  const conflict = await call('PUT', `/books/${book.id}/shelf`, {
+    owned_formats: ['physical'],
+    expected: { status: 'want', current_page: null, owned_formats: ['physical', 'ebook'] },
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.json.code, 'conflict');
+  assert.deepEqual(conflict.json.current.owned_formats, ['physical', 'ebook', 'audio']);
+});
+
 // ---- 2. Robustez HTTP, capas e proteção CSRF ----
 
 test('readBody responde JSON 413 corretamente sem abortar o socket (com e sem Content-Length)', async () => {
