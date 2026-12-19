@@ -4,17 +4,19 @@
 // que caem nesta lista de gêneros. A ordem vai do mais específico ao mais amplo: é o gênero que define o livro.
 // Os gêneros marcados como amplos vivem mal etiquetados (O Príncipe aparece como fantasia), então só valem
 // para uma seleção quando duas etiquetas do livro concordam.
+import { foldText } from './text.js';
+
 export const GENRES = [
   ['magic-realism', 'Realismo mágico', 'magic realism', /magic(al)? realism|realismo m[aá]gico/i],
   ['dystopia', 'Distopias', 'dystopias', /dystopi|distopi|totalitarian|thoughtcrime/i],
-  ['brazilian', 'Literatura brasileira', 'Brazilian fiction', /brazil|brasil/i],
+  ['brazilian', 'Literatura brasileira', 'Brazilian fiction', /brazilian (fiction|literature|poetry|drama|short stories)|literatura brasileira|fic[cç][aã]o brasileira|^brasil(eira)?$/i],
   ['latin-american', 'Literatura latino-americana', 'Latin American fiction', /latin ?american (fiction|literature)|literatura latino/i],
   ['portuguese', 'Ficção em português', 'Portuguese fiction', /portuguese (fiction|literature)|literatura portuguesa|fic[cç][aã]o em portugu[eê]s/i],
   ['russian', 'Literatura russa', 'Russian literature', /russian (fiction|literature)|literatura russa/i],
-  ['horror', 'Terror', 'horror', /^horror|horror (fiction|stories)|terror/i, true],
+  ['horror', 'Terror', 'horror', /^horror|horror (fiction|stories|tales|novels)|^terror$|fic[cç][aã]o de terror|contos de terror|literatura de terror|hist[oó]rias de terror/i, true],
   ['scifi', 'Ficção científica', 'science fiction', /science.?fiction|fic[cç][aã]o cient|ciencia.?ficci/i, true],
   ['fantasy', 'Fantasia', 'fantasy fiction', /^fantasy|fantasy fiction|^fantasia/i, true],
-  ['mystery', 'Mistério', 'detective and mystery stories', /detective|mystery|^mist[eé]rio/i, true],
+  ['mystery', 'Mistério', 'detective and mystery stories', /detective|\bmystery\b(?!\s+plays)|^mist[eé]rio/i, true],
   ['historical', 'Ficção histórica', 'historical fiction', /historical fiction|fic[cç][aã]o hist/i],
   ['psychological', 'Ficção psicológica', 'psychological fiction', /psychological fiction|fic[cç][aã]o psicol[oó]gica/i],
   ['poetry', 'Poesia', 'poetry', /^poetry|^poesia/i],
@@ -39,12 +41,14 @@ export const otherSubjectsOf = (subjects = []) =>
 
 // O livro é mesmo desse gênero, e não só tem uma etiqueta perdida?
 export function belongsTo(subjects = [], id) {
-  const { pattern, broad } = genre(id);
-  return subjects.filter((s) => pattern.test(s)).length >= (broad ? 2 : 1);
+  const g = genre(id);
+  if (!g) return false;
+  return subjects.filter((s) => g.pattern.test(s)).length >= (g.broad ? 2 : 1);
 }
 
-const norm = (text = '') => text.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const norm = (text = '') => foldText(text);
 const withoutArticle = (title) => title.replace(/^(the|a|an|o|os|as|um|uma) /, '');
+const wordCount = (text) => (text ? text.split(' ').length : 0);
 
 // Quanto cada livro diz sobre o seu gosto: quem manda é a nota. 5 estrelas puxa para cima,
 // 1 estrela e abandono para baixo; "quero ler" só dá um empurrãozinho.
@@ -63,17 +67,37 @@ export function tasteProfile(books) {
   return new Map([...totals].map(([id, value]) => [id, value / max]));
 }
 
-const isLoved = (book) => (book.rating || 0) >= 8;
+const isLoved = (book) => book.status !== 'dropped' && (book.rating || 0) >= 8;
 
 // Livros que puxam uma seleção: os mais amados, com gêneros diferentes entre si. Muda a cada dia.
 export function pickSeeds(books, { day = 0, count = 3 } = {}) {
-  const loved = books
+  const ranked = books
     .map((book) => ({ ...book, genres: genresOf(book.subjects) }))
     .filter((book) => isLoved(book) && book.genres.length)
-    .sort((a, b) => (b.rating || 0) - (a.rating || 0) || a.title.localeCompare(b.title))
-    .slice(0, 9);
-  if (!loved.length) return [];
-  const rotated = loved.map((_, i) => loved[(i + day) % loved.length]);
+    .sort((a, b) => (b.rating || 0) - (a.rating || 0) || a.title.localeCompare(b.title));
+  if (!ranked.length) return [];
+  // Garante diversidade de gêneros antes do corte em 9: um gênero dominante não bloqueia os demais.
+  const distinctGenres = new Set(ranked.map((b) => b.genres[0])).size;
+  const maxPerGenre = Math.max(1, Math.ceil(9 / Math.min(count, distinctGenres)));
+  const pool = [];
+  const perGenre = new Map();
+  for (const book of ranked) {
+    const g = book.genres[0];
+    const usedCount = perGenre.get(g) || 0;
+    if (usedCount >= maxPerGenre) continue;
+    perGenre.set(g, usedCount + 1);
+    pool.push(book);
+    if (pool.length === 9) break;
+  }
+  if (pool.length < 9) {
+    const inPool = new Set(pool);
+    for (const book of ranked) {
+      if (inPool.has(book)) continue;
+      pool.push(book);
+      if (pool.length === 9) break;
+    }
+  }
+  const rotated = pool.map((_, i) => pool[(i + day) % pool.length]);
   const used = new Set();
   const seeds = [];
   for (const book of rotated) {
@@ -100,39 +124,50 @@ const NOT_A_BOOK = /study guide|sparknotes|cliffs ?notes|game secrets|companion 
 const FOR_KIDS = /juvenile|young adult|children|infantil|infanto/i;
 const LOOKS_ENGLISH = /\b(the|of|and|with)\b/i;
 // Catalogação de livraria: "AVENTURA (A) DE MIGUEL LITTÍN -(EURO 9.88)".
-const DIRTY_TITLE = { test: (title) => /\beuro\b|\((a|o|as|os)\)/i.test(title) || /^[^a-zà-ú]{14,}$/.test(title) };
+// Exige ao menos uma maiúscula latina para não rejeitar títulos em cirílico/CJK/árabe.
+const DIRTY_TITLE = { test: (title) => /\beuro\b|\((a|o|as|os)\)/i.test(title) || /^(?=.*[A-ZÀ-Ú])[^a-zà-ú]{14,}$/.test(title) };
 
 export function shelfIndex(books) {
   const titles = new Set();
   const stems = new Set();
   for (const book of books) {
     for (const title of [book.title, book.original_title]) {
-      if (!title) continue;
-      titles.add(norm(title));
-      stems.add(withoutArticle(norm(title)));
+      const n = norm(title);
+      if (!n) continue;
+      titles.add(n);
+      const stem = withoutArticle(n);
+      if (stem) stems.add(stem);
     }
   }
   return {
     ids: new Set(books.flatMap((b) => [b.id, b.ol_key]).filter(Boolean)),
     titles,
     stems,
-    authors: new Set(books.flatMap((b) => b.authors || []).map(norm)),
+    authors: new Set(books.flatMap((b) => b.authors || []).map(norm).filter(Boolean)),
   };
 }
 
 // Já lido com outra capa, volume da mesma série ou livro sobre um livro que você já tem.
 function isOnShelfOrDerived(doc, shelf) {
   if (shelf.ids.has(doc.ol_key)) return true;
-  const names = [doc.title, doc.original_title].filter(Boolean).map(norm);
-  const sameAuthor = (doc.authors || []).some((a) => shelf.authors.has(norm(a)));
+  const names = [doc.title, doc.original_title].map(norm).filter(Boolean);
+  const sameAuthor = (doc.authors || []).some((a) => {
+    const n = norm(a);
+    return !!n && shelf.authors.has(n);
+  });
   return names.some((name) => {
-    if (shelf.titles.has(name) || shelf.stems.has(withoutArticle(name))) return true;
+    const noArt = withoutArticle(name);
+    if (shelf.titles.has(name) || (noArt && shelf.stems.has(noArt))) return true;
     for (const stem of shelf.stems) {
-      if (stem.length >= 6 && withoutArticle(name).startsWith(`${stem} `)) return true;
-      if (!sameAuthor && stem.length >= 8 && ` ${name} `.includes(` ${stem} `)) return true;
+      const multiWord = wordCount(stem) >= 2 && stem.length >= 10;
+      if (sameAuthor && stem.length >= 6 && noArt.startsWith(`${stem} `)) return true;
+      if (!sameAuthor && multiWord && (noArt.startsWith(`${stem} `) || ` ${name} `.includes(` ${stem} `))) return true;
     }
     return false;
-  }) || (sameAuthor && (doc.signals?.subjects || []).some((s) => shelf.stems.has(withoutArticle(norm(s)))));
+  }) || (sameAuthor && (doc.signals?.subjects || []).some((s) => {
+    const k = withoutArticle(norm(s));
+    return !!k && shelf.stems.has(k);
+  }));
 }
 
 export function isWorthShowing(doc, shelf, taste = new Map()) {
@@ -171,12 +206,12 @@ export function rankRail(docs, {
   for (const { doc } of ranked) {
     const author = norm(doc.authors?.[0]);
     const title = norm(doc.title);
-    if (seen.has(doc.ol_key) || titles.has(title)) continue;
-    if (excludeKnownAuthors && shelf.authors.has(author)) continue;
-    if (onlyKnownAuthors && !shelf.authors.has(author)) continue;
-    if ((authorCount.get(author) || 0) >= perAuthor || title === author) continue;
-    authorCount.set(author, (authorCount.get(author) || 0) + 1);
-    titles.add(title);
+    if (seen.has(doc.ol_key) || (title && titles.has(title))) continue;
+    if (excludeKnownAuthors && author && shelf.authors.has(author)) continue;
+    if (onlyKnownAuthors && (!author || !shelf.authors.has(author))) continue;
+    if (author && ((authorCount.get(author) || 0) >= perAuthor || title === author)) continue;
+    if (author) authorCount.set(author, (authorCount.get(author) || 0) + 1);
+    if (title) titles.add(title);
     seen.add(doc.ol_key);
     out.push(doc);
     if (out.length === limit) break;
@@ -186,15 +221,19 @@ export function rankRail(docs, {
 
 // "Mais de Fulano": o que o autor tem em português, do mais lido ao menos lido, sem o próprio livro.
 // Aqui o que você já leu continua: é a obra da pessoa, não uma sugestão.
-export const sameAuthor = (a, b) => !!a && !!b && norm(a) === norm(b);
+export const sameAuthor = (a, b) => {
+  const na = norm(a);
+  const nb = norm(b);
+  return !!na && na === nb;
+};
 
 export function authorRail(docs, { author, book, ptOnly = true, limit = 14 }) {
   // "Ano da Morte de Ricardo Reis, O" e "O ano da morte de Ricardo Reis" são o mesmo livro.
-  const key = (title) => withoutArticle(norm(title.replace(/,\s*(o|a|os|as|the)$/i, '')));
-  const seen = new Set([author, book?.title, book?.original_title].filter(Boolean).map(key));
+  const key = (title) => withoutArticle(norm(String(title || '').replace(/,\s*(o|a|os|as|the)$/i, '')));
+  const seen = new Set([author, book?.title, book?.original_title].map(key).filter(Boolean));
   const out = [];
   for (const doc of docs) {
-    const keys = [doc.title, doc.original_title].filter(Boolean).map(key);
+    const keys = [doc.title, doc.original_title].map(key).filter(Boolean);
     if (!doc.cover_id || NOT_A_BOOK.test(doc.title) || DIRTY_TITLE.test(doc.title) || keys.some((k) => seen.has(k))) continue;
     if (ptOnly && (!doc.title_is_pt || LOOKS_ENGLISH.test(doc.title))) continue;
     keys.forEach((k) => seen.add(k));

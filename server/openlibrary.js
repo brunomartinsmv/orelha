@@ -1,9 +1,14 @@
 // Acesso à Open Library (e BrasilAPI para ISBNs brasileiros), com cache em SQLite.
 import { db } from './db.js';
+import { cleanIsbn, compactKey, isValidOlWorkKey } from './text.js';
 import { USER_AGENT } from './version.js';
 
 const UA = USER_AGENT;
 const HOUR = 3600_000;
+const RETRY_STATUSES = new Set([429, 503]);
+const RETRY_DELAYS_MS = [250, 600];
+const inFlight = new Map();
+
 const DOC_FIELDS = [
   'key', 'title', 'subtitle', 'author_name', 'first_publish_year', 'cover_i',
   'number_of_pages_median', 'isbn', 'subject', 'editions', 'editions.title',
@@ -11,28 +16,59 @@ const DOC_FIELDS = [
   'ratings_average', 'ratings_count', 'readinglog_count', 'author_alternative_name',
 ].join(',');
 
-const NOISE_SUBJECT = /^(fiction|ficção|novel|novels|literature|general|large type|accessible|protected|in library|overdrive|open_syllabus|nyt:|new york times|reading level|internet archive|lending library|spanish language|translations|english |american |long now|ficción|roman|fiction,? general|award|staff picks|thesis|textbooks)/i;
+const NOISE_SUBJECT = /^(fiction$|ficção$|novel$|novels$|literature$|general$|large type|accessible|protected|in library|overdrive|open_syllabus|nyt:|new york times|reading level|internet archive|lending library|spanish language|translations|english |american |long now|ficción$|roman$|fiction,? general|award|staff picks|thesis|textbooks)/i;
+
+const sleep = (ms) => new Promise((resolve) => {
+  const timer = setTimeout(resolve, ms);
+  timer.unref?.();
+});
+
+function retryDelayMs(res, attempt) {
+  const header = res.headers?.get?.('retry-after');
+  if (header) {
+    const secs = Number(header);
+    if (Number.isFinite(secs) && secs >= 0) return Math.min(2000, Math.max(50, Math.round(secs * 1000)));
+  }
+  return RETRY_DELAYS_MS[attempt] ?? 600;
+}
 
 async function fetchJson(url, ttlMs) {
   const cached = db.prepare('SELECT value, expires_at FROM api_cache WHERE key = ?').get(url);
   if (cached && cached.expires_at > Date.now()) return JSON.parse(cached.value);
-  try {
-    const res = await fetch(url, {
-      headers: { 'User-Agent': UA, Accept: 'application/json' },
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`${res.status} em ${new URL(url).pathname}`);
-    const data = await res.json();
-    db.prepare(`INSERT INTO api_cache (key, value, expires_at) VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`)
-      .run(url, JSON.stringify(data), Date.now() + ttlMs);
-    return data;
-  } catch (err) {
-    if (cached) return JSON.parse(cached.value); // antes velho do que nada
-    err.upstream = true;
-    throw err;
-  }
+  if (inFlight.has(url)) return inFlight.get(url);
+
+  const task = (async () => {
+    try {
+      let res;
+      for (let attempt = 0; ; attempt++) {
+        res = await globalThis.fetch(url, {
+          headers: { 'User-Agent': UA, Accept: 'application/json' },
+          signal: AbortSignal.timeout(12_000),
+        });
+        if (RETRY_STATUSES.has(res.status) && attempt < RETRY_DELAYS_MS.length) {
+          await sleep(retryDelayMs(res, attempt));
+          continue;
+        }
+        break;
+      }
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`${res.status} em ${new URL(url).pathname}`);
+      const data = await res.json();
+      db.prepare(`INSERT INTO api_cache (key, value, expires_at) VALUES (?, ?, ?)
+                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`)
+        .run(url, JSON.stringify(data), Date.now() + ttlMs);
+      return data;
+    } catch (err) {
+      if (cached) return JSON.parse(cached.value); // antes velho do que nada
+      err.upstream = true;
+      throw err;
+    } finally {
+      inFlight.delete(url);
+    }
+  })();
+
+  inFlight.set(url, task);
+  return task;
 }
 
 export function cleanSubjects(subjects = []) {
@@ -49,13 +85,13 @@ export function cleanSubjects(subjects = []) {
   return out;
 }
 
-function cleanDescription(desc) {
+export function cleanDescription(desc) {
   const text = typeof desc === 'string' ? desc : desc?.value;
   if (!text) return null;
   return text
     .split(/\n-{3,}\n|\n\*\*Also in|\nContains:|\n\(source:/i)[0]
-    .replace(/\[([^\]]+)\]\[?\d*\]?(\([^)]*\))?/g, '$1')
     .replace(/^\s*\[\d+\]:.*$/gm, '')
+    .replace(/\[([^\]]+)\]\[?\d*\]?(\([^)]*\))?/g, '$1')
     .replace(/\r/g, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim() || null;
@@ -66,16 +102,20 @@ const isLatin = (name) => /^[\p{Script=Latin}\s.,'’-]+$/u.test(name);
 // Mostra "Haruki Murakami", não 村上春樹, quando o catálogo conhece a grafia latina.
 function readableAuthors(doc) {
   // Marcadores de catalogação como "[author not identified]" não são autores.
-  const names = (doc.author_name || []).filter((a) => !/^\[.*\]$/.test(a.trim()));
+  const names = (doc.author_name || []).filter((a) => a && !/^\[.*\]$/.test(String(a).trim()));
   const aliases = (doc.author_alternative_name || []).filter((a) => isLatin(a) && a !== a.toUpperCase());
   // A mais curta: as longas costumam ser instituições ("Murakami Haruki Kenkyūkai").
   const latinAlias = names.length === 1 && !isLatin(names[0]) && aliases.sort((a, b) => a.length - b.length)[0];
   if (latinAlias) return [latinAlias];
   // A OL repete a mesma pessoa com grafias diferentes ("Vieira Junior", "Vieira Júnior").
-  return [...new Map(names.map((a) => [skeleton(a), a])).values()].slice(0, 4);
+  const dedup = new Map();
+  for (const a of names) {
+    const k = compactKey(a) || String(a).trim();
+    if (!k) continue;
+    if (!dedup.has(k)) dedup.set(k, a);
+  }
+  return [...dedup.values()].slice(0, 4);
 }
-
-const skeleton = (text) => text.normalize('NFD').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
 
 // Normaliza um doc da busca. Se houver edição em português, usa título/capa dela.
 export function normalizeDoc(doc) {
@@ -84,10 +124,12 @@ export function normalizeDoc(doc) {
   let ptTitle = editionIsPt && edition?.title;
   // Catálogos antigos trazem coisas como "Capita es da areia". Se só o acento ou o espaço
   // diferem do título da obra, o da obra é o confiável e continua sendo o título em português.
-  if (ptTitle && skeleton(ptTitle) === skeleton(doc.title)) ptTitle = doc.title;
+  const ptKey = ptTitle ? compactKey(ptTitle) : '';
+  if (ptKey && ptKey === compactKey(doc.title)) ptTitle = doc.title;
   const key = doc.key?.replace('/works/', '');
-  if (!key || !doc.title) return null;
-  const isbns = doc.isbn || edition?.isbn || [];
+  if (!isValidOlWorkKey(key) || !doc.title) return null;
+  const rawIsbns = doc.isbn || edition?.isbn || [];
+  const isbns = rawIsbns.map(cleanIsbn).filter(Boolean);
   return {
     ol_key: key,
     title: ptTitle || doc.title,
@@ -110,6 +152,16 @@ export function normalizeDoc(doc) {
   };
 }
 
+// Neutraliza ":" e operadores Solr/Lucene em consultas digitadas pelo usuário sem alterar buscas simples.
+export function sanitizeSearchQuery(rawQuery) {
+  return String(rawQuery || '')
+    .replace(/[:\\"{}()[\]^~*?+!&|]+/g, ' ')
+    .replace(/(^|\s)-+(?=\S)/g, '$1')
+    .replace(/\b(AND|OR|NOT)\b/g, (op) => op.toLowerCase())
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 async function searchDocs(query, { limit = 20, sort, ttl = 24 * HOUR } = {}) {
   const params = new URLSearchParams({ q: query, limit: String(limit), fields: DOC_FIELDS, lang: 'por' });
   if (sort) params.set('sort', sort);
@@ -117,18 +169,22 @@ async function searchDocs(query, { limit = 20, sort, ttl = 24 * HOUR } = {}) {
   return (data?.docs || []).map(normalizeDoc).filter(Boolean);
 }
 
-const ISBN_RE = /^(97[89])?\d{9}[\dXx]$/;
+const ISBN_RE = /^(97[89])?\d{9}[\dX]$/;
 
 // Duas consultas em paralelo: a geral e a restrita a edições em português.
 // Obras com edição em pt sobem para o topo e aparecem com o título brasileiro.
 export async function searchBooks(rawQuery) {
-  const query = rawQuery.trim();
-  const compact = query.replace(/[-\s]/g, '');
+  const query = String(rawQuery || '').trim();
+  if (!query) return [];
+  const compact = query.replace(/[-\s]/g, '').toUpperCase();
   if (ISBN_RE.test(compact)) return searchIsbn(compact);
 
+  const safeQuery = sanitizeSearchQuery(query);
+  if (!safeQuery) return [];
+
   const [general, pt] = await Promise.allSettled([
-    searchDocs(query, { limit: 20 }),
-    searchDocs(`${query} language:por`, { limit: 15 }),
+    searchDocs(safeQuery, { limit: 20 }),
+    searchDocs(`${safeQuery} language:por`, { limit: 15 }),
   ]);
   if (general.status === 'rejected' && pt.status === 'rejected') throw general.reason;
 
@@ -145,30 +201,53 @@ export async function searchBooks(rawQuery) {
   return [...merged.slice(0, 1), ...extra.slice(0, 5), ...merged.slice(1)].slice(0, 24);
 }
 
-async function searchIsbn(isbn) {
-  const docs = await searchDocs(`isbn:${isbn}`, { limit: 5 }).catch(() => []);
+const positiveInt = (v) => {
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 ? n : null;
+};
+
+async function searchIsbn(rawIsbn) {
+  const isbn = String(rawIsbn || '').toUpperCase();
+  let olErr = null;
+  let docs = [];
+  try {
+    docs = await searchDocs(`isbn:${isbn}`, { limit: 5 });
+  } catch (err) {
+    olErr = err;
+  }
   if (docs.length) return docs.map((d) => ({ ...d, isbn }));
-  const br = await fetchJson(`https://brasilapi.com.br/api/isbn/v1/${isbn}`, 7 * 24 * HOUR).catch(() => null);
-  if (!br?.title) return [];
-  return [{
-    ol_key: null,
-    title: br.title,
-    title_is_pt: 1,
-    original_title: null,
-    subtitle: br.subtitle || null,
-    authors: br.authors || [],
-    year: br.year || null,
-    pages: br.page_count || null,
-    isbn,
-    cover_id: null,
-    cover_isbn: isbn,
-    subjects: br.subjects || [],
-    description: br.synopsis || null,
-    source: 'brasilapi',
-  }];
+
+  let br = null;
+  let brErr = null;
+  try {
+    br = await fetchJson(`https://brasilapi.com.br/api/isbn/v1/${isbn}`, 7 * 24 * HOUR);
+  } catch (err) {
+    brErr = err;
+  }
+  if (br?.title) {
+    return [{
+      ol_key: null,
+      title: br.title,
+      title_is_pt: 1,
+      original_title: null,
+      subtitle: br.subtitle || null,
+      authors: Array.isArray(br.authors) ? br.authors : [],
+      year: positiveInt(br.year),
+      pages: positiveInt(br.page_count),
+      isbn,
+      cover_id: null,
+      cover_isbn: isbn,
+      subjects: cleanSubjects(br.subjects || []),
+      description: cleanDescription(br.synopsis),
+      source: 'brasilapi',
+    }];
+  }
+  if (olErr || brErr) throw olErr || brErr;
+  return [];
 }
 
 export async function workDetails(olKey) {
+  if (!isValidOlWorkKey(olKey)) return null;
   const work = await fetchJson(`https://openlibrary.org/works/${olKey}.json`, 7 * 24 * HOUR);
   if (!work) return null;
   const firstCover = (work.covers || []).find((c) => c > 0) || null;
@@ -182,6 +261,7 @@ export async function workDetails(olKey) {
 
 // Quando a obra é aberta direto pelo ID (sem passar pela busca).
 export async function fetchWorkDoc(olKey) {
+  if (!isValidOlWorkKey(olKey)) return null;
   const [general, pt] = await Promise.allSettled([
     searchDocs(`key:/works/${olKey}`, { limit: 1, ttl: 7 * 24 * HOUR }),
     searchDocs(`key:/works/${olKey} language:por`, { limit: 1, ttl: 7 * 24 * HOUR }),
@@ -191,6 +271,9 @@ export async function fetchWorkDoc(olKey) {
 }
 
 export async function communityData(olKey) {
+  if (!isValidOlWorkKey(olKey)) {
+    return { average: null, count: 0, counts: null, want: 0, reading: 0, read: 0 };
+  }
   const [ratings, shelves] = await Promise.allSettled([
     fetchJson(`https://openlibrary.org/works/${olKey}/ratings.json`, 24 * HOUR),
     fetchJson(`https://openlibrary.org/works/${olKey}/bookshelves.json`, 24 * HOUR),
@@ -217,5 +300,5 @@ export const popularInPortuguese = (query, limit = 60) =>
   searchDocs(`${query} language:por`, { limit, sort: 'readinglog', ttl: 7 * 24 * HOUR });
 
 export const byAuthor = (author, limit = 14) =>
-  searchDocs(`author:"${author.replace(/"/g, '')}"`, { limit, ttl: 7 * 24 * HOUR })
+  searchDocs(`author:"${String(author || '').replace(/["\\]/g, '')}"`, { limit, ttl: 7 * 24 * HOUR })
     .then((docs) => docs.filter((d) => d.cover_id));
