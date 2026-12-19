@@ -1,0 +1,290 @@
+// Perfil, favoritos, estatísticas, exportação e limpeza de dados de demonstração.
+import { db, getSetting, setSetting, transaction } from '../db.js';
+import * as rec from '../recommend.js';
+import {
+  DEFAULT_DAILY_MINUTES,
+  DEFAULT_MINUTES_PER_PAGE,
+  HttpError,
+  getBookRowsMap,
+  parseOwnedFormats,
+  presentBook,
+  requireBook,
+} from './shared.js';
+
+export function setFavorite(slot, bookId) {
+  if (![1, 2, 3, 4].includes(slot)) throw new HttpError(400, 'Espaço inválido.');
+  transaction(() => {
+    if (bookId) {
+      requireBook(bookId);
+      db.prepare('DELETE FROM favorites WHERE book_id = ?').run(bookId);
+      db.prepare('INSERT INTO favorites (slot, book_id) VALUES (?, ?) ON CONFLICT(slot) DO UPDATE SET book_id = excluded.book_id, demo = 0').run(slot, bookId);
+    } else {
+      db.prepare('DELETE FROM favorites WHERE slot = ?').run(slot);
+    }
+  });
+  return favorites();
+}
+
+export function favorites() {
+  const slots = [null, null, null, null];
+  const rows = db.prepare('SELECT * FROM favorites').all();
+  const booksById = getBookRowsMap(rows.map((f) => f.book_id));
+  for (const f of rows) slots[f.slot - 1] = presentBook(booksById.get(f.book_id));
+  return slots;
+}
+
+export function goal() {
+  const year = new Date().getFullYear();
+  const target = Number(getSetting('goal', 0)) || null;
+  const done = db.prepare(`SELECT COUNT(*) AS n FROM logs WHERE substr(finished_on, 1, 4) = ?`).get(String(year)).n;
+  return { year, target, done };
+}
+
+export function readingPace() {
+  const mpp = Number(getSetting('reading_min_per_page', DEFAULT_MINUTES_PER_PAGE));
+  const daily = Number(getSetting('reading_daily_minutes', DEFAULT_DAILY_MINUTES));
+  return {
+    minutes_per_page: Number.isFinite(mpp) && mpp >= 0.2 && mpp <= 30 ? mpp : DEFAULT_MINUTES_PER_PAGE,
+    daily_minutes: Number.isInteger(daily) && daily >= 5 && daily <= 720 ? daily : DEFAULT_DAILY_MINUTES,
+  };
+}
+
+export function profile() {
+  const counts = db.prepare(`SELECT
+      (SELECT COUNT(*) FROM (SELECT book_id FROM logs UNION SELECT book_id FROM shelf WHERE status = 'read')) AS books,
+      (SELECT COUNT(*) FROM shelf WHERE status = 'want') AS want,
+      (SELECT COUNT(*) FROM shelf WHERE status = 'reading') AS reading,
+      (SELECT COUNT(*) FROM lists) AS lists,
+      (SELECT COUNT(*) FROM collections) AS collections,
+      (SELECT COUNT(*) FROM quotes) AS quotes,
+      (SELECT COALESCE(SUM(b.pages), 0) FROM logs l JOIN books b ON b.id = l.book_id) AS pages`).get();
+  return {
+    name: getSetting('name', 'Leitor'),
+    counts,
+    favorites: favorites(),
+    goal: goal(),
+    reading_pace: readingPace(),
+    demo: hasDemoData(),
+  };
+}
+
+// ---- Números ----
+
+const FORMAT_LABELS = { paper: 'Papel', ebook: 'E-book', audio: 'Áudio' };
+const FORMAT_ORDER = ['paper', 'ebook', 'audio'];
+
+export function stats({ year }) {
+  const allTime = !year || year === 'all';
+  const yearStr = allTime ? null : String(year);
+  const rows = db.prepare(`SELECT l.*, b.title, b.pages, b.authors, b.year AS pub_year, b.subjects FROM logs l JOIN books b ON b.id = l.book_id
+    WHERE l.finished_on IS NOT NULL ${allTime ? '' : 'AND substr(l.finished_on, 1, 4) = ?'}
+    ORDER BY l.finished_on, l.id`).all(...(allTime ? [] : [yearStr]));
+
+  const years = db.prepare(`SELECT DISTINCT y FROM (
+      SELECT substr(finished_on, 1, 4) AS y FROM logs WHERE finished_on IS NOT NULL
+      UNION
+      SELECT substr(dropped_on, 1, 4) AS y FROM drops WHERE dropped_on IS NOT NULL
+    ) ORDER BY y DESC`).all().map((r) => Number(r.y));
+
+  // Em "Sempre", soma todos os eventos em `drops` (datados e sem data) mais eventuais legados ainda não materializados.
+  const dropped = allTime
+    ? db.prepare(`SELECT
+        (SELECT COUNT(*) FROM drops) +
+        (SELECT COUNT(*) FROM shelf s WHERE s.status = 'dropped' AND NOT EXISTS (SELECT 1 FROM drops d WHERE d.book_id = s.book_id))
+      AS n`).get().n
+    : db.prepare(`SELECT COUNT(*) AS n FROM drops WHERE dropped_on IS NOT NULL AND substr(dropped_on, 1, 4) = ?`).get(yearStr).n;
+
+  const ratings = Array(10).fill(0);
+  const months = Array.from({ length: 12 }, () => ({ books: 0, pages: 0 }));
+  const byYear = new Map(years.map((y) => [y, { year: y, books: 0, pages: 0 }]));
+  const authors = new Map();
+  const decades = new Map();
+  const genres = new Map();
+  const formats = new Map();
+  const periodRatings = new Map();
+  let pages = 0, ratingSum = 0, rated = 0, rereads = 0, daysSum = 0, daysCount = 0;
+
+  for (const r of rows) {
+    const p = r.pages || 0;
+    pages += p;
+    if (r.rating) {
+      ratings[r.rating - 1]++;
+      ratingSum += r.rating;
+      rated++;
+      const prev = periodRatings.get(r.book_id);
+      if (!prev || r.rating > prev.rating || (r.rating === prev.rating && r.finished_on >= prev.finished_on)) {
+        periodRatings.set(r.book_id, { rating: r.rating, finished_on: r.finished_on });
+      }
+    }
+    if (r.reread) rereads++;
+    const m = months[Number(r.finished_on.slice(5, 7)) - 1];
+    if (m) { m.books++; m.pages += p; }
+    const y = byYear.get(Number(r.finished_on.slice(0, 4)));
+    if (y) { y.books++; y.pages += p; }
+    for (const a of JSON.parse(r.authors || '[]').slice(0, 1)) {
+      const entry = authors.get(a) || { name: a, books: 0, pages: 0 };
+      entry.books++; entry.pages += p;
+      authors.set(a, entry);
+    }
+    for (const gid of rec.genresOf(JSON.parse(r.subjects || '[]'))) {
+      const entry = genres.get(gid) || { id: gid, label: rec.genre(gid).label, books: 0, pages: 0 };
+      entry.books++; entry.pages += p;
+      genres.set(gid, entry);
+    }
+    if (r.format && FORMAT_LABELS[r.format]) {
+      const entry = formats.get(r.format) || { id: r.format, label: FORMAT_LABELS[r.format], books: 0, pages: 0 };
+      entry.books++; entry.pages += p;
+      formats.set(r.format, entry);
+    }
+    if (r.pub_year) {
+      const d = Math.floor(r.pub_year / 10) * 10;
+      const entry = decades.get(d) || { decade: d, count: 0, books: new Map() };
+      entry.count++;
+      if (!entry.books.has(r.book_id)) entry.books.set(r.book_id, { id: r.book_id, title: r.title, year: r.pub_year });
+      decades.set(d, entry);
+    }
+    if (r.started_on) {
+      const days = (Date.parse(r.finished_on) - Date.parse(r.started_on)) / 86_400_000;
+      if (days >= 0) { daysSum += days + 1; daysCount++; }
+    }
+  }
+
+  const ids = [...new Set(rows.map((r) => r.book_id))];
+  const booksById = getBookRowsMap(ids);
+  const books = ids.map((id) => presentBook(booksById.get(id)));
+  const withPages = books.filter((b) => b.pages);
+  const sortedByPages = [...withPages].sort((a, b) => b.pages - a.pages);
+  // Favoritos do período usam a nota registrada dentro do próprio período, não a última nota global do livro.
+  const top = books
+    .filter((b) => periodRatings.has(b.id))
+    .map((b) => {
+      const pr = periodRatings.get(b.id);
+      return { ...b, rating: pr.rating, last_finished: pr.finished_on };
+    })
+    .sort((a, b) => b.rating - a.rating || (b.last_finished || '').localeCompare(a.last_finished || ''))
+    .slice(0, 5);
+
+  return {
+    year: allTime ? 'all' : Number(year),
+    years,
+    books: rows.length,
+    unique_books: ids.length,
+    pages,
+    average_rating: rated ? ratingSum / rated / 2 : null,
+    rereads,
+    dropped,
+    average_days: daysCount ? daysSum / daysCount : null,
+    ratings,
+    months,
+    by_year: [...byYear.values()].sort((a, b) => a.year - b.year),
+    genres: [...genres.values()].sort((a, b) => b.books - a.books || b.pages - a.pages || a.label.localeCompare(b.label, 'pt-BR')),
+    formats: [...formats.values()].sort((a, b) => b.books - a.books || b.pages - a.pages || FORMAT_ORDER.indexOf(a.id) - FORMAT_ORDER.indexOf(b.id)),
+    authors: [...authors.values()].sort((a, b) => b.books - a.books || b.pages - a.pages).slice(0, 6),
+    decades: [...decades.values()]
+      .map(({ decade, count, books: list }) => ({
+        decade,
+        count,
+        books: [...list.values()].sort((a, b) => a.year - b.year || a.title.localeCompare(b.title, 'pt-BR')),
+      }))
+      .sort((a, b) => a.decade - b.decade),
+    longest: sortedByPages[0] || null,
+    shortest: sortedByPages[sortedByPages.length - 1] || null,
+    top,
+    stack: withPages.slice(-60),
+    goal: goal(),
+  };
+}
+
+// ---- Exportação ----
+
+export function exportAll() {
+  const q = (sql) => db.prepare(sql).all();
+  return {
+    exported_at: new Date().toISOString(),
+    app: 'orelha',
+    books: q(`SELECT b.* FROM books b WHERE
+      EXISTS (SELECT 1 FROM shelf s WHERE s.book_id = b.id) OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM list_items i WHERE i.book_id = b.id) OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM quotes c WHERE c.book_id = b.id) OR EXISTS (SELECT 1 FROM favorites f WHERE f.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM progress p WHERE p.book_id = b.id) OR EXISTS (SELECT 1 FROM drops d WHERE d.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = b.id)`),
+    shelf: q('SELECT * FROM shelf'),
+    logs: q('SELECT * FROM logs'),
+    loans: q('SELECT * FROM loans'),
+    drops: q('SELECT * FROM drops'),
+    progress: q('SELECT * FROM progress'),
+    quotes: q('SELECT * FROM quotes'),
+    lists: q('SELECT * FROM lists'),
+    list_items: q('SELECT * FROM list_items'),
+    collections: q('SELECT * FROM collections'),
+    collection_items: q('SELECT * FROM collection_items'),
+    favorites: q('SELECT * FROM favorites'),
+  };
+}
+
+const csvCell = (v) => {
+  if (v === null || v === undefined) return '';
+  let s = String(v);
+  // Evita que planilhas interpretem o texto de uma resenha como fórmula.
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+
+export function exportCsv() {
+  const rows = db.prepare(`SELECT b.title, b.authors, b.isbn, b.pages, b.year, l.rating, l.finished_on, l.started_on, l.reread, l.format, l.review, s.status, s.liked, s.owned_formats,
+      al.borrower AS loan_borrower, al.lent_on AS loan_lent_on, al.notes AS loan_notes
+    FROM logs l JOIN books b ON b.id = l.book_id
+    LEFT JOIN shelf s ON s.book_id = b.id
+    LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
+    UNION ALL
+    SELECT b.title, b.authors, b.isbn, b.pages, b.year, NULL, NULL, s.started_on, 0, NULL, NULL, s.status, s.liked, s.owned_formats,
+      al.borrower AS loan_borrower, al.lent_on AS loan_lent_on, al.notes AS loan_notes
+    FROM books b
+    LEFT JOIN shelf s ON s.book_id = b.id
+    LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
+    WHERE (s.status IS NOT NULL OR (s.owned_formats IS NOT NULL AND s.owned_formats != '[]') OR al.id IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)`).all();
+  const header = [
+    'Título', 'Autores', 'ISBN', 'Páginas', 'Ano', 'Nota', 'Terminado em', 'Começado em',
+    'Releitura', 'Formato', 'Resenha', 'Status', 'Marcou', 'Posse',
+    'Emprestado para', 'Emprestado em', 'Obs. empréstimo',
+  ];
+  const lines = rows.map((r) => [
+    r.title, JSON.parse(r.authors || '[]').join('; '), r.isbn, r.pages, r.year,
+    r.rating ? r.rating / 2 : '', r.finished_on, r.started_on, r.reread ? 'sim' : '', r.format, r.review, r.status, r.liked ? 'sim' : '',
+    parseOwnedFormats(r.owned_formats).join('; '),
+    r.loan_borrower, r.loan_lent_on, r.loan_notes,
+  ].map(csvCell).join(','));
+  return [header.join(','), ...lines].join('\n');
+}
+
+// ---- Dados de exemplo ----
+
+export function hasDemoData() {
+  return !!db.prepare(`SELECT 1 FROM logs WHERE demo = 1 UNION SELECT 1 FROM shelf WHERE demo = 1 UNION SELECT 1 FROM lists WHERE demo = 1 UNION SELECT 1 FROM collections WHERE demo = 1 UNION SELECT 1 FROM loans WHERE demo = 1 LIMIT 1`).get();
+}
+
+// Remove só o que foi semeado; o que o usuário registrou continua lá.
+export function clearDemoData() {
+  transaction(() => {
+    db.exec(`
+      DELETE FROM favorites WHERE demo = 1;
+      DELETE FROM lists WHERE demo = 1;
+      DELETE FROM collections WHERE demo = 1;
+      DELETE FROM quotes WHERE demo = 1;
+      DELETE FROM progress WHERE demo = 1;
+      DELETE FROM drops WHERE demo = 1;
+      DELETE FROM loans WHERE demo = 1;
+      DELETE FROM logs WHERE demo = 1;
+      DELETE FROM shelf WHERE demo = 1
+        AND NOT EXISTS (SELECT 1 FROM logs l WHERE l.book_id = shelf.book_id)
+        AND NOT EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = shelf.book_id);
+      UPDATE shelf SET demo = 0;
+    `);
+    // A meta só é apagada se ainda for a da demonstração, não uma que o usuário definiu.
+    if (getSetting('goal_is_demo')) {
+      setSetting('goal', null);
+      setSetting('goal_is_demo', null);
+    }
+  });
+}

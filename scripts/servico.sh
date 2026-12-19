@@ -133,6 +133,17 @@ checar_porta() {
 # Caminhos com &, < ou > quebrariam o XML do plist.
 xml() { local s="$1"; s="${s//&/&amp;}"; s="${s//</&lt;}"; s="${s//>/&gt;}"; print -r -- "$s"; }
 
+# Limita o crescimento de data/orelha.log no macOS (copytruncate preserva o descritor aberto pelo launchd).
+LOG_MAX_BYTES=5242880
+rotacionar_log() {
+  [ -f "$LOG" ] || return 0
+  local tamanho
+  tamanho="$(stat -f%z "$LOG" 2>/dev/null || wc -c < "$LOG" 2>/dev/null || echo 0)"
+  if (( tamanho > LOG_MAX_BYTES )); then
+    cp -p "$LOG" "$LOG.1" && : > "$LOG"
+  fi
+}
+
 escrever_plists() {
   local dir="$1" node="$(xml "$NODE")" projeto="$(xml "$PROJECT")" log="$(xml "$LOG")" ambiente=""
   [ -z "$RCLONE" ] || ambiente="<key>EnvironmentVariables</key><dict><key>ORELHA_RCLONE</key><string>$(xml "$RCLONE")</string></dict>"
@@ -208,6 +219,7 @@ instalar() {
   mkdir -p "$PROJECT/data" "$AGENTS"
   chmod 700 "$PROJECT/data"
   find "$PROJECT/data" -maxdepth 1 -name 'orelha.sqlite*' -exec chmod 600 {} +
+  rotacionar_log
 
   # Gera e valida os plists numa pasta à parte; os atuais só são trocados depois.
   tmpdir
@@ -257,6 +269,7 @@ atualizar() {
   echo "$copia"
   copia="${copia#*Backup em }"; copia="${copia%% \(*}"
   versao_antes="$(versao_local)"
+  rotacionar_log
   git -C "$PROJECT" merge --ff-only --quiet "$alvo"
   if ! { launchctl kickstart -k "$DOMAIN/$LABEL" && saude; }; then
     aviso "A versão nova não subiu. Voltando para ${antes:0:7}."
@@ -269,11 +282,12 @@ atualizar() {
 }
 
 reiniciar() {
+  rotacionar_log
   launchctl kickstart -k "$DOMAIN/$LABEL"
   saude || exit 1
 }
 
-backup() { "$NODE" "$PROJECT/scripts/backup.js"; }
+backup() { rotacionar_log; "$NODE" "$PROJECT/scripts/backup.js"; }
 
 remover() {
   launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true

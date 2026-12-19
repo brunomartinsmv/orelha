@@ -111,7 +111,7 @@ test('não sai da pasta pública nem da pasta de capas', async () => {
 
 test('registrar leitura põe no diário e marca como lido', async () => {
   const book = await newBook('Diário 1');
-  await call('PUT', `/books/${book.id}/shelf`, { status: 'reading' });
+  await call('PUT', `/books/${book.id}/shelf`, { status: 'reading', started_on: '2026-03-01' });
   const log = await call('POST', `/books/${book.id}/logs`, { rating: 7, finished_on: '2026-03-05', review: ' bom ', liked: true });
   assert.equal(log.status, 200);
   assert.equal(log.json.review, 'bom');

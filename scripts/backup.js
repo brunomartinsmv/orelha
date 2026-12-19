@@ -15,7 +15,12 @@ const padrao = process.platform === 'darwin'
   ? join(homedir(), 'Library', 'Application Support', 'Orelha', 'backups')
   : join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'), 'orelha', 'backups');
 const destino = process.argv[2] || process.env.ORELHA_BACKUP_DIR || padrao;
-const manter = Number(process.env.ORELHA_BACKUP_MANTER) || 30;
+const rawManter = process.env.ORELHA_BACKUP_MANTER;
+const manter = rawManter === undefined || rawManter === '' ? 30 : Number(rawManter);
+if (!Number.isInteger(manter) || manter < 1) {
+  console.error(`✗ ORELHA_BACKUP_MANTER inválido (${rawManter}): informe um número inteiro >= 1.`);
+  process.exit(1);
+}
 
 const banco = join(DATA_DIR, 'orelha.sqlite');
 if (!existsSync(banco)) {
@@ -28,13 +33,14 @@ mkdirSync(destino, { recursive: true, mode: 0o700 });
 
 // Um backup por vez na mesma pasta: sem isso, um segundo backup (manual, do atualizar ou do timer)
 // apagaria o .parcial do primeiro achando que era sobra de um interrompido. A trava guarda o pid
-// do dono e é tomada de volta se esse processo já morreu.
+// do dono e é tomada de volta se esse processo já morreu ou se o arquivo ficou vazio/inválido.
 const trava = join(destino, '.trava');
 const esperaMax = Date.now() + 30 * 60 * 1000;
 const dorme = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const vivo = (pid) => {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 };
+let invalidasSeguidas = 0;
 for (let avisado = false; ;) {
   try {
     writeFileSync(trava, String(process.pid), { flag: 'wx' });
@@ -42,9 +48,23 @@ for (let avisado = false; ;) {
   } catch (e) {
     if (e.code !== 'EEXIST') throw e;
   }
-  let dono = 0;
-  try { dono = Number(readFileSync(trava, 'utf8')); } catch {}
-  if (dono && !vivo(dono)) {
+  let texto = '';
+  try { texto = readFileSync(trava, 'utf8').trim(); } catch {}
+  const dono = /^\d+$/.test(texto) ? Number(texto) : NaN;
+  if (!Number.isInteger(dono) || dono <= 0) {
+    invalidasSeguidas += 1;
+    // Um processo concorrente recém-criando a trava termina de gravar o PID em poucos milissegundos;
+    // após duas leituras vazias/inválidas, consideramos a trava corrompida/obsoleta.
+    if (invalidasSeguidas >= 2) {
+      rmSync(trava, { force: true });
+      invalidasSeguidas = 0;
+      continue;
+    }
+    dorme(250);
+    continue;
+  }
+  invalidasSeguidas = 0;
+  if (!vivo(dono)) {
     rmSync(trava, { force: true });
     continue;
   }
@@ -56,9 +76,16 @@ for (let avisado = false; ;) {
   avisado = true;
   dorme(1000);
 }
-process.on('exit', () => {
+const liberarTrava = () => {
   try { if (readFileSync(trava, 'utf8') === String(process.pid)) unlinkSync(trava); } catch {}
-});
+};
+process.on('exit', liberarTrava);
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    liberarTrava();
+    process.exit(sig === 'SIGINT' ? 130 : 143);
+  });
+}
 const ehBackup = (n) => /^orelha-\d{8}-\d{6}$/.test(n);
 const nomeAgora = () => join(destino, `orelha-${new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)}`);
 let final = nomeAgora();
@@ -76,6 +103,7 @@ mkdirSync(join(parcial, 'covers'), { recursive: true });
 
 // A API de backup do SQLite copia com o servidor rodando, sem pegar o banco no meio de uma escrita.
 const origem = new DatabaseSync(banco, { readOnly: true });
+origem.exec('PRAGMA busy_timeout = 5000');
 await backup(origem, join(parcial, 'orelha.sqlite'));
 origem.close();
 

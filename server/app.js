@@ -1,9 +1,9 @@
 // Servidor HTTP: controle de acesso, API JSON, capas em cache e arquivos estáticos.
 import { createServer } from 'node:http';
-import { createReadStream, existsSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, statSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { extname, join, normalize, sep } from 'node:path';
-import { COVERS_DIR, db, setSetting } from './db.js';
+import { COVERS_DIR, db, setSetting, transaction } from './db.js';
 import * as lib from './library.js';
 import { HttpError } from './library.js';
 import { importData } from './importers.js';
@@ -13,6 +13,7 @@ const PUBLIC_DIR = join(import.meta.dirname, '..', 'public');
 const MAX_JSON = 1 * 1024 * 1024;
 const MAX_UPLOAD = 12 * 1024 * 1024;
 const MAX_CSV = 30 * 1024 * 1024;
+const MAX_COVER_DOWNLOAD = 12 * 1024 * 1024;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -29,8 +30,9 @@ const MIME = {
 };
 
 const normalizeIp = (ip) => ip.trim().toLowerCase().replace(/^::ffff:/, '');
+const UPLOADED_COVER_RE = /^up-[0-9a-f-]+\.(jpg|png|webp)$/;
 
-export function createApp(config) {
+export function createApp(config, { fetchImpl = fetch } = {}) {
   const allowedIps = new Set(Object.values(config.allowedDevices || {}).flat().map(normalizeIp));
   const port = config.port;
   const allowedHosts = new Set([`localhost:${port}`, `127.0.0.1:${port}`]);
@@ -49,10 +51,20 @@ export function createApp(config) {
       const client = normalizeIp(String(forwarded).split(',').pop());
       if (!allowedIps.has(client)) return 'device';
     }
-    if (!['GET', 'HEAD'].includes(req.method) && req.headers.origin) {
-      let originHost = null;
-      try { originHost = new URL(req.headers.origin).host; } catch { /* inválido */ }
-      if (!allowedHosts.has(originHost)) return 'origin';
+    if (!['GET', 'HEAD'].includes(req.method)) {
+      const fetchSite = req.headers['sec-fetch-site'];
+      if (fetchSite && !['same-origin', 'none'].includes(String(fetchSite).trim().toLowerCase())) {
+        return 'origin';
+      }
+      if (req.headers.origin) {
+        let originUrl = null;
+        try { originUrl = new URL(req.headers.origin); } catch { /* inválido */ }
+        const validProto = originUrl && (
+          originUrl.protocol === 'https:'
+          || (originUrl.protocol === 'http:' && (originUrl.hostname === 'localhost' || originUrl.hostname === '127.0.0.1'))
+        );
+        if (!validProto || !allowedHosts.has(originUrl.host)) return 'origin';
+      }
     }
     return null;
   }
@@ -123,30 +135,38 @@ export function createApp(config) {
 
   route('PUT', '/api/favorites/:slot', ({ params, body }) => lib.setFavorite(id(params.slot), body.book_id ?? null));
   route('PUT', '/api/settings', ({ body }) => {
-    if (body.name !== undefined) setSetting('name', String(body.name).trim().slice(0, 60) || null);
+    const updates = [];
+    if (body.name !== undefined) {
+      updates.push(['name', String(body.name).trim().slice(0, 60) || null]);
+    }
     if (body.goal !== undefined) {
       const goal = Number(body.goal);
       if (body.goal !== null && (!Number.isInteger(goal) || goal < 1 || goal > 1000)) throw new HttpError(400, 'Meta inválida.');
-      setSetting('goal', body.goal === null ? null : goal);
-      setSetting('goal_is_demo', null);
+      updates.push(['goal', body.goal === null ? null : goal]);
+      updates.push(['goal_is_demo', null]);
     }
     if (body.minutes_per_page !== undefined) {
       if (body.minutes_per_page === null || body.minutes_per_page === '') {
-        setSetting('reading_min_per_page', null);
+        updates.push(['reading_min_per_page', null]);
       } else {
         const mpp = Number(String(body.minutes_per_page).replace(',', '.'));
         if (!Number.isFinite(mpp) || mpp < 0.2 || mpp > 30) throw new HttpError(400, 'Minutos por página inválidos (use entre 0,2 e 30).');
-        setSetting('reading_min_per_page', Math.round(mpp * 10) / 10);
+        updates.push(['reading_min_per_page', Math.round(mpp * 10) / 10]);
       }
     }
     if (body.daily_minutes !== undefined) {
       if (body.daily_minutes === null || body.daily_minutes === '') {
-        setSetting('reading_daily_minutes', null);
+        updates.push(['reading_daily_minutes', null]);
       } else {
         const daily = Number(body.daily_minutes);
         if (!Number.isInteger(daily) || daily < 5 || daily > 720) throw new HttpError(400, 'Tempo diário inválido (use entre 5 e 720 minutos).');
-        setSetting('reading_daily_minutes', daily);
+        updates.push(['reading_daily_minutes', daily]);
       }
+    }
+    if (updates.length) {
+      transaction(() => {
+        for (const [key, val] of updates) setSetting(key, val);
+      });
     }
     return lib.profile();
   });
@@ -167,12 +187,27 @@ export function createApp(config) {
   });
 
   function uploadCover(bookId, raw) {
-    if (!lib.getBookRow(bookId)) throw new HttpError(404, 'Livro não encontrado.');
+    const existing = lib.getBookRow(bookId);
+    if (!existing) throw new HttpError(404, 'Livro não encontrado.');
     const ext = sniffImage(raw);
     if (!ext) throw new HttpError(400, 'Use uma imagem JPEG, PNG ou WebP.');
     const name = `up-${randomUUID()}.${ext}`;
-    writeFileSync(join(COVERS_DIR, name), raw);
-    db.prepare('UPDATE books SET cover_file = ?, color = NULL WHERE id = ?').run(name, bookId);
+    const target = join(COVERS_DIR, name);
+    const tmp = `${target}.${randomUUID()}.tmp`;
+    writeFileSync(tmp, raw);
+    renameSync(tmp, target);
+    try {
+      db.prepare('UPDATE books SET cover_file = ?, color = NULL WHERE id = ?').run(name, bookId);
+    } catch (err) {
+      try { unlinkSync(target); } catch { /* ignora */ }
+      throw err;
+    }
+    if (existing.cover_file && existing.cover_file !== name && UPLOADED_COVER_RE.test(existing.cover_file)) {
+      const stillUsed = db.prepare('SELECT 1 FROM books WHERE cover_file = ? LIMIT 1').get(existing.cover_file);
+      if (!stillUsed) {
+        try { unlinkSync(join(COVERS_DIR, existing.cover_file)); } catch { /* já removida */ }
+      }
+    }
     return lib.presentBook(lib.getBookRow(bookId));
   }
 
@@ -181,10 +216,22 @@ export function createApp(config) {
       if (r.method !== req.method) continue;
       const match = url.pathname.match(r.regex);
       if (!match) continue;
-      const params = Object.fromEntries(r.names.map((n, i) => [n, decodeURIComponent(match[i + 1])]));
+      let params;
+      try {
+        params = Object.fromEntries(r.names.map((n, i) => [n, decodeURIComponent(match[i + 1])]));
+      } catch {
+        throw new HttpError(400, 'URL inválida.');
+      }
       const ctx = { params, query: url.searchParams, res };
       if (r.opts.raw) ctx.raw = await readBody(req, r.opts.raw);
-      else if (['POST', 'PUT', 'PATCH'].includes(req.method)) ctx.body = parseJson(await readBody(req, MAX_JSON));
+      else if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
+        const raw = await readBody(req, MAX_JSON);
+        const contentType = req.headers['content-type'];
+        if ((raw.length > 0 || contentType !== undefined) && !/^application\/json(?:\s*;|$)/i.test(String(contentType || '').trim())) {
+          throw new HttpError(415, 'Content-Type deve ser application/json.');
+        }
+        ctx.body = parseJson(raw);
+      }
       const result = await r.handler(ctx);
       if (!res.headersSent) sendJson(res, 200, result ?? { ok: true });
       return;
@@ -206,7 +253,7 @@ export function createApp(config) {
     }
     try {
       if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
-      if (url.pathname.startsWith('/covers/')) return await serveCover(req, res, url);
+      if (url.pathname.startsWith('/covers/')) return await serveCover(req, res, url, fetchImpl);
       return serveStatic(req, res, url);
     } catch (err) {
       const status = err.status || (err.upstream ? 502 : 500);
@@ -217,14 +264,14 @@ export function createApp(config) {
         : status === 502
           ? 'Não consegui falar com a Open Library agora. Tente de novo em instantes.'
           : 'Algo deu errado aqui no servidor.';
-      sendJson(res, status, { error: message, ...(err.extra || {}) });
+      sendJson(res, status, { error: message, ...(err.extra || {}) }, status === 413 ? { Connection: 'close' } : undefined);
     }
   });
   return server;
 }
 
-function sendJson(res, status, data) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+function sendJson(res, status, data, extraHeaders = {}) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...extraHeaders });
   res.end(JSON.stringify(data));
 }
 
@@ -237,20 +284,39 @@ function sendDenied(res, reason) {
 }
 
 function readBody(req, limit) {
+  const contentLength = Number(req.headers['content-length']);
+  if (Number.isFinite(contentLength) && contentLength > limit) {
+    req.resume();
+    return Promise.reject(new HttpError(413, 'Arquivo grande demais.'));
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     req.on('data', (chunk) => {
+      if (settled) return;
       size += chunk.length;
       if (size > limit) {
-        reject(new HttpError(413, 'Arquivo grande demais.'));
-        req.destroy();
+        fail(new HttpError(413, 'Arquivo grande demais.'));
+        req.resume();
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('error', fail);
+    req.on('close', () => {
+      if (!settled && !req.complete) fail(new HttpError(400, 'Conexão encerrada antes do fim da requisição.'));
+    });
   });
 }
 
@@ -279,41 +345,98 @@ const inFlight = new Map();
 const misses = new Map();
 const MISS_TTL = 6 * 3600_000;
 
-function sendImage(res, path, status = 200) {
-  const ext = extname(path);
-  res.writeHead(status, {
-    'Content-Type': MIME[ext] || 'application/octet-stream',
-    'Content-Length': statSync(path).size,
-    'Cache-Control': 'public, max-age=31536000, immutable',
-  });
-  createReadStream(path).pipe(res);
+function pruneMisses(now) {
+  if (misses.size <= 1000) return;
+  for (const [k, exp] of misses) {
+    if (exp <= now) misses.delete(k);
+  }
 }
 
-async function downloadCover(kind, value, size, target) {
-  const url = `https://covers.openlibrary.org/b/${kind}/${value}-${size}.jpg?default=false`;
-  const upstream = await fetch(url, {
-    headers: { 'User-Agent': USER_AGENT },
-    signal: AbortSignal.timeout(20_000),
+function sendImage(req, res, path, status = 200) {
+  const ext = extname(path);
+  let size;
+  try {
+    size = statSync(path).size;
+  } catch {
+    throw new HttpError(404, 'Capa não encontrada.');
+  }
+  res.writeHead(status, {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Content-Length': size,
+    'Cache-Control': 'public, max-age=31536000, immutable',
   });
+  if (req.method === 'HEAD') return res.end();
+  const stream = createReadStream(path);
+  stream.on('error', (err) => {
+    console.error(`GET cover stream (${path}):`, err);
+    if (!res.headersSent) sendJson(res, 404, { error: 'Capa não encontrada.' });
+    else res.destroy();
+  });
+  stream.pipe(res);
+}
+
+async function readUpstreamWithLimit(upstream, limit) {
+  const contentLength = Number(upstream.headers?.get?.('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > limit) {
+    await upstream.body?.cancel?.().catch(() => {});
+    return null;
+  }
+  if (!upstream.body) {
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    return buf.length <= limit ? buf : null;
+  }
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of upstream.body) {
+    const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += part.length;
+    if (total > limit) {
+      await upstream.body.cancel?.().catch(() => {});
+      return null;
+    }
+    chunks.push(part);
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function downloadCover(kind, value, size, target, fetchImpl = fetch) {
+  const url = `https://covers.openlibrary.org/b/${kind}/${value}-${size}.jpg?default=false`;
+  let upstream;
+  try {
+    upstream = await fetchImpl(url, {
+      headers: { 'User-Agent': USER_AGENT },
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (err) {
+    err.upstream = true;
+    throw err;
+  }
   if (!upstream.ok) return false;
-  const buf = Buffer.from(await upstream.arrayBuffer());
-  if (!sniffImage(buf) || buf.length < 1000) return false; // a OL às vezes devolve um pixel
+  let buf;
+  try {
+    buf = await readUpstreamWithLimit(upstream, MAX_COVER_DOWNLOAD);
+  } catch (err) {
+    err.upstream = true;
+    throw err;
+  }
+  if (!buf || !sniffImage(buf) || buf.length < 1000) return false; // a OL às vezes devolve um pixel
   const tmp = `${target}.${randomUUID()}.tmp`;
   writeFileSync(tmp, buf);
   renameSync(tmp, target);
   return true;
 }
 
-async function serveCover(req, res, url) {
+async function serveCover(req, res, url, fetchImpl = fetch) {
+  if (!['GET', 'HEAD'].includes(req.method)) throw new HttpError(405, 'Método não permitido.');
   const parts = url.pathname.split('/').filter(Boolean); // covers, kind, value
   const [, kind, value] = parts;
   if (parts.length !== 3) throw new HttpError(404, 'Capa não encontrada.');
 
   if (kind === 'file') {
-    if (!/^up-[0-9a-f-]+\.(jpg|png|webp)$/.test(value)) throw new HttpError(404, 'Capa não encontrada.');
+    if (!UPLOADED_COVER_RE.test(value)) throw new HttpError(404, 'Capa não encontrada.');
     const path = join(COVERS_DIR, value);
     if (!existsSync(path)) throw new HttpError(404, 'Capa não encontrada.');
-    return sendImage(res, path);
+    return sendImage(req, res, path);
   }
 
   const size = url.searchParams.get('s') === 'L' ? 'L' : 'M';
@@ -322,18 +445,20 @@ async function serveCover(req, res, url) {
 
   const key = `${kind}-${value}-${size}`;
   const target = join(COVERS_DIR, `${key}.jpg`);
-  if (existsSync(target)) return sendImage(res, target);
+  if (existsSync(target)) return sendImage(req, res, target);
 
-  if (misses.get(key) > Date.now()) throw new HttpError(404, 'Sem capa.');
+  const now = Date.now();
+  if (misses.get(key) > now) throw new HttpError(404, 'Sem capa.');
   if (!inFlight.has(key)) {
-    inFlight.set(key, downloadCover(kind, value, size, target).finally(() => inFlight.delete(key)));
+    inFlight.set(key, downloadCover(kind, value, size, target, fetchImpl).finally(() => inFlight.delete(key)));
   }
   const ok = await inFlight.get(key);
   if (!ok) {
-    misses.set(key, Date.now() + MISS_TTL);
+    pruneMisses(now);
+    misses.set(key, now + MISS_TTL);
     throw new HttpError(404, 'Sem capa.');
   }
-  return sendImage(res, target);
+  return sendImage(req, res, target);
 }
 
 // ---- Estáticos, com fallback para o index.html (rotas do app) ----
@@ -346,6 +471,7 @@ function serveStatic(req, res, url) {
   } catch {
     throw new HttpError(400, 'URL inválida.');
   }
+  if (pathname.includes('\0')) throw new HttpError(400, 'URL inválida.');
   const candidate = normalize(join(PUBLIC_DIR, pathname));
   const isInside = candidate === PUBLIC_DIR || candidate.startsWith(PUBLIC_DIR + sep);
   let path = isInside && existsSync(candidate) && statSync(candidate).isFile() ? candidate : null;

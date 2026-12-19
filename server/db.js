@@ -8,10 +8,39 @@ mkdirSync(COVERS_DIR, { recursive: true });
 
 export const db = new DatabaseSync(join(DATA_DIR, 'orelha.sqlite'));
 
+const SCHEMA_VERSION = 1;
+
 db.exec(`
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+`);
 
+let txDepth = 0;
+
+export function transaction(fn) {
+  const outer = txDepth === 0;
+  const sp = outer ? null : `sp_${txDepth}`;
+  db.exec(outer ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${sp}`);
+  txDepth++;
+  try {
+    const result = fn();
+    db.exec(outer ? 'COMMIT' : `RELEASE SAVEPOINT ${sp}`);
+    return result;
+  } catch (err) {
+    try {
+      db.exec(outer ? 'ROLLBACK' : `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+    } catch { /* SQLite pode já ter revertido a transação */ }
+    throw err;
+  } finally {
+    txDepth--;
+  }
+}
+
+const currentVersion = db.prepare('PRAGMA user_version').get().user_version;
+
+if (currentVersion < SCHEMA_VERSION) {
+  db.exec(`
 -- Metadados de livro. Resultados de busca também ficam aqui, como cache:
 -- um livro só "é seu" quando tem linha em shelf ou logs.
 CREATE TABLE IF NOT EXISTS books (
@@ -48,6 +77,7 @@ CREATE TABLE IF NOT EXISTS shelf (
   demo INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE INDEX IF NOT EXISTS shelf_status ON shelf(status);
 
 CREATE TABLE IF NOT EXISTS logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -84,6 +114,7 @@ CREATE TABLE IF NOT EXISTS quotes (
   demo INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE INDEX IF NOT EXISTS quotes_book ON quotes(book_id);
 
 CREATE TABLE IF NOT EXISTS lists (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -100,6 +131,7 @@ CREATE TABLE IF NOT EXISTS list_items (
   position INTEGER NOT NULL,
   PRIMARY KEY (list_id, book_id)
 );
+CREATE INDEX IF NOT EXISTS list_items_book ON list_items(book_id);
 
 CREATE TABLE IF NOT EXISTS collections (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -160,6 +192,7 @@ CREATE TABLE IF NOT EXISTS api_cache (
   value TEXT NOT NULL,
   expires_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS api_cache_expires ON api_cache(expires_at);
 
 CREATE TABLE IF NOT EXISTS sync_ops (
   op_id TEXT PRIMARY KEY,
@@ -168,57 +201,62 @@ CREATE TABLE IF NOT EXISTS sync_ops (
   response_json TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE INDEX IF NOT EXISTS sync_ops_created ON sync_ops(created_at);
 `);
 
-// Se `drops` foi criada com `dropped_on` ou `created_at` NOT NULL, recria permitindo NULL
-// para distinguir eventos explícitos dos migrados/legados sem timestamp próprio.
-const dropCols = db.prepare('PRAGMA table_info(drops)').all();
-if (dropCols.some((c) => (c.name === 'dropped_on' || c.name === 'created_at') && c.notnull)) {
-  transaction(() => {
-    db.exec(`
-      DROP TABLE IF EXISTS drops_new;
-      CREATE TABLE drops_new (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-        dropped_on TEXT,
-        demo INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT
-      );
-      INSERT INTO drops_new (id, book_id, dropped_on, demo, created_at)
-        SELECT id, book_id, dropped_on, demo, created_at FROM drops;
-      DROP TABLE drops;
-      ALTER TABLE drops_new RENAME TO drops;
-      CREATE INDEX IF NOT EXISTS drops_book ON drops(book_id);
-      CREATE INDEX IF NOT EXISTS drops_date ON drops(dropped_on);
-    `);
-  });
-}
+  // Se `drops` foi criada com `dropped_on` ou `created_at` NOT NULL, recria permitindo NULL
+  // para distinguir eventos explícitos dos migrados/legados sem timestamp próprio.
+  const dropCols = db.prepare('PRAGMA table_info(drops)').all();
+  if (dropCols.some((c) => (c.name === 'dropped_on' || c.name === 'created_at') && c.notnull)) {
+    transaction(() => {
+      db.exec(`
+        DROP TABLE IF EXISTS drops_new;
+        CREATE TABLE drops_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+          dropped_on TEXT,
+          demo INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT
+        );
+        INSERT INTO drops_new (id, book_id, dropped_on, demo, created_at)
+          SELECT id, book_id, dropped_on, demo, created_at FROM drops;
+        DROP TABLE drops;
+        ALTER TABLE drops_new RENAME TO drops;
+        CREATE INDEX IF NOT EXISTS drops_book ON drops(book_id);
+        CREATE INDEX IF NOT EXISTS drops_date ON drops(dropped_on);
+      `);
+    });
+  }
 
-// Migra eventuais datas gravadas em `shelf.dropped_on` com `created_at = NULL` (sem fabricar horário do evento).
-const shelfColumns = db.prepare('PRAGMA table_info(shelf)').all().map((c) => c.name);
-if (!shelfColumns.includes('owned_formats')) {
-  db.exec(`ALTER TABLE shelf ADD COLUMN owned_formats TEXT NOT NULL DEFAULT '[]'`);
-}
-const collectionColumns = db.prepare('PRAGMA table_info(collections)').all().map((c) => c.name);
-if (!collectionColumns.includes('dismissed_keys')) {
-  db.exec(`ALTER TABLE collections ADD COLUMN dismissed_keys TEXT NOT NULL DEFAULT '[]'`);
-}
-const collectionItemColumns = db.prepare('PRAGMA table_info(collection_items)').all().map((c) => c.name);
-if (!collectionItemColumns.includes('volume_key')) {
-  db.exec(`ALTER TABLE collection_items ADD COLUMN volume_key TEXT`);
-}
-if (shelfColumns.includes('dropped_on')) {
+  // Migra eventuais datas gravadas em `shelf.dropped_on` com `created_at = NULL` (sem fabricar horário do evento).
+  const shelfColumns = db.prepare('PRAGMA table_info(shelf)').all().map((c) => c.name);
+  if (!shelfColumns.includes('owned_formats')) {
+    db.exec(`ALTER TABLE shelf ADD COLUMN owned_formats TEXT NOT NULL DEFAULT '[]'`);
+  }
+  const collectionColumns = db.prepare('PRAGMA table_info(collections)').all().map((c) => c.name);
+  if (!collectionColumns.includes('dismissed_keys')) {
+    db.exec(`ALTER TABLE collections ADD COLUMN dismissed_keys TEXT NOT NULL DEFAULT '[]'`);
+  }
+  const collectionItemColumns = db.prepare('PRAGMA table_info(collection_items)').all().map((c) => c.name);
+  if (!collectionItemColumns.includes('volume_key')) {
+    db.exec(`ALTER TABLE collection_items ADD COLUMN volume_key TEXT`);
+  }
+  if (shelfColumns.includes('dropped_on')) {
+    db.exec(`INSERT INTO drops (book_id, dropped_on, demo, created_at)
+      SELECT s.book_id, s.dropped_on, s.demo, NULL FROM shelf s
+      WHERE s.dropped_on IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM drops d WHERE d.book_id = s.book_id AND d.dropped_on = s.dropped_on)`);
+  }
+
+  // Materializa abandonos legados (status = 'dropped' sem evento em `drops`) com `dropped_on = NULL` e `created_at = NULL`.
   db.exec(`INSERT INTO drops (book_id, dropped_on, demo, created_at)
-    SELECT s.book_id, s.dropped_on, s.demo, NULL FROM shelf s
-    WHERE s.dropped_on IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM drops d WHERE d.book_id = s.book_id AND d.dropped_on = s.dropped_on)`);
-}
+    SELECT s.book_id, NULL, s.demo, NULL FROM shelf s
+    WHERE s.status = 'dropped'
+      AND NOT EXISTS (SELECT 1 FROM drops d WHERE d.book_id = s.book_id)`);
 
-// Materializa abandonos legados (status = 'dropped' sem evento em `drops`) com `dropped_on = NULL` e `created_at = NULL`.
-db.exec(`INSERT INTO drops (book_id, dropped_on, demo, created_at)
-  SELECT s.book_id, NULL, s.demo, NULL FROM shelf s
-  WHERE s.status = 'dropped'
-    AND NOT EXISTS (SELECT 1 FROM drops d WHERE d.book_id = s.book_id)`);
+  migrateEmCasaOwnership();
+  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+}
 
 export function getSetting(key, fallback = null) {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
@@ -231,18 +269,6 @@ export function setSetting(key, value) {
   } else {
     db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
       .run(key, String(value));
-  }
-}
-
-export function transaction(fn) {
-  db.exec('BEGIN');
-  try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
   }
 }
 
@@ -270,5 +296,3 @@ export function migrateEmCasaOwnership({ force = false } = {}) {
     return updated;
   });
 }
-
-migrateEmCasaOwnership();

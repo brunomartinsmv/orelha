@@ -20,6 +20,13 @@ export function importHomeCatalogue(catalogue) {
   }
   const result = transaction(() => {
     const existing = db.prepare('SELECT id, title, authors FROM books').all();
+    const existingByKey = new Map();
+    for (const b of existing) {
+      let authors = [];
+      try { authors = JSON.parse(b.authors || '[]'); } catch { authors = []; }
+      const key = `${norm(b.title)}|${norm(authors[0] || '')}`;
+      if (!existingByKey.has(key)) existingByKey.set(key, b);
+    }
     const createList = (title, description) => {
       const found = db.prepare('SELECT id FROM lists WHERE title = ? AND description = ? AND demo = 0').get(title, description);
       return found?.id ?? Number(db.prepare('INSERT INTO lists (title, description) VALUES (?, ?)').run(title, description).lastInsertRowid);
@@ -28,27 +35,37 @@ export function importHomeCatalogue(catalogue) {
     const filed = createList('Fichados', 'Livros marcados como fichados na planilha.');
     const imported = [];
     for (const [position, item] of catalogue.books.entries()) {
-      const found = existing.find((b) => norm(b.title) === norm(item.title) && norm(JSON.parse(b.authors)[0] || '') === norm(item.authors[0]));
+      const found = existingByKey.get(`${norm(item.title)}|${norm(item.authors[0])}`);
       const id = found?.id || `c_${createHash('sha256').update(`${norm(item.title)}|${item.authors.map(norm).join('|')}`).digest('hex').slice(0, 16)}`;
       const shelf = db.prepare('SELECT * FROM shelf WHERE book_id = ?').get(id);
-      const personal = shelf && !shelf.demo;
-      db.prepare(`INSERT INTO books (id, title, title_is_pt, authors, subjects, source, user_edited)
-        VALUES (?, ?, 1, ?, ?, 'catalogue', 1)
-        ON CONFLICT(id) DO UPDATE SET title = excluded.title, authors = excluded.authors,
-          subjects = excluded.subjects, title_is_pt = 1, source = 'catalogue', user_edited = 1`)
-        .run(id, item.title, JSON.stringify(item.authors), JSON.stringify([item.genre]));
+      const hasPersonalLog = !!db.prepare('SELECT 1 FROM logs WHERE book_id = ? AND demo = 0 LIMIT 1').get(id);
+      const hasPersonalLoan = !!db.prepare('SELECT 1 FROM loans WHERE book_id = ? AND demo = 0 LIMIT 1').get(id);
+      const personal = (shelf && !shelf.demo) || hasPersonalLog || hasPersonalLoan;
+      if (personal) {
+        db.prepare(`INSERT INTO books (id, title, title_is_pt, authors, subjects, source, user_edited)
+          VALUES (?, ?, 1, ?, ?, 'catalogue', 1)
+          ON CONFLICT(id) DO NOTHING`)
+          .run(id, item.title, JSON.stringify(item.authors), JSON.stringify([item.genre]));
+      } else {
+        db.prepare(`INSERT INTO books (id, title, title_is_pt, authors, subjects, source, user_edited)
+          VALUES (?, ?, 1, ?, ?, 'catalogue', 1)
+          ON CONFLICT(id) DO UPDATE SET title = excluded.title, authors = excluded.authors,
+            subjects = excluded.subjects, title_is_pt = 1, source = 'catalogue', user_edited = 1`)
+          .run(id, item.title, JSON.stringify(item.authors), JSON.stringify([item.genre]));
+      }
       if (!personal) {
         db.prepare(`INSERT INTO shelf (book_id, status, owned_formats, demo) VALUES (?, ?, '["physical"]', 0)
           ON CONFLICT(book_id) DO UPDATE SET status = excluded.status, owned_formats = '["physical"]', demo = 0,
             liked = 0, current_page = NULL, started_on = NULL`).run(id, item.read ? 'read' : 'want');
+      } else if (!shelf) {
+        db.prepare(`INSERT INTO shelf (book_id, status, owned_formats, demo) VALUES (?, ?, '["physical"]', 0)`)
+          .run(id, hasPersonalLog ? 'read' : (item.read ? 'read' : 'want'));
       } else {
         let owned = [];
         try { owned = JSON.parse(shelf.owned_formats || '[]'); } catch { owned = []; }
         if (!Array.isArray(owned)) owned = [];
-        if (!owned.includes('physical')) {
-          owned.unshift('physical');
-          db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(owned), id);
-        }
+        if (!owned.includes('physical')) owned.unshift('physical');
+        db.prepare('UPDATE shelf SET owned_formats = ?, demo = 0 WHERE book_id = ?').run(JSON.stringify(owned), id);
       }
       db.prepare('INSERT INTO list_items (list_id, book_id, position) VALUES (?, ?, ?) ON CONFLICT DO NOTHING').run(atHome, id, position);
       if (item.filed) db.prepare('INSERT INTO list_items (list_id, book_id, position) VALUES (?, ?, ?) ON CONFLICT DO NOTHING').run(filed, id, position);
