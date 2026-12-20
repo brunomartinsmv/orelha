@@ -1,5 +1,5 @@
 import { html, useEffect, useState } from '/vendor/htm-preact.js';
-import { MONTHS_SHORT, monthName, num, onColor, plural, useBookTone, useFetch } from '../lib.js';
+import { invalidate, MONTHS_SHORT, monthName, num, onColor, plural, useBookTone, useFetch } from '../lib.js';
 import { Cover, ErrorBox, PageHeader, Stars } from '../ui.js';
 import { GoalLine } from '../sheets.js';
 
@@ -26,9 +26,9 @@ function summarizeTitles(books, limit = 4) {
 }
 
 // Barras de uma série só. Tocar ou passar o mouse mostra o valor na linha acima do gráfico.
-function BarChart({ title, items, hint, right, yAxis = false }) {
+function BarChart({ title, items, hint, right, yAxis = false, resetKey = null }) {
   const [active, setActive] = useState(null);
-  useEffect(() => setActive(null), [title, items.length]);
+  useEffect(() => setActive(null), [title, items.length, resetKey]);
   const activeIndex = active !== null && active < items.length ? active : null;
   const rawMax = Math.max(0, ...items.map((i) => i.value));
   const scale = yAxis ? yScale(rawMax) : { max: Math.max(1, rawMax), ticks: [] };
@@ -84,6 +84,31 @@ const pileHeight = (pages) => {
   return cm >= 100 ? `${(cm / 100).toFixed(2).replace('.', ',')} m` : `${Math.round(cm)} cm`;
 };
 
+function StatLedger({ pages, averageRating, averageDays }) {
+  return html`<div class="stat-ledger">
+    <div><b>${num(pages)}</b><span>páginas</span></div>
+    <div><b>${averageRating ? averageRating.toFixed(1).replace('.', ',') : '–'}</b><span>nota média</span></div>
+    <div><b>${averageDays ? Math.round(averageDays) : '–'}</b><span>dias por livro</span></div>
+  </div>`;
+}
+
+function PileStage({ stack, pages }) {
+  if (!stack?.length) return null;
+  const maxPages = Math.max(1, ...stack.map((b) => b.pages));
+  return html`<div class="pile-stage">
+    <div class="pile">${[...stack].reverse().map((b) => html`<${PileBook} key=${b.id} book=${b} maxPages=${maxPages} />`)}</div>
+    <div class="pile-plank" aria-hidden="true"></div>
+    <p class="pile-caption">Empilhado, dá cerca de ${pileHeight(pages)} de papel.</p>
+  </div>`;
+}
+
+function ExtremesList({ longest, shortest }) {
+  return html`${[['O mais longo', longest], ['O mais curto', shortest]].map(([label, b]) => html`<a key=${label} class="extreme" href=${`/livro/${encodeURIComponent(b.id)}`}>
+    <${Cover} book=${b} />
+    <span><small>${label}, ${num(b.pages)} páginas</small>${b.title}</span>
+  </a>`)}`;
+}
+
 function StatExtras({ rereads, dropped }) {
   if (!rereads && !dropped) return null;
   return html`<div class="stat-extras">
@@ -137,7 +162,6 @@ function FormatBreakdown({ formats, totalBooks }) {
 }
 
 function YearRecap({ data, onBack }) {
-  const maxPages = Math.max(1, ...data.stack.map((b) => b.pages));
   const bestMonth = data.months.reduce((best, m, i) => {
     if (!m.books) return best;
     if (!best || m.books > best.books || (m.books === best.books && m.pages > best.pages)) {
@@ -182,19 +206,11 @@ function YearRecap({ data, onBack }) {
         <p class="recap-kicker">Seu ano em livros</p>
         <h2 class="recap-title">${data.year}</h2>
         <p class="big-label">${plural(data.books, 'livro terminado', 'livros terminados')}</p>
-        <div class="stat-ledger">
-          <div><b>${num(data.pages)}</b><span>páginas</span></div>
-          <div><b>${data.average_rating ? data.average_rating.toFixed(1).replace('.', ',') : '–'}</b><span>nota média</span></div>
-          <div><b>${data.average_days ? Math.round(data.average_days) : '–'}</b><span>dias por livro</span></div>
-        </div>
+        <${StatLedger} pages=${data.pages} averageRating=${data.average_rating} averageDays=${data.average_days} />
         <${StatExtras} rereads=${data.rereads} dropped=${data.dropped} />
       </div>
 
-      ${data.stack.length > 0 && html`<div class="pile-stage">
-        <div class="pile">${[...data.stack].reverse().map((b) => html`<${PileBook} key=${b.id} book=${b} maxPages=${maxPages} />`)}</div>
-        <div class="pile-plank" aria-hidden="true"></div>
-        <p class="pile-caption">Empilhado, dá cerca de ${pileHeight(data.pages)} de papel.</p>
-      </div>`}
+      <${PileStage} stack=${data.stack} pages=${data.pages} />
     </section>
 
     ${data.top.length > 0 && html`<section class="recap-section">
@@ -222,10 +238,7 @@ function YearRecap({ data, onBack }) {
         </div>`)}
       </div>`}
       ${hasExtremes && html`<div class="recap-extremes">
-        ${[['O mais longo', data.longest], ['O mais curto', data.shortest]].map(([label, b]) => html`<a key=${label} class="extreme" href=${`/livro/${encodeURIComponent(b.id)}`}>
-          <${Cover} book=${b} />
-          <span><small>${label}, ${num(b.pages)} páginas</small>${b.title}</span>
-        </a>`)}
+        <${ExtremesList} longest=${data.longest} shortest=${data.shortest} />
       </div>`}
     </section>`}
 
@@ -260,8 +273,13 @@ export function StatsView({ search }) {
   }, [searchKey]);
 
   const { data, error } = useFetch(`/stats?year=${year}`);
-  if (error && !data) return html`<main class="page"><${ErrorBox} error=${error} /></main>`;
-  if (!data) return html`<main class="page"><div class="skel" style="height:200px;margin-top:40px"></div></main>`;
+  if (error && !data) {
+    return html`<main class="page">
+      <${PageHeader} title="Números" back=${true} />
+      <div style="margin-top:16px"><${ErrorBox} error=${error} onRetry=${invalidate} /></div>
+    </main>`;
+  }
+  if (!data) return html`<main class="page"><${PageHeader} title="Números" back=${true} /><div class="skel" style="height:200px;margin-top:20px"></div></main>`;
 
   const allTime = data.year === 'all';
   const canRecap = !allTime && data.books > 0;
@@ -307,15 +325,14 @@ export function StatsView({ search }) {
     detail: `${String((i + 1) / 2).replace('.', ',')} estrelas: ${plural(count, 'livro', 'livros')}`,
   }));
   const maxAuthor = Math.max(1, ...data.authors.map((a) => a.books));
-  const maxPages = Math.max(1, ...data.stack.map((b) => b.pages));
 
   return html`<main class="page">
     <${PageHeader} title="Números" back=${true} right=${canRecap && html`<button type="button" class=${`btn small ${inRecap ? '' : 'recap-btn'}`} onClick=${() => updateView(data.year, !inRecap)}>
       ${inRecap ? 'Ver números' : 'Retrospectiva'}
     </button>`} />
     <div class="chips" style="margin-top:12px" role="group" aria-label="Período">
-      ${chips.map((y) => html`<button key=${y} class=${`chip ${data.year === y ? 'on' : ''}`} onClick=${() => selectYear(y)}>${y}</button>`)}
-      <button class=${`chip ${allTime ? 'on' : ''}`} onClick=${() => selectYear('all')}>Sempre</button>
+      ${chips.map((y) => html`<button key=${y} type="button" class=${`chip ${data.year === y ? 'on' : ''}`} aria-pressed=${data.year === y} onClick=${() => selectYear(y)}>${y}</button>`)}
+      <button type="button" class=${`chip ${allTime ? 'on' : ''}`} aria-pressed=${allTime} onClick=${() => selectYear('all')}>Sempre</button>
     </div>
 
     ${data.books === 0
@@ -332,25 +349,17 @@ export function StatsView({ search }) {
             <div>
               <div class="big-stat">${num(data.books)}</div>
               <p class="big-label">${data.books === 1 ? 'livro terminado' : 'livros terminados'}${allTime ? '' : ` em ${data.year}`}</p>
-              <div class="stat-ledger">
-                <div><b>${num(data.pages)}</b><span>páginas</span></div>
-                <div><b>${data.average_rating ? data.average_rating.toFixed(1).replace('.', ',') : '–'}</b><span>nota média</span></div>
-                <div><b>${data.average_days ? Math.round(data.average_days) : '–'}</b><span>dias por livro</span></div>
-              </div>
+              <${StatLedger} pages=${data.pages} averageRating=${data.average_rating} averageDays=${data.average_days} />
               <${StatExtras} rereads=${data.rereads} dropped=${data.dropped} />
               ${data.year === data.goal.year && html`<div style="margin-top:16px"><${GoalLine} goal=${data.goal} /></div>`}
             </div>
 
-            ${data.stack.length > 0 && html`<div class="pile-stage">
-              <div class="pile">${[...data.stack].reverse().map((b) => html`<${PileBook} key=${b.id} book=${b} maxPages=${maxPages} />`)}</div>
-              <div class="pile-plank" aria-hidden="true"></div>
-              <p class="pile-caption">Empilhado, dá cerca de ${pileHeight(data.pages)} de papel.</p>
-            </div>`}
+            <${PileStage} stack=${data.stack} pages=${data.pages} />
           </section>
 
           <div class="stats-cols">
-            <${BarChart} title=${timelineTitle} items=${timeline} hint="Toque numa barra para ver o valor." right=${timelineToggle} yAxis=${true} />
-            ${hasRatings && html`<${BarChart} title="Como você dá nota" items=${ratingItems} hint="Da meia estrela às cinco." />`}
+            <${BarChart} title=${timelineTitle} items=${timeline} hint="Toque numa barra para ver o valor." right=${timelineToggle} yAxis=${true} resetKey=${`${data.year}:${activeMetric}`} />
+            ${hasRatings && html`<${BarChart} title="Como você dá nota" items=${ratingItems} hint="Da meia estrela às cinco." resetKey=${data.year} />`}
 
             ${data.genres.length > 0 && html`<${GenreList} key=${data.year} genres=${data.genres} />`}
             ${data.formats.length > 0 && html`<${FormatBreakdown} formats=${data.formats} totalBooks=${data.books} />`}
@@ -364,7 +373,7 @@ export function StatsView({ search }) {
               </div>`)}
             </div>`}
 
-            ${data.decades.length > 1 && html`<${BarChart} title="De que décadas vêm" hint="Ano da primeira publicação."
+            ${data.decades.length > 1 && html`<${BarChart} title="De que décadas vêm" hint="Ano da primeira publicação." resetKey=${data.year}
               items=${data.decades.map((d, i) => ({
                 label: data.decades.length <= 8 || i % 2 === 0 ? String(d.decade) : '',
                 value: d.count,
@@ -374,10 +383,7 @@ export function StatsView({ search }) {
 
             ${data.longest && data.longest.id !== data.shortest?.id && html`<div>
               <h2 class="chart-title" style="margin-bottom:4px">Os extremos</h2>
-              ${[['O mais longo', data.longest], ['O mais curto', data.shortest]].map(([label, b]) => html`<a key=${label} class="extreme" href=${`/livro/${encodeURIComponent(b.id)}`}>
-                <${Cover} book=${b} />
-                <span><small>${label}, ${num(b.pages)} páginas</small>${b.title}</span>
-              </a>`)}
+              <${ExtremesList} longest=${data.longest} shortest=${data.shortest} />
             </div>`}
           </div>
         `}

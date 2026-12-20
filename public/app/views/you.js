@@ -1,5 +1,5 @@
 import { html, useState } from '/vendor/htm-preact.js';
-import { act, api, num, useFetch } from '../lib.js';
+import { act, api, invalidate, num, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, PageHeader, ThemeToggle } from '../ui.js';
 import { BookPickerSheet } from '../sheets.js';
 import { DemoNotice } from './home.js';
@@ -24,7 +24,7 @@ function Favorites({ slots }) {
 
 export function YouView() {
   const { data, error } = useFetch('/profile');
-  if (error && !data) return html`<main class="page"><${ErrorBox} error=${error} /></main>`;
+  if (error && !data) return html`<main class="page"><${ErrorBox} error=${error} onRetry=${invalidate} /></main>`;
   if (!data) return html`<main class="page"><div class="skel" style="height:60px;margin-top:20px"></div></main>`;
   const { counts } = data;
   const year = new Date().getFullYear();
@@ -60,7 +60,7 @@ export function QuotesView() {
   const { data, error } = useFetch('/quotes');
   return html`<main class="page">
     <${PageHeader} title="Trechos" back=${true} />
-    ${error && !data && html`<${ErrorBox} error=${error} />`}
+    ${error && !data && html`<${ErrorBox} error=${error} onRetry=${invalidate} />`}
     ${data && !data.length && html`<div class="empty" style="margin-top:18px">
       <h3>Nada sublinhado ainda</h3>
       <p>Na página de qualquer livro, toque em “Guardar trecho”.</p>

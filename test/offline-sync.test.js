@@ -1115,3 +1115,50 @@ test('refinamentos de projeção de diário, batching síncrono e DELETE já apa
   assert.equal(engine.getState().pendingCount, 0);
   assert.deepEqual(events.slice(0, 3), ['confirmed', 'notify:0', 'microtask']);
 });
+
+test('conflito 409 em um livro isola apenas aquela entidade e drena outro livro contra o servidor real', async () => {
+  const bookA = await createBook('Livro Conflito Isolado A', { pages: 300 });
+  const bookB = await createBook('Livro Livre B', { pages: 200 });
+  await apiJson('PUT', `/books/${bookA.id}/shelf`, { status: 'reading', on_day: '2026-11-20' });
+  await apiJson('POST', `/books/${bookA.id}/progress`, { page: 20, on_day: '2026-11-20' });
+  const staleA = (await apiJson('GET', `/books/${bookA.id}`)).json.book;
+
+  // Outro aparelho avança o Livro A para a página 60.
+  await apiJson('POST', `/books/${bookA.id}/progress`, { page: 60, on_day: '2026-11-21' });
+
+  const store = createMemoryStore();
+  let offline = true;
+  const live = makeLiveTransport();
+  const engine = createSyncEngine({
+    store,
+    transport: async (req) => {
+      if (offline) throw new Error('offline');
+      return live(req);
+    },
+  });
+  await engine.init();
+
+  await engine.enqueue({
+    kind: 'progress',
+    book: staleA,
+    payload: { page: 35, on_day: '2026-11-22' },
+    expected: { status: 'reading', current_page: 20 },
+    waitMs: 0,
+  });
+  await engine.enqueue({
+    kind: 'progress',
+    book: bookB,
+    payload: { page: 45, on_day: '2026-11-22' },
+    expected: { status: null, current_page: null },
+    waitMs: 0,
+  });
+
+  offline = false;
+  await engine.flush({ reason: 'online' });
+
+  const state = engine.getState();
+  assert.equal(state.pendingCount, 1);
+  assert.equal(state.blockedItem?.book_id, bookA.id);
+  assert.equal((await apiJson('GET', `/books/${bookA.id}`)).json.book.current_page, 60);
+  assert.equal((await apiJson('GET', `/books/${bookB.id}`)).json.book.current_page, 45);
+});

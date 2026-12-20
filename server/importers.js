@@ -5,18 +5,38 @@ import { join } from 'node:path';
 import { COVERS_DIR, db, transaction } from './db.js';
 import { HttpError, OWNED_FORMATS, parseOwnedFormats } from './library.js';
 import * as ol from './openlibrary.js';
+import {
+  authorsMatch,
+  cleanIsbn,
+  foldText,
+  isbnCanonicalKey,
+  safeOlWorkKey,
+  sameTitle as sameTitleShared,
+  titleKey,
+  titlePrefixKey as titlePrefixShared,
+} from './text.js';
 
 function detectDelimiter(input) {
-  let commas = 0, semis = 0, quoted = false;
+  let commas = 0, semis = 0, quoted = false, atStart = true;
   for (let i = 0; i < input.length; i++) {
     const c = input[i];
     if (quoted) {
       if (c === '"' && input[i + 1] === '"') i++;
       else if (c === '"') quoted = false;
-    } else if (c === '"') quoted = true;
-    else if (c === ',') commas++;
-    else if (c === ';') semis++;
-    else if (c === '\n' || c === '\r') break;
+    } else if (c === '"' && atStart) {
+      quoted = true;
+      atStart = false;
+    } else if (c === ',') {
+      commas++;
+      atStart = true;
+    } else if (c === ';') {
+      semis++;
+      atStart = true;
+    } else if (c === '\n' || c === '\r') {
+      break;
+    } else {
+      atStart = false;
+    }
   }
   return semis > commas ? ';' : ',';
 }
@@ -32,10 +52,16 @@ export function parseCsv(text) {
       if (c === '"' && input[i + 1] === '"') { cell += '"'; i++; }
       else if (c === '"') quoted = false;
       else cell += c;
-    } else if (c === '"') quoted = true;
-    else if (c === sep) { row.push(cell); cell = ''; }
-    else if (c === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
-    else if (c !== '\r') cell += c;
+    } else if (c === '"' && cell === '') {
+      quoted = true;
+    } else if (c === sep) {
+      row.push(cell); cell = '';
+    } else if (c === '\r' || c === '\n') {
+      if (c === '\r' && input[i + 1] === '\n') i++;
+      row.push(cell); rows.push(row); row = []; cell = '';
+    } else {
+      cell += c;
+    }
   }
   if (quoted) throw new HttpError(400, 'CSV malformado: aspas sem fechamento.');
   if (cell || row.length) { row.push(cell); rows.push(row); }
@@ -46,28 +72,7 @@ export function parseCsv(text) {
     .map((r) => Object.fromEntries(header.map((h, i) => [h.trim(), r[i] ?? ''])));
 }
 
-// Remove apenas diacríticos combinantes sobre letras latinas (para cabeçalhos, status e formatos).
-const norm = (s) => String(s || '')
-  .normalize('NFD')
-  .replace(/(\p{Script=Latin})[\u0300-\u036f]+/gu, '$1')
-  .normalize('NFC')
-  .toLowerCase()
-  .replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ')
-  .trim();
-
-// Chave de identidade para títulos/autores: unifica NFC/NFD/misto preservando acentos e marcas
-// que distinguem palavras (ex.: Vovó vs Vovô, パン vs バン).
-const titleKey = (s) => String(s || '')
-  .normalize('NFC')
-  .toLowerCase()
-  .replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ')
-  .trim();
-
-// Goodreads exporta ISBN como ="9781234567890".
-const cleanIsbn = (v) => {
-  const s = String(v || '').replace(/[^\dXx]/g, '').toUpperCase();
-  return /^(97[89]\d{10}|\d{9}[\dX])$/.test(s) ? s : null;
-};
+const norm = foldText;
 
 function validIsoDate(y, m, d) {
   if (m < 1 || m > 12 || d < 1 || d > 31) return null;
@@ -94,10 +99,27 @@ function safeTimestamp(v) {
   return s;
 }
 
-// O StoryGraph põe só o intervalo em "Dates Read": "2024/01/02-2024/01/30".
-function dateRange(v) {
-  const [start, end] = (v || '').split('-').length > 1 && /\//.test(v) ? v.split('-') : [null, v];
-  return { start: normalizeDate(start), end: normalizeDate(end) };
+const DATE_TOKEN_RE = /(\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})/g;
+
+// Parseia um intervalo de datas do StoryGraph (tanto "2024/01/02-2024/01/30" quanto ISO "2024-01-02 - 2024-01-30").
+function parseSingleDateRange(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { start: null, end: null };
+  const tokens = [...s.matchAll(DATE_TOKEN_RE)].map((m) => normalizeDate(m[1])).filter(Boolean);
+  if (tokens.length >= 2) return { start: tokens[0], end: tokens[1] };
+  if (tokens.length === 1) {
+    // "2024/01/02-" indica leitura iniciada sem término; "-2024/01/30" ou data única indica término.
+    return /[-–]\s*$/.test(s) ? { start: tokens[0], end: null } : { start: null, end: tokens[0] };
+  }
+  return { start: null, end: null };
+}
+
+// O StoryGraph separa múltiplas releituras por vírgula em "Dates Read".
+function parseDateRanges(v) {
+  return String(v || '')
+    .split(',')
+    .map(parseSingleDateRange)
+    .filter((r) => r.start || r.end);
 }
 
 function parseRating(v) {
@@ -246,9 +268,37 @@ function fromGoodreadsOrSkoob(r) {
 
 function fromStoryGraph(r) {
   const shelf = parseShelfInfo(r['Read Status']);
-  const dates = dateRange(r['Dates Read']);
+  const ranges = parseDateRanges(r['Dates Read']);
+  const lastDate = normalizeDate(r['Last Date Read']);
   const review = unescapeCsvCell(r.Review);
   const readCount = Number(r['Read Count']) || 0;
+  const rating = parseRating(r['Star Rating']);
+  const format = parseFormat(r.Format);
+
+  let logs = null;
+  let startedOn = null;
+  let finishedOn = lastDate;
+  if (ranges.length > 1) {
+    logs = ranges.map((rg, idx) => {
+      const isLast = idx === ranges.length - 1;
+      return {
+        started_on: rg.start,
+        finished_on: rg.end || (isLast ? lastDate : null),
+        rating: isLast ? rating : null,
+        review: isLast ? (review || null) : null,
+        spoilers: 0,
+        reread: idx > 0 ? 1 : 0,
+        format,
+      };
+    });
+    const last = logs.at(-1);
+    startedOn = last.started_on;
+    finishedOn = last.finished_on;
+  } else if (ranges.length === 1) {
+    startedOn = ranges[0].start;
+    finishedOn = lastDate || ranges[0].end;
+  }
+
   return {
     title: unescapeCsvCell(r.Title),
     authors: (r.Authors || '').split(',').map((a) => unescapeCsvCell(a)).filter(Boolean),
@@ -257,14 +307,15 @@ function fromStoryGraph(r) {
     year: null,
     status: shelf.status,
     // O StoryGraph aceita quartos de estrela; arredonda para a meia estrela mais próxima.
-    rating: parseRating(r['Star Rating']),
-    finished_on: normalizeDate(r['Last Date Read']) || dates.end,
-    started_on: dates.start,
+    rating,
+    finished_on: finishedOn,
+    started_on: startedOn,
     review: review || null,
     spoilers: 0,
-    reread: readCount > 1 ? 1 : 0,
+    reread: readCount > 1 || ranges.length > 1 ? 1 : 0,
     liked: 0,
-    format: parseFormat(r.Format),
+    format,
+    logs,
   };
 }
 
@@ -313,26 +364,15 @@ function detectFormat(rows) {
   throw new HttpError(400, 'Não reconheci este arquivo. Use JSON/CSV do Orelha ou CSV do Skoob, Goodreads ou StoryGraph.');
 }
 
-// Evita fundir volumes distintos como "Coleção: Volume I" e "Coleção: Volume II",
-// mas casa "Duna" com "Duna: Livro 1" quando apenas um dos dois tem subtítulo.
-function sameTitle(a, b) {
-  const na = titleKey(a);
-  const nb = titleKey(b);
-  if (!na || !nb) return false;
-  if (na === nb) return true;
-  const pa = titleKey(String(a).split(/[:(]/)[0]);
-  const pb = titleKey(String(b).split(/[:(]/)[0]);
-  if (!pa || pa !== pb) return false;
-  return na === pa || nb === pb;
-}
-
-const titlePrefixKey = (title) => titleKey(String(title || '').split(/[:(]/)[0]) || titleKey(title);
+const sameTitle = (a, b) => sameTitleShared(a, b, { preserveAccents: true });
+const titlePrefixKey = (title) => titlePrefixShared(title, { preserveAccents: true });
 
 function createBookIndex() {
   const byIsbn = new Map();
   const byPrefix = new Map();
   const add = (row) => {
-    if (row.isbn && !byIsbn.has(row.isbn)) byIsbn.set(row.isbn, row);
+    const isbnKey = isbnCanonicalKey(row.isbn);
+    if (isbnKey && !byIsbn.has(isbnKey)) byIsbn.set(isbnKey, row);
     const key = titlePrefixKey(row.title);
     if (!key) return;
     const list = byPrefix.get(key) || [];
@@ -341,14 +381,16 @@ function createBookIndex() {
   };
   for (const row of db.prepare('SELECT id, title, authors, isbn FROM books').all()) add(row);
   const find = (item) => {
-    if (item.isbn && byIsbn.has(item.isbn)) return byIsbn.get(item.isbn).id;
+    const itemIsbnKey = isbnCanonicalKey(item.isbn);
+    if (itemIsbnKey && byIsbn.has(itemIsbnKey)) return byIsbn.get(itemIsbnKey).id;
     const key = titlePrefixKey(item.title);
     if (!key) return null;
     const author = titleKey(item.authors?.[0] || '');
     const candidates = byPrefix.get(key) || [];
     return candidates.find((c) => {
-      if (item.isbn && c.isbn && item.isbn !== c.isbn) return false;
-      const firstAuthor = titleKey((Array.isArray(c.authors) ? c.authors : JSON.parse(c.authors || '[]'))[0] || '');
+      const cIsbnKey = isbnCanonicalKey(c.isbn);
+      if (itemIsbnKey && cIsbnKey && itemIsbnKey !== cIsbnKey) return false;
+      const firstAuthor = titleKey((Array.isArray(c.authors) ? c.authors : parseJsonArray(c.authors))[0] || '');
       return sameTitle(c.title, item.title) && firstAuthor === author;
     })?.id ?? null;
   };
@@ -392,7 +434,8 @@ export function importCsv(text) {
       const finishedOn = item.finished_on;
       const startedOn = item.started_on && (!finishedOn || item.started_on <= finishedOn) ? item.started_on : null;
       const hasLog = Boolean(
-        item.status === 'read' || finishedOn || item.rating || review
+        (item.logs && item.logs.length)
+        || item.status === 'read' || finishedOn || item.rating || review
         || (name === 'Orelha (CSV)' && (item.reread || item.format)),
       );
       const effectiveStatus = item.status || (hasLog ? 'read' : null);
@@ -438,58 +481,91 @@ export function importCsv(text) {
           ? ((!hasLog && startedOn) || new Date().toLocaleDateString('en-CA'))
           : null;
         db.prepare(`UPDATE shelf SET
-            status = COALESCE(status, ?),
+            status = CASE
+              WHEN ? = 'read' AND (status IS NULL OR status IN ('want', 'reading')) THEN 'read'
+              ELSE COALESCE(status, ?)
+            END,
             liked = MAX(liked, ?),
-            started_on = CASE WHEN COALESCE(status, ?) = 'reading' THEN COALESCE(started_on, ?) ELSE started_on END
+            started_on = CASE
+              WHEN ? = 'read' AND status IN ('want', 'reading') THEN NULL
+              WHEN COALESCE(status, ?) = 'reading' THEN COALESCE(started_on, ?)
+              ELSE started_on
+            END,
+            current_page = CASE
+              WHEN ? = 'read' AND status = 'reading' THEN NULL
+              ELSE current_page
+            END
           WHERE book_id = ?`)
-          .run(effectiveStatus, item.liked ? 1 : 0, effectiveStatus, shelfStartedOn, bookId);
-        if (effectiveStatus === 'dropped' && !db.prepare('SELECT 1 FROM drops WHERE book_id = ? LIMIT 1').get(bookId)) {
-          db.prepare('INSERT INTO drops (book_id, dropped_on, created_at) VALUES (?, NULL, NULL)').run(bookId);
+          .run(effectiveStatus, effectiveStatus, item.liked ? 1 : 0, effectiveStatus, effectiveStatus, shelfStartedOn, effectiveStatus, bookId);
+        if (effectiveStatus === 'dropped') {
+          const curStatus = db.prepare('SELECT status FROM shelf WHERE book_id = ?').get(bookId)?.status;
+          if (curStatus !== 'read' && !db.prepare('SELECT 1 FROM drops WHERE book_id = ? LIMIT 1').get(bookId)) {
+            db.prepare('INSERT INTO drops (book_id, dropped_on, created_at) VALUES (?, NULL, NULL)').run(bookId);
+          }
         }
       }
       if (hasLog) {
-        const incoming = {
-          finished_on: finishedOn,
-          started_on: startedOn,
-          rating: item.rating,
-          review,
-          reread: item.reread ? 1 : 0,
-          format: item.format ?? null,
-        };
-        const legacyKey = createHash('sha1').update(`${norm(title)}|${norm(authors[0] || '')}|${finishedOn || ''}`).digest('hex');
-        // Leituras sem data incluem traços que distinguem ocorrências vindas de arquivos diferentes
-        // (sem incluir a nota, para preservar edições de estrelas feitas no Orelha).
-        const baseKey = finishedOn
-          ? legacyKey
-          : createHash('sha1').update(`${legacyKey}|${startedOn || ''}|${incoming.reread}|${incoming.format || ''}|${norm(review || '')}`).digest('hex');
-        // Conta ocorrências por livro para que a presença de outra edição no CSV não altere a chave.
-        const occKey = `${bookId}|${baseKey}`;
-        const occ = (keyOccurrences.get(occKey) || 0) + 1;
-        keyOccurrences.set(occKey, occ);
-        const importKey = occ === 1 ? baseKey : createHash('sha1').update(`${baseKey}#${occ}`).digest('hex');
-        // Chave estável por edição: usada quando outra edição já ocupa importKey na tabela logs.
-        const scopedKey = createHash('sha1').update(`${bookId}|${importKey}`).digest('hex');
+        const logEntries = item.logs?.length
+          ? item.logs.map((entry) => {
+              const eFin = entry.finished_on;
+              const eStart = entry.started_on && (!eFin || entry.started_on <= eFin) ? entry.started_on : null;
+              const eRev = entry.review ? entry.review.trim().slice(0, 20_000) : null;
+              return {
+                finished_on: eFin,
+                started_on: eStart,
+                rating: entry.rating ?? null,
+                review: eRev,
+                spoilers: entry.spoilers ? 1 : 0,
+                reread: entry.reread ? 1 : 0,
+                format: entry.format ?? null,
+              };
+            })
+          : [{
+              finished_on: finishedOn,
+              started_on: startedOn,
+              rating: item.rating,
+              review,
+              spoilers: item.spoilers ? 1 : 0,
+              reread: item.reread ? 1 : 0,
+              format: item.format ?? null,
+            }];
 
-        const candidates = preexistingLogsByBook.get(bookId) || [];
-        const match = candidates.find((c) => !usedLogIds.has(c.id) && (c.import_key === importKey || c.import_key === scopedKey))
-          || (occ === 1 && !finishedOn
-            ? candidates.find((c) => !usedLogIds.has(c.id) && c.import_key === legacyKey && Boolean(c.reread) === Boolean(incoming.reread))
-            : null)
-          || candidates.find((c) => !usedLogIds.has(c.id) && sameLogContent(c, incoming));
-        if (match) {
-          usedLogIds.add(match.id);
-        } else {
-          const keyTaken = (k) => !!db.prepare('SELECT 1 FROM logs WHERE import_key = ?').get(k);
-          const safeKey = !keyTaken(importKey) ? importKey : !keyTaken(scopedKey) ? scopedKey : null;
-          db.prepare(`INSERT INTO logs (book_id, finished_on, started_on, rating, review, spoilers, reread, format, import_key)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-            .run(bookId, incoming.finished_on, incoming.started_on, incoming.rating, incoming.review, item.spoilers ? 1 : 0, incoming.reread, incoming.format, safeKey);
-          result.logs_added++;
+        for (const incoming of logEntries) {
+          const legacyKey = createHash('sha1').update(`${norm(title)}|${norm(authors[0] || '')}|${incoming.finished_on || ''}`).digest('hex');
+          // Leituras sem data incluem traços que distinguem ocorrências vindas de arquivos diferentes
+          // (sem incluir a nota, para preservar edições de estrelas feitas no Orelha).
+          const baseKey = incoming.finished_on
+            ? legacyKey
+            : createHash('sha1').update(`${legacyKey}|${incoming.started_on || ''}|${incoming.reread}|${incoming.format || ''}|${norm(incoming.review || '')}`).digest('hex');
+          // Conta ocorrências por livro para que a presença de outra edição no CSV não altere a chave.
+          const occKey = `${bookId}|${baseKey}`;
+          const occ = (keyOccurrences.get(occKey) || 0) + 1;
+          keyOccurrences.set(occKey, occ);
+          const importKey = occ === 1 ? baseKey : createHash('sha1').update(`${baseKey}#${occ}`).digest('hex');
+          // Chave estável por edição: usada quando outra edição já ocupa importKey na tabela logs.
+          const scopedKey = createHash('sha1').update(`${bookId}|${importKey}`).digest('hex');
+
+          const candidates = preexistingLogsByBook.get(bookId) || [];
+          const match = candidates.find((c) => !usedLogIds.has(c.id) && (c.import_key === importKey || c.import_key === scopedKey))
+            || (occ === 1 && !incoming.finished_on
+              ? candidates.find((c) => !usedLogIds.has(c.id) && c.import_key === legacyKey && Boolean(c.reread) === Boolean(incoming.reread))
+              : null)
+            || candidates.find((c) => !usedLogIds.has(c.id) && sameLogContent(c, incoming));
+          if (match) {
+            usedLogIds.add(match.id);
+          } else {
+            const keyTaken = (k) => !!db.prepare('SELECT 1 FROM logs WHERE import_key = ?').get(k);
+            const safeKey = !keyTaken(importKey) ? importKey : !keyTaken(scopedKey) ? scopedKey : null;
+            db.prepare(`INSERT INTO logs (book_id, finished_on, started_on, rating, review, spoilers, reread, format, import_key)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+              .run(bookId, incoming.finished_on, incoming.started_on, incoming.rating, incoming.review, incoming.spoilers, incoming.reread, incoming.format, safeKey);
+            result.logs_added++;
+          }
         }
       }
     }
   });
-  enrichImported();
+  enrichImported().catch((err) => console.warn(`Enriquecimento falhou: ${err.message}`));
   return result;
 }
 
@@ -537,6 +613,21 @@ function listKey(v) {
   return null;
 }
 
+function groupBy(rows, keyFn) {
+  const map = new Map();
+  for (const row of rows) {
+    const k = keyFn(row);
+    if (k === null || k === undefined || k === '') continue;
+    let list = map.get(k);
+    if (!list) {
+      list = [];
+      map.set(k, list);
+    }
+    list.push(row);
+  }
+  return map;
+}
+
 export function importOrelhaJson(data) {
   if (!data || typeof data !== 'object' || data.app !== 'orelha' || !Array.isArray(data.books)) {
     throw new HttpError(400, 'Este JSON não parece ser um backup do Orelha.');
@@ -553,28 +644,34 @@ export function importOrelhaJson(data) {
   let needsEnrich = false;
 
   transaction(() => {
-    // Snapshots do banco antes da importação: garante que registros distintos no mesmo backup
-    // nunca colidam entre si, enquanto uma segunda importação do mesmo backup é 100% idempotente.
+    // Snapshots indexados do banco antes da importação: garante O(N) em vez de O(N*M)
+    // e preserva idempotência na reimportação do mesmo backup.
     const preexistingBooks = db.prepare('SELECT * FROM books').all();
     const preexistingBooksById = new Map(preexistingBooks.map((b) => [b.id, b]));
     const preexistingBooksByOl = new Map(preexistingBooks.filter((b) => b.ol_key).map((b) => [b.ol_key, b]));
-    const preexistingBooksByIsbn = new Map(preexistingBooks.filter((b) => b.isbn).map((b) => [b.isbn, b]));
+    const preexistingBooksMeta = preexistingBooks.map((b) => ({
+      row: b,
+      isbnKey: isbnCanonicalKey(b.isbn),
+      prefixKey: titlePrefixKey(b.title),
+      firstAuthor: titleKey(parseJsonArray(b.authors)[0] || ''),
+    }));
+    const preexistingBooksByIsbn = groupBy(preexistingBooksMeta, (m) => m.isbnKey);
+    const preexistingBooksByPrefix = groupBy(preexistingBooksMeta, (m) => m.prefixKey);
+
     const backupIds = new Set(data.books.map((b) => safeBookId(b?.id)).filter(Boolean));
-    const backupOlKeys = new Set(
-      data.books.map((b) => (typeof b?.ol_key === 'string' && b.ol_key.trim() ? b.ol_key.trim().slice(0, 40) : null)).filter(Boolean),
-    );
+    const backupOlKeys = new Set(data.books.map((b) => safeOlWorkKey(b?.ol_key)).filter(Boolean));
     const usedTargetBookIds = new Set();
     const bookIdMap = new Map();
 
-    const preexistingLogs = db.prepare('SELECT * FROM logs').all();
+    const preexistingLogsByBook = groupBy(db.prepare('SELECT * FROM logs').all(), (r) => r.book_id);
     const usedLogIds = new Set();
-    const preexistingLoans = db.prepare('SELECT * FROM loans').all();
+    const preexistingLoansByBook = groupBy(db.prepare('SELECT * FROM loans').all(), (r) => r.book_id);
     const usedLoanIds = new Set();
-    const preexistingDrops = db.prepare('SELECT * FROM drops').all();
+    const preexistingDropsByBook = groupBy(db.prepare('SELECT * FROM drops').all(), (r) => r.book_id);
     const usedDropIds = new Set();
-    const preexistingProgress = db.prepare('SELECT * FROM progress').all();
+    const preexistingProgressByBook = groupBy(db.prepare('SELECT * FROM progress').all(), (r) => r.book_id);
     const usedProgressIds = new Set();
-    const preexistingQuotes = db.prepare('SELECT * FROM quotes').all();
+    const preexistingQuotesByBook = groupBy(db.prepare('SELECT * FROM quotes').all(), (r) => r.book_id);
     const usedQuoteIds = new Set();
     const preexistingLists = db.prepare('SELECT * FROM lists').all();
     const usedListIds = new Set();
@@ -588,7 +685,8 @@ export function importOrelhaJson(data) {
       const authors = parseJsonArray(raw.authors, { maxItem: 120 });
       const subjects = parseJsonArray(raw.subjects, { maxItem: 60, maxLen: 24 });
       const isbn = cleanIsbn(raw.isbn);
-      const olKey = typeof raw.ol_key === 'string' && raw.ol_key.trim() ? raw.ol_key.trim().slice(0, 40) : null;
+      const isbnKey = isbnCanonicalKey(isbn);
+      const olKey = safeOlWorkKey(raw.ol_key);
       const oldId = safeBookId(raw.id);
       const subtitle = raw.subtitle ? String(raw.subtitle).trim().slice(0, 300) : null;
       const originalTitle = raw.original_title ? String(raw.original_title).trim().slice(0, 300) : null;
@@ -613,14 +711,18 @@ export function importOrelhaJson(data) {
       };
       if (oldId) existing = takeIfFree(preexistingBooksById.get(oldId), { allowReservedId: true, allowReservedOl: true });
       if (!existing && olKey) existing = takeIfFree(preexistingBooksByOl.get(olKey), { allowReservedOl: true });
-      if (!existing && isbn) existing = takeIfFree(preexistingBooksByIsbn.get(isbn));
+      if (!existing && isbnKey) {
+        const isbnCandidates = preexistingBooksByIsbn.get(isbnKey) || [];
+        existing = isbnCandidates.find((m) => takeIfFree(m.row))?.row || null;
+      }
       if (!existing) {
         const firstAuthor = titleKey(authors[0] || '');
-        existing = preexistingBooks.find((c) => {
-          if (!takeIfFree(c)) return false;
-          if (isbn && c.isbn && isbn !== c.isbn) return false;
-          return sameTitle(c.title, title) && titleKey(JSON.parse(c.authors || '[]')[0] || '') === firstAuthor;
-        }) || null;
+        const prefixCandidates = preexistingBooksByPrefix.get(titlePrefixKey(title)) || [];
+        existing = prefixCandidates.find((m) => {
+          if (!takeIfFree(m.row)) return false;
+          if (isbnKey && m.isbnKey && isbnKey !== m.isbnKey) return false;
+          return sameTitle(m.row.title, title) && m.firstAuthor === firstAuthor;
+        })?.row || null;
       }
 
       if (existing) {
@@ -745,8 +847,9 @@ export function importOrelhaJson(data) {
       const demo = l.demo ? 1 : 0;
       const createdAt = safeTimestamp(l.created_at);
 
-      const match = preexistingLogs.find((c) => {
-        if (usedLogIds.has(c.id) || c.book_id !== bookId) return false;
+      const bookLogs = preexistingLogsByBook.get(bookId) || [];
+      const match = bookLogs.find((c) => {
+        if (usedLogIds.has(c.id)) return false;
         if (importKey && c.import_key === importKey) return true;
         return (c.finished_on ?? null) === finishedOn
           && (c.started_on ?? null) === startedOn
@@ -793,10 +896,11 @@ export function importOrelhaJson(data) {
     }
 
     // Passo 1: reserva primeiro todas as correspondências exatas por (book_id, dropped_on, created_at).
-    const sameDropKey = (item) => (c) => !usedDropIds.has(c.id) && c.book_id === item.bookId && (c.dropped_on ?? null) === item.droppedOn;
+    const sameDropKey = (item) => (c) => !usedDropIds.has(c.id) && (c.dropped_on ?? null) === item.droppedOn;
     for (const item of incomingDrops) {
       if (!item.createdAt) continue;
-      const exact = preexistingDrops.find((c) => sameDropKey(item)(c) && c.created_at === item.createdAt);
+      const bookDrops = preexistingDropsByBook.get(item.bookId) || [];
+      const exact = bookDrops.find((c) => sameDropKey(item)(c) && c.created_at === item.createdAt);
       if (exact) {
         usedDropIds.add(exact.id);
         item.matched = true;
@@ -806,7 +910,8 @@ export function importOrelhaJson(data) {
     // conciliá-los antes evita que uma entrada sem horário consuma esse candidato único.
     for (const item of incomingDrops) {
       if (item.matched || item.droppedOn === null || !item.createdAt) continue;
-      const match = preexistingDrops.find((c) => sameDropKey(item)(c) && !c.created_at);
+      const bookDrops = preexistingDropsByBook.get(item.bookId) || [];
+      const match = bookDrops.find((c) => sameDropKey(item)(c) && !c.created_at);
       if (match) {
         usedDropIds.add(match.id);
         db.prepare('UPDATE drops SET created_at = ? WHERE id = ?').run(item.createdAt, match.id);
@@ -817,8 +922,9 @@ export function importOrelhaJson(data) {
     // Passo 3: concilia as entradas restantes (sem horário ou legadas sem data) nas linhas livres, ou insere novas.
     for (const item of incomingDrops) {
       if (item.matched) continue;
+      const bookDrops = preexistingDropsByBook.get(item.bookId) || [];
       const match = item.droppedOn === null || !item.createdAt
-        ? preexistingDrops.find(sameDropKey(item))
+        ? bookDrops.find(sameDropKey(item))
         : null;
       if (match) {
         usedDropIds.add(match.id);
@@ -838,7 +944,8 @@ export function importOrelhaJson(data) {
       const onDay = normalizeDate(p?.on_day);
       if (!bookId || page === null || !onDay) { result.skipped++; continue; }
       const demo = p.demo ? 1 : 0;
-      const match = preexistingProgress.find((c) => !usedProgressIds.has(c.id) && c.book_id === bookId && c.page === page && c.on_day === onDay);
+      const bookProgress = preexistingProgressByBook.get(bookId) || [];
+      const match = bookProgress.find((c) => !usedProgressIds.has(c.id) && c.page === page && c.on_day === onDay);
       if (match) {
         usedProgressIds.add(match.id);
       } else {
@@ -853,7 +960,8 @@ export function importOrelhaJson(data) {
       if (!bookId || !text) { result.skipped++; continue; }
       const demo = q.demo ? 1 : 0;
       const createdAt = safeTimestamp(q.created_at);
-      const match = preexistingQuotes.find((c) => !usedQuoteIds.has(c.id) && c.book_id === bookId && c.text === text && (c.page ?? null) === page);
+      const bookQuotes = preexistingQuotesByBook.get(bookId) || [];
+      const match = bookQuotes.find((c) => !usedQuoteIds.has(c.id) && c.text === text && (c.page ?? null) === page);
       if (match) {
         usedQuoteIds.add(match.id);
       } else {
@@ -1100,8 +1208,8 @@ export function importOrelhaJson(data) {
 
     // Passo 1: reserva correspondências exatas antes do casamento por identidade.
     for (const item of incomingLoans) {
-      const exact = preexistingLoans.find((c) => !usedLoanIds.has(c.id)
-        && c.book_id === item.bookId
+      const bookLoans = preexistingLoansByBook.get(item.bookId) || [];
+      const exact = bookLoans.find((c) => !usedLoanIds.has(c.id)
         && c.borrower === item.borrower
         && c.lent_on === item.lentOn
         && (c.returned_on ?? null) === item.returnedOn
@@ -1116,8 +1224,8 @@ export function importOrelhaJson(data) {
     // Passo 2: casa pela identidade do empréstimo (evita reativar ou duplicar registro já devolvido/editado localmente).
     for (const item of incomingLoans) {
       if (item.matched) continue;
-      const sameLoan = preexistingLoans.find((c) => !usedLoanIds.has(c.id)
-        && c.book_id === item.bookId
+      const bookLoans = preexistingLoansByBook.get(item.bookId) || [];
+      const sameLoan = bookLoans.find((c) => !usedLoanIds.has(c.id)
         && c.borrower === item.borrower
         && c.lent_on === item.lentOn
         && (!item.createdAt || c.created_at === item.createdAt));
@@ -1150,7 +1258,7 @@ export function importOrelhaJson(data) {
     }
   });
 
-  if (needsEnrich) enrichImported();
+  if (needsEnrich) enrichImported().catch((err) => console.warn(`Enriquecimento falhou: ${err.message}`));
   return result;
 }
 
@@ -1174,14 +1282,34 @@ let enriching = false;
 
 export function catalogueCover(book, docs) {
   const title = norm(book.title);
-  const authors = JSON.parse(book.authors).map((a) => norm(a).split(' ').at(-1));
+  const authors = parseJsonArray(book.authors).map((a) => norm(a).split(' ').at(-1));
   return docs.find((d) => d.cover_id && norm(d.title) === title &&
     d.authors.some((a) => authors.some((surname) => surname.length >= 4 && norm(a).split(' ').includes(surname))));
 }
 
-export async function enrichImported() {
+function matchImportedDoc(book, authors, docs) {
+  const bookIsbnKey = isbnCanonicalKey(book.isbn);
+  if (bookIsbnKey) {
+    // Busca por ISBN: prioriza resultado com ol_key cujo ISBN bate; se só veio BrasilAPI (ol_key null), aproveita.
+    const olHit = docs.find((d) => d.ol_key && (!d.isbn || isbnCanonicalKey(d.isbn) === bookIsbnKey));
+    if (olHit) return olHit;
+    const brHit = docs.find((d) => d.source === 'brasilapi' && (!d.isbn || isbnCanonicalKey(d.isbn) === bookIsbnKey));
+    if (brHit) return brHit;
+    return null;
+  }
+  return docs.find((d) => {
+    if (!d.ol_key) return false;
+    const titleMatches = sameTitleShared(d.title, book.title)
+      || (d.original_title && sameTitleShared(d.original_title, book.title));
+    if (!titleMatches) return false;
+    return authorsMatch(d.authors, authors);
+  }) || null;
+}
+
+export async function enrichImported({ delayMs = 1200 } = {}) {
   if (enriching || process.env.ORELHA_NO_ENRICH) return;
   enriching = true;
+  const pause = () => (delayMs > 0 ? new Promise((r) => setTimeout(r, delayMs)) : Promise.resolve());
   try {
     for (;;) {
       const book = db.prepare(`SELECT * FROM books WHERE details_at IS NULL AND (
@@ -1189,38 +1317,56 @@ export async function enrichImported() {
         (source = 'catalogue' AND cover_id IS NULL AND cover_file IS NULL AND cover_isbn IS NULL)
       ) LIMIT 1`).get();
       if (!book) break;
-      const authors = JSON.parse(book.authors);
-      const query = book.isbn || `${book.title.split(/[:(]/)[0]} ${authors[0] || ''}`;
       try {
-        const docs = await ol.searchBooks(query);
+        const authors = parseJsonArray(book.authors);
+        const query = book.isbn || `${book.title.split(/[:(]/)[0]} ${authors[0] || ''}`.trim();
+        const docs = query ? await ol.searchBooks(query) : [];
         if (book.source === 'catalogue') {
           const doc = catalogueCover(book, docs);
           db.prepare(`UPDATE books SET cover_id = ?, details_at = datetime('now') WHERE id = ?
             AND cover_file IS NULL AND cover_id IS NULL`).run(doc?.cover_id ?? null, book.id);
-          await new Promise((r) => setTimeout(r, 1200));
+          await pause();
           continue;
         }
-        // Só o melhor resultado: se outra linha já é dona dessa obra, não vale pegar o 2º, que seria outro livro.
-        const best = docs.find((d) => d.ol_key);
-        const doc = best && !db.prepare('SELECT 1 FROM books WHERE ol_key = ?').get(best.ol_key) ? best : null;
-        // Condiciona no SQL a user_edited = 0 para não sobrescrever edições feitas pelo leitor.
+        const candidate = matchImportedDoc(book, authors, docs);
+        const olKeyFree = candidate?.ol_key
+          ? !db.prepare('SELECT 1 FROM books WHERE ol_key = ?').get(candidate.ol_key)
+          : false;
+        const doc = candidate && (!candidate.ol_key || olKeyFree) ? candidate : null;
+        const nowIso = new Date().toISOString();
+        const nextOlKey = doc?.ol_key ?? null;
+        // Condiciona no SQL a user_edited = 0: não sobrescreve ol_key nem metadados de livros editados,
+        // mas ainda preenche cover_id ausente via COALESCE(cover_id, ?).
         db.prepare(`UPDATE books SET
-            ol_key = ?,
+            ol_key = CASE WHEN user_edited = 0 THEN ? ELSE ol_key END,
             cover_id = COALESCE(cover_id, ?),
+            cover_isbn = COALESCE(cover_isbn, ?),
             pages = CASE WHEN user_edited = 0 THEN COALESCE(pages, ?) ELSE pages END,
             year = CASE WHEN user_edited = 0 THEN COALESCE(year, ?) ELSE year END,
             isbn = CASE WHEN user_edited = 0 THEN COALESCE(isbn, ?) ELSE isbn END,
+            description = CASE WHEN user_edited = 0 THEN COALESCE(description, ?) ELSE description END,
             subjects = CASE WHEN user_edited = 0 AND subjects = '[]' THEN ? ELSE subjects END,
-            details_at = ?
+            details_at = CASE WHEN user_edited = 0 AND ? IS NOT NULL THEN NULL ELSE ? END
           WHERE id = ?`)
-          .run(doc?.ol_key ?? null, doc?.cover_id ?? null, doc?.pages ?? null, doc?.year ?? null, doc?.isbn ?? null,
-            JSON.stringify(doc?.subjects ?? []), doc ? null : new Date().toISOString(), book.id);
+          .run(
+            nextOlKey,
+            doc?.cover_id ?? null,
+            doc?.cover_isbn ?? null,
+            doc?.pages ?? null,
+            doc?.year ?? null,
+            doc?.isbn ?? null,
+            doc?.description ?? null,
+            JSON.stringify(doc?.subjects ?? []),
+            nextOlKey,
+            nowIso,
+            book.id,
+          );
       } catch (err) {
         // Sem rede: tenta de novo na próxima importação ou reinício.
         console.warn(`Enriquecimento pausado: ${err.message}`);
         break;
       }
-      await new Promise((r) => setTimeout(r, 1200));
+      await pause();
     }
   } finally {
     enriching = false;

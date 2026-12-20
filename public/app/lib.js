@@ -8,18 +8,28 @@ import {
   createMemoryStore,
   createStorageLock,
   createSyncEngine,
+  isProjectedPath,
   loanAffectedPaths,
 } from './sync.js';
 
 // ---------- API ----------
 
-const listeners = { invalidate: new Set(), patch: new Set(), route: new Set(), toast: new Set(), offline: new Set(), theme: new Set() };
+const listeners = { invalidate: new Set(), patch: new Set(), route: new Set(), toast: new Set(), offline: new Set(), theme: new Set(), storageFallback: new Set() };
 const emit = (name, value) => listeners[name].forEach((fn) => fn(value));
 const subscribe = (name, fn) => { listeners[name].add(fn); return () => listeners[name].delete(fn); };
 
 export let isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
 function setOffline(value) {
   if (value !== isOffline) { isOffline = value; emit('offline', value); }
+}
+
+export let isMemoryFallback = false;
+export const onStorageFallback = (fn) => subscribe('storageFallback', fn);
+function markStorageFallback() {
+  if (isMemoryFallback) return;
+  isMemoryFallback = true;
+  emit('storageFallback', true);
+  toast('Armazenamento offline indisponível; alterações pendentes ficam só nesta aba até sincronizar.', 'err');
 }
 
 async function apiDetailed(path, { method = 'GET', body, raw, signal } = {}) {
@@ -46,6 +56,9 @@ async function apiDetailed(path, { method = 'GET', body, raw, signal } = {}) {
   setOffline(fromCache);
   const data = await res.json().catch(() => null);
   if (!res.ok) throw new Error(data?.error || 'Algo deu errado.');
+  if (method !== 'GET' && method !== 'HEAD') {
+    invalidateDataCacheForMutation(path).catch(() => {});
+  }
   return { data, fromCache };
 }
 
@@ -68,13 +81,45 @@ const PING_KEY = 'orelha.sync.ping';
 const BACKOFF_MS = [5_000, 10_000, 20_000, 30_000, 60_000];
 let backoffStep = 0;
 let retryTimer = null;
+let otherTabTimer = null;
 let syncChannel = null;
 let syncInitialized = false;
+const activeFetchCounts = new Map();
 
-function makeStore() {
-  if (typeof indexedDB !== 'undefined') return createIndexedDbStore('orelha-offline');
-  return createMemoryStore();
+function createResilientStore() {
+  let usingMemory = typeof indexedDB === 'undefined';
+  let backend = usingMemory ? createMemoryStore() : createIndexedDbStore('orelha-offline');
+
+  async function fallbackToMemory(seedItems = []) {
+    if (!usingMemory) {
+      usingMemory = true;
+      backend = createMemoryStore(seedItems);
+      markStorageFallback();
+    }
+    return backend;
+  }
+
+  async function run(op, seedFn) {
+    try {
+      return await op(backend);
+    } catch (err) {
+      if (usingMemory) throw err;
+      const seed = seedFn ? seedFn() : [];
+      const mem = await fallbackToMemory(seed);
+      return op(mem);
+    }
+  }
+
+  return {
+    getAll: () => run((s) => s.getAll(), () => []),
+    add: (item) => run((s) => s.add(item), () => sync?.getState?.().items || []),
+    put: (item) => run((s) => s.put(item), () => sync?.getState?.().items || []),
+    delete: (seq) => run((s) => s.delete(seq), () => sync?.getState?.().items || []),
+    fallbackToMemory,
+  };
 }
+
+const syncStore = createResilientStore();
 
 async function browserTransport({ method, path, body }) {
   const res = await fetch(`/api${path}`, {
@@ -111,12 +156,76 @@ function broadcastSync() {
   try { localStorage.setItem(PING_KEY, `${tabId}:${Date.now()}`); } catch { /* modo privado */ }
 }
 
+async function clearOfflineDataCache() {
+  memory.clear();
+  if (typeof caches === 'undefined') return;
+  try {
+    const dataKeys = (await caches.keys()).filter((k) => k.endsWith('-data'));
+    await Promise.all(dataKeys.map((k) => caches.delete(k)));
+  } catch { /* limpeza em segundo plano */ }
+}
+
+async function invalidateDataCacheForMutation(path) {
+  if (!path) return;
+  const pathname = path.split('?')[0];
+  if (pathname === '/import' || pathname === '/demo/clear') {
+    await clearOfflineDataCache();
+    broadcastSync();
+    return;
+  }
+  memory.demoteAll();
+  const basePaths = ['/home', '/profile'];
+  let includeShelf = false;
+  let includeCollections = false;
+  let includeLists = false;
+  let includeBooks = false;
+  let includeDiaryOrStats = false;
+
+  const bookMatch = pathname.match(/^\/books\/([^/]+)(?:\/cover)?$/);
+  if (bookMatch || pathname === '/books') {
+    if (bookMatch) basePaths.push(`/books/${bookMatch[1]}`);
+    includeShelf = true;
+    includeCollections = true;
+    includeLists = true;
+    includeDiaryOrStats = true;
+  } else if (pathname.startsWith('/lists')) {
+    basePaths.push('/lists');
+    includeLists = true;
+    includeBooks = true;
+  } else if (pathname.startsWith('/collections')) {
+    basePaths.push('/collections');
+    includeCollections = true;
+    includeShelf = true;
+    includeBooks = true;
+  } else if (pathname === '/settings' || pathname.startsWith('/favorites/')) {
+    includeDiaryOrStats = true;
+  } else if (pathname.startsWith('/loans/')) {
+    includeShelf = true;
+    includeCollections = true;
+    includeBooks = true;
+  } else {
+    return;
+  }
+
+  await revalidateCachePaths(basePaths, {
+    includeCollections,
+    includeShelf,
+    includeLists,
+    includeBooks,
+    includeDiaryOrStats,
+    skipActive: true,
+  });
+}
+
 async function revalidateCachePaths(basePaths, {
   includeCollections = true,
   includeShelf = false,
   includeCalendar = false,
   includeDiaryOrStats = false,
+  includeLists = false,
+  includeBooks = false,
   updateMemory = false,
+  skipActive = false,
 } = {}) {
   if (!basePaths?.length || typeof caches === 'undefined') return;
   try {
@@ -129,9 +238,17 @@ async function revalidateCachePaths(basePaths, {
       for (const req of keys) {
         const url = new URL(req.url);
         const { pathname, search } = url;
-        if (includeCollections && /^\/api\/collections\/\d+$/.test(pathname)) paths.add(`${pathname.slice(4)}${search}`);
+        if (includeCollections && (pathname === '/api/collections' || /^\/api\/collections\/\d+$/.test(pathname))) {
+          paths.add(`${pathname.slice(4)}${search}`);
+        }
         if (includeShelf && pathname === '/api/shelf') paths.add(`${pathname.slice(4)}${search}`);
         if (includeCalendar && pathname === '/api/diary/calendar') paths.add(`${pathname.slice(4)}${search}`);
+        if (includeLists && (pathname === '/api/lists' || /^\/api\/lists\/\d+$/.test(pathname))) {
+          paths.add(`${pathname.slice(4)}${search}`);
+        }
+        if (includeBooks && /^\/api\/books\/[^/]+$/.test(pathname)) {
+          paths.add(`${pathname.slice(4)}${search}`);
+        }
         if (includeDiaryOrStats && (pathname === '/api/diary' || pathname === '/api/diary/calendar' || pathname === '/api/stats')) {
           paths.add(`${pathname.slice(4)}${search}`);
         }
@@ -139,11 +256,16 @@ async function revalidateCachePaths(basePaths, {
     }
     let patchedMemory = false;
     await Promise.all([...paths].map(async (path) => {
+      if (skipActive && !updateMemory && (activeFetchCounts.get(path) || 0) > 0) return;
       const reqUrl = `/api${path}`;
       const matched = await Promise.all(opened.map((cache) => cache.match(reqUrl)));
       const inMemory = updateMemory && memory.get(path) !== undefined;
       if (!matched.some(Boolean) && !inMemory) return;
       const res = await fetch(reqUrl, { signal: AbortSignal.timeout(10_000) }).catch(() => null);
+      if (res && (res.status === 404 || res.status === 410)) {
+        await Promise.all(opened.map((cache) => cache.delete(reqUrl).catch(() => {})));
+        return;
+      }
       if (inMemory && res?.ok && res.headers.get('X-Orelha-Offline') !== '1') {
         const json = await res.json().catch(() => null);
         if (json !== null) {
@@ -163,7 +285,9 @@ async function revalidateAffectedCaches(confirmedOps) {
   ));
   return revalidateCachePaths(confirmedOps.flatMap(affectedPathsForOp), {
     includeCollections: true,
+    includeShelf: true,
     includeDiaryOrStats: affectsDiaryOrStats,
+    skipActive: true,
   });
 }
 
@@ -179,7 +303,7 @@ export function refreshLoanCaches(bookId) {
 }
 
 const sync = createSyncEngine({
-  store: makeStore(),
+  store: syncStore,
   transport: browserTransport,
   lock: browserLock,
   broadcast: broadcastSync,
@@ -206,13 +330,13 @@ function clearRetryTimer() {
 
 function scheduleRetry(state = sync.getState()) {
   clearRetryTimer();
-  if (!state.pendingCount || state.blockedItem || state.syncing) return;
+  if (!state.runnableCount || state.syncing) return;
   if (document.visibilityState !== 'visible' || navigator.onLine === false) return;
   const delay = BACKOFF_MS[Math.min(backoffStep, BACKOFF_MS.length - 1)];
   retryTimer = setTimeout(() => {
     retryTimer = null;
     const current = sync.getState();
-    if (!current.pendingCount || current.blockedItem || document.visibilityState !== 'visible') return;
+    if (!current.runnableCount || document.visibilityState !== 'visible') return;
     backoffStep = Math.min(backoffStep + 1, BACKOFF_MS.length - 1);
     sync.flush({ reason: 'timer' }).catch(() => {});
   }, delay);
@@ -221,8 +345,12 @@ function scheduleRetry(state = sync.getState()) {
 // Outra aba mexeu na fila: rebaixa o cache em memória para não preferir cópia antiga
 // sobre o cache atualizado do Service Worker se o servidor cair antes desta aba revalidar.
 function refreshFromOtherTab() {
-  memory.demoteAll();
-  sync.reloadFromStore().catch(() => {}).finally(() => invalidate());
+  if (otherTabTimer) clearTimeout(otherTabTimer);
+  otherTabTimer = setTimeout(() => {
+    otherTabTimer = null;
+    memory.demoteAll();
+    sync.reloadFromStore().catch(() => {}).finally(() => invalidate());
+  }, 80);
 }
 
 export async function initSync() {
@@ -243,7 +371,7 @@ export async function initSync() {
   });
 
   sync.subscribe((state) => {
-    if (!state.pendingCount || state.blockedItem) {
+    if (!state.runnableCount) {
       backoffStep = 0;
       clearRetryTimer();
       return;
@@ -254,8 +382,9 @@ export async function initSync() {
   const resume = (reason) => {
     backoffStep = 0;
     clearRetryTimer();
+    if (reason === 'online') clearFailedToneMemo();
     const state = sync.getState();
-    if (state.pendingCount > 0 && !state.blockedItem) {
+    if (state.runnableCount > 0) {
       sync.flush({ reason }).catch(() => {});
     } else if (reason === 'online' || ((reason === 'focus' || reason === 'visible') && isOffline)) {
       invalidate();
@@ -277,9 +406,10 @@ export async function initSync() {
   try {
     state = await sync.init();
   } catch {
-    return sync.getState();
+    await syncStore.fallbackToMemory([]);
+    state = await sync.init().catch(() => sync.getState());
   }
-  if (state.pendingCount > 0 && !state.blockedItem) {
+  if (state.runnableCount > 0) {
     sync.flush({ reason: 'startup' }).catch(() => {});
   }
   return state;
@@ -296,9 +426,20 @@ export function useSyncState() {
 
 const fastWait = () => (navigator.onLine === false || isOffline ? 0 : 1200);
 
+async function safeEnqueue(opts) {
+  try {
+    return await sync.enqueue(opts);
+  } catch (err) {
+    return {
+      status: 'error',
+      error: { message: err?.message || 'Não foi possível salvar na fila local.' },
+    };
+  }
+}
+
 export function queueProgress(book, { page, on_day }) {
   backoffStep = 0;
-  return sync.enqueue({
+  return safeEnqueue({
     kind: 'progress',
     book,
     payload: { page, on_day },
@@ -309,7 +450,7 @@ export function queueProgress(book, { page, on_day }) {
 
 export function queueQuote(book, { text, page }) {
   backoffStep = 0;
-  return sync.enqueue({
+  return safeEnqueue({
     kind: 'quote',
     book,
     payload: { text, page },
@@ -320,7 +461,7 @@ export function queueQuote(book, { text, page }) {
 
 export function queueShelfStatus(book, status) {
   backoffStep = 0;
-  return sync.enqueue({
+  return safeEnqueue({
     kind: 'shelf',
     book,
     payload: { status, on_day: localDate() },
@@ -332,20 +473,28 @@ export function queueShelfStatus(book, status) {
 export function queueShelfUpdate(book, { status, owned_formats } = {}) {
   backoffStep = 0;
   const payload = { on_day: localDate() };
-  if (status !== undefined) payload.status = status;
-  if (owned_formats !== undefined) payload.owned_formats = owned_formats;
-  return sync.enqueue({
+  const expected = {};
+  if (status !== undefined) {
+    payload.status = status;
+    expected.status = book.status ?? null;
+    expected.current_page = book.current_page ?? null;
+  }
+  if (owned_formats !== undefined) {
+    payload.owned_formats = owned_formats;
+    expected.owned_formats = Array.isArray(book.owned_formats) ? [...book.owned_formats] : [];
+  }
+  return safeEnqueue({
     kind: 'shelf',
     book,
     payload,
-    expected: status !== undefined ? { status: book.status ?? null, current_page: book.current_page ?? null } : null,
+    expected: Object.keys(expected).length ? expected : null,
     waitMs: fastWait(),
   });
 }
 
 export function queueCreateLog(book, payload, { hadLog = false } = {}) {
   backoffStep = 0;
-  return sync.enqueue({
+  return safeEnqueue({
     kind: 'log',
     book,
     payload,
@@ -357,7 +506,7 @@ export function queueCreateLog(book, payload, { hadLog = false } = {}) {
 
 export function queueUpdateLog(book, log, payload, { isLatestRated, wasLatestRated, fallbackRating, otherLastFinished } = {}) {
   backoffStep = 0;
-  return sync.enqueue({
+  return safeEnqueue({
     kind: 'update_log',
     book,
     targetId: log.id,
@@ -385,7 +534,7 @@ export function queueUpdateLog(book, log, payload, { isLatestRated, wasLatestRat
 
 export function queueDeleteLog(book, log, { remainingLogs = null } = {}) {
   backoffStep = 0;
-  return sync.enqueue({
+  return safeEnqueue({
     kind: 'delete_log',
     book,
     targetId: log.id,
@@ -401,7 +550,7 @@ export function queueDeleteLog(book, log, { remainingLogs = null } = {}) {
 
 export function queueDeleteQuote(book, quote) {
   backoffStep = 0;
-  return sync.enqueue({
+  return safeEnqueue({
     kind: 'delete_quote',
     book,
     targetId: quote.id,
@@ -432,8 +581,26 @@ export function discardSyncItem(seq) {
   return sync.discardItem(seq);
 }
 
+const EMPTY_ITEMS = Object.freeze([]);
+
+function usePendingItems(enabled) {
+  const [items, setItems] = useState(() => (enabled ? sync.getState().items : EMPTY_ITEMS));
+  useEffect(() => {
+    if (!enabled) {
+      setItems(EMPTY_ITEMS);
+      return undefined;
+    }
+    setItems(sync.getState().items);
+    return sync.subscribe((state) => {
+      setItems((prev) => (prev === state.items ? prev : state.items));
+    });
+  }, [enabled]);
+  return items;
+}
+
 export function useFetch(path) {
-  const syncState = useSyncState();
+  const projected = isProjectedPath(path);
+  const pendingItems = usePendingItems(projected);
   const [state, setState] = useState(() => ({
     raw: path ? memory.get(path) : undefined,
     error: null,
@@ -450,21 +617,31 @@ export function useFetch(path) {
 
   useEffect(() => {
     if (!path) { setState({ raw: undefined, error: null, loading: false }); return undefined; }
+    activeFetchCounts.set(path, (activeFetchCounts.get(path) || 0) + 1);
     const controller = new AbortController();
     const cached = memory.get(path);
     setState((s) => ({ raw: cached ?? (version ? s.raw : undefined), error: null, loading: true }));
     apiDetailed(path, { signal: controller.signal })
       .then(({ data, fromCache }) => {
+        if (controller.signal.aborted) return;
         const saved = memory.receive(path, data, { fromCache });
         setState({ raw: saved, error: null, loading: false });
       })
-      .catch((error) => { if (error.name !== 'AbortError') setState((s) => ({ ...s, error, loading: false })); });
-    return () => controller.abort();
+      .catch((error) => {
+        if (controller.signal.aborted || error.name === 'AbortError') return;
+        setState((s) => ({ ...s, error, loading: false }));
+      });
+    return () => {
+      controller.abort();
+      const left = (activeFetchCounts.get(path) || 1) - 1;
+      if (left <= 0) activeFetchCounts.delete(path);
+      else activeFetchCounts.set(path, left);
+    };
   }, [path, version]);
 
   const data = useMemo(
-    () => (state.raw ? applyPendingToPath(path, state.raw, syncState.items) : state.raw),
-    [path, state.raw, syncState.items],
+    () => (projected && state.raw && pendingItems.length ? applyPendingToPath(path, state.raw, pendingItems) : state.raw),
+    [projected, path, state.raw, pendingItems],
   );
 
   return { data, error: state.error, loading: state.loading };
@@ -477,22 +654,39 @@ const scrollByPath = new Map();
 // Uma camada por cima da página (o livro aberto da estante) ganha uma entrada no histórico:
 // o gesto de voltar fecha a camada em vez de sair da página.
 let closeOverlay = null;
-let ownPop = false;
+let pendingBack = false;
+let deferredNav = null;
+let deferredOverlay = null;
 
 export function pushOverlay(onBack) {
+  if (pendingBack) {
+    deferredOverlay = onBack;
+    return;
+  }
   closeOverlay = onBack;
   history.pushState({ overlay: true }, '', location.href);
 }
 
 // Fechou pela interface: tira a entrada que a camada pôs no histórico.
 export function popOverlay() {
+  if (deferredOverlay) {
+    deferredOverlay = null;
+    return;
+  }
   if (!closeOverlay) return;
   closeOverlay = null;
-  ownPop = true;
-  history.back();
+  if (history.state?.overlay) {
+    pendingBack = true;
+    history.back();
+  }
 }
 
 export function navigate(path, { replace = false } = {}) {
+  if (pendingBack) {
+    deferredOverlay = null;
+    deferredNav = { path, replace };
+    return;
+  }
   // Saindo da camada para outra página: a nova página toma o lugar da entrada da camada.
   if (closeOverlay) { closeOverlay = null; replace = true; }
   scrollByPath.set(location.pathname + location.search, window.scrollY);
@@ -504,7 +698,19 @@ export function navigate(path, { replace = false } = {}) {
 export function initRouter() {
   history.scrollRestoration = 'manual';
   window.addEventListener('popstate', () => {
-    if (ownPop) { ownPop = false; return; }
+    if (pendingBack) {
+      pendingBack = false;
+      if (deferredNav) {
+        const nav = deferredNav;
+        deferredNav = null;
+        navigate(nav.path, { replace: nav.replace });
+      } else if (deferredOverlay) {
+        const onBack = deferredOverlay;
+        deferredOverlay = null;
+        pushOverlay(onBack);
+      }
+      return;
+    }
     if (closeOverlay) { const close = closeOverlay; closeOverlay = null; close(); return; }
     emit('route');
     const y = scrollByPath.get(location.pathname + location.search) || 0;
@@ -512,7 +718,7 @@ export function initRouter() {
     requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, y)));
   });
   document.addEventListener('click', (event) => {
-    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     const link = event.target.closest('a[href]');
     if (!link || link.target || link.hasAttribute('download')) return;
     const href = link.getAttribute('href');
@@ -565,14 +771,25 @@ export function localDate(offsetDays = 0) {
 }
 
 // Datas são strings AAAA-MM-DD; nada de new Date(str), que deslocaria um dia no fuso do Brasil.
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/;
+
 export function parseDate(iso) {
-  const [y, m, d] = iso.split('-').map(Number);
-  return { y, m: m - 1, d, weekday: WEEKDAYS[new Date(y, m - 1, d).getDay()] };
+  if (typeof iso !== 'string') return null;
+  const match = iso.trim().match(ISO_DATE_RE);
+  if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(y, m - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
+  return { y, m: m - 1, d, weekday: WEEKDAYS[dt.getDay()] };
 }
 
 export function formatDate(iso) {
-  if (!iso) return 'sem data';
-  const { y, m, d } = parseDate(iso);
+  const parsed = parseDate(iso);
+  if (!parsed) return 'sem data';
+  const { y, m, d } = parsed;
   return `${d} de ${MONTHS_SHORT[m]}. de ${y}`;
 }
 
@@ -659,30 +876,49 @@ function dominantColor(img) {
 const colorMemo = new Map();
 const colorSubs = new Set();
 const queue = [];
+const queuedKeys = new Set();
 let running = 0;
+const coverKey = (book) => `${book.id}:${book.cover || ''}`;
+
+function clearFailedToneMemo() {
+  for (const [k, v] of colorMemo.entries()) {
+    if (v === null) colorMemo.delete(k);
+  }
+}
 
 function pump() {
   while (running < 3 && queue.length) {
-    const book = queue.shift();
+    const entry = queue.shift();
+    const { book, key } = entry;
+    queuedKeys.delete(key);
+    if (colorMemo.has(key)) continue;
     running++;
     const img = new Image();
     const done = () => { running--; pump(); };
     img.onload = () => {
       try {
         const color = dominantColor(img);
+        colorMemo.set(key, color || null);
         if (color) {
-          colorMemo.set(book.id, color);
-          colorSubs.forEach((fn) => fn(book.id));
-          fetch(`/api/books/${encodeURIComponent(book.id)}`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ color }),
-          }).catch(() => {});
+          colorSubs.forEach((fn) => fn(key));
+          if (!isOffline && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+            fetch(`/api/books/${encodeURIComponent(book.id)}`, {
+              method: 'PATCH',
+              signal: AbortSignal.timeout(8_000),
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ color }),
+            }).catch(() => {});
+          }
         }
-      } catch { /* canvas indisponível: fica a cor de reserva */ }
+      } catch {
+        colorMemo.set(key, null);
+      }
       done();
     };
-    img.onerror = done;
+    img.onerror = () => {
+      colorMemo.set(key, null);
+      done();
+    };
     img.src = book.cover;
   }
 }
@@ -690,18 +926,25 @@ function pump() {
 // Cor de um livro: a salva, a recém-extraída ou uma reserva estável enquanto a capa carrega.
 export function useBookTone(book) {
   const [, tick] = useState(0);
-  const known = book.color || colorMemo.get(book.id);
+  const key = coverKey(book);
+  const memoHas = colorMemo.has(key);
+  const memoColor = memoHas ? colorMemo.get(key) : null;
+  const known = book.color || memoColor;
   useEffect(() => {
-    if (known || !book.cover) return undefined;
-    const sub = (id) => { if (id === book.id) tick((n) => n + 1); };
+    if (book.color || memoHas || !book.cover) return undefined;
+    const sub = (k) => { if (k === key) tick((n) => n + 1); };
     colorSubs.add(sub);
-    if (!queue.some((b) => b.id === book.id)) { queue.push(book); pump(); }
+    if (!queuedKeys.has(key)) {
+      queuedKeys.add(key);
+      queue.push({ book, key });
+      pump();
+    }
     return () => colorSubs.delete(sub);
-  }, [book.id, known]);
+  }, [key, book.color, memoHas, book.cover]);
   return known || fallbackTone(book);
 }
 
-export const toneOf = (book) => book.color || colorMemo.get(book.id) || fallbackTone(book);
+export const toneOf = (book) => book.color || colorMemo.get(coverKey(book)) || fallbackTone(book);
 
 // ---------- Capas antecipadas ----------
 

@@ -1,5 +1,5 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, num, useBookTone, useFetch } from '../lib.js';
+import { act, api, authorLine, invalidate, num, useBookTone, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, ReadingEstimate, ThemeToggle } from '../ui.js';
 import { GoalLine, LogSheet, ProgressSheet } from '../sheets.js';
 
@@ -112,7 +112,7 @@ function NextReadCard() {
 // A página inicial cabe em uma tela: o livro aberto, um trecho e a meta. O resto mora nas abas.
 export function HomeView() {
   const { data, error } = useFetch('/home');
-  if (error && !data) return html`<main class="page"><${ErrorBox} error=${error} onRetry=${() => location.reload()} /></main>`;
+  if (error && !data) return html`<main class="page"><${ErrorBox} error=${error} onRetry=${invalidate} /></main>`;
   if (!data) return html`<main class="page"><div class="skel" style="height:140px;margin-top:40px"></div></main>`;
   const isEmpty = !data.has_books && !data.reading.length && !data.recent.length;
 

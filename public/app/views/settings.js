@@ -1,5 +1,5 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, onTheme, plural, savedTheme, setTheme, toast, useFetch } from '../lib.js';
+import { act, api, invalidate, onTheme, plural, savedTheme, setTheme, toast, useFetch } from '../lib.js';
 import { ErrorBox, PageHeader } from '../ui.js';
 
 export function SettingsView() {
@@ -9,6 +9,8 @@ export function SettingsView() {
   const [minutesPerPage, setMinutesPerPage] = useState('2');
   const [dailyMinutes, setDailyMinutes] = useState('30');
   const [importing, setImporting] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [savingPace, setSavingPace] = useState(false);
   const fileRef = useRef(null);
   const [theme, setThemeState] = useState(savedTheme);
   useEffect(() => onTheme(setThemeState), []);
@@ -27,21 +29,41 @@ export function SettingsView() {
     }
   }, [data?.reading_pace?.minutes_per_page, data?.reading_pace?.daily_minutes]);
 
-  if (error && !data) return html`<main class="page"><${ErrorBox} error=${error} /></main>`;
+  if (error && !data) {
+    return html`<main class="page">
+      <${PageHeader} title="Ajustes" back=${true} />
+      <div style="margin-top:16px"><${ErrorBox} error=${error} onRetry=${invalidate} /></div>
+    </main>`;
+  }
+  if (!data) {
+    return html`<main class="page">
+      <${PageHeader} title="Ajustes" back=${true} />
+      <div class="settings-list" aria-hidden="true">
+        <div class="skel" style="height:180px;margin-top:16px"></div>
+        <div class="skel" style="height:140px;margin-top:16px"></div>
+      </div>
+    </main>`;
+  }
 
-  const save = (e) => {
+  const save = async (e) => {
     e.preventDefault();
-    act(() => api('/settings', { method: 'PUT', body: { name, goal: goal === '' ? null : Number(goal) } }), 'Salvo.');
+    if (savingProfile) return;
+    setSavingProfile(true);
+    await act(() => api('/settings', { method: 'PUT', body: { name, goal: goal === '' ? null : Number(goal) } }), 'Salvo.');
+    setSavingProfile(false);
   };
-  const savePace = (e) => {
+  const savePace = async (e) => {
     e.preventDefault();
-    act(() => api('/settings', {
+    if (savingPace) return;
+    setSavingPace(true);
+    await act(() => api('/settings', {
       method: 'PUT',
       body: {
         minutes_per_page: minutesPerPage === '' ? null : Number(String(minutesPerPage).replace(',', '.')),
         daily_minutes: dailyMinutes === '' ? null : Number(dailyMinutes),
       },
     }), 'Ritmo de leitura salvo.');
+    setSavingPace(false);
   };
 
   const importFile = async (e) => {
@@ -83,7 +105,7 @@ export function SettingsView() {
         <label class="field"><span>Meta de livros em ${new Date().getFullYear()}</span>
           <input class="input" type="number" inputmode="numeric" min="1" max="1000" placeholder="Sem meta" value=${goal} onInput=${(e) => setGoal(e.target.value)} />
         </label>
-        <button class="btn primary" style="margin-top:14px">Salvar</button>
+        <button class="btn primary" style="margin-top:14px" disabled=${savingProfile}>${savingProfile ? 'Salvando…' : 'Salvar'}</button>
       </form>
 
       <form class="setting-block" onSubmit=${savePace}>
@@ -99,7 +121,7 @@ export function SettingsView() {
             <input class="input" type="number" inputmode="numeric" step="1" min="5" max="720" value=${dailyMinutes} onInput=${(e) => setDailyMinutes(e.target.value)} />
           </label>
         </div>
-        <button class="btn primary" style="margin-top:14px">Salvar ritmo</button>
+        <button class="btn primary" style="margin-top:14px" disabled=${savingPace}>${savingPace ? 'Salvando…' : 'Salvar ritmo'}</button>
       </form>
 
       <div class="setting-block">

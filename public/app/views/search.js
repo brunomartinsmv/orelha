@@ -15,6 +15,7 @@ function ManualSheet({ initialTitle, onClose }) {
   const toggleGenre = (id) => setGenres((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   const save = async (e) => {
     e.preventDefault();
+    if (saving || !form.title.trim()) return;
     const labelById = new Map((allGenres || []).map((g) => [g.id, g.label]));
     const subjects = [
       ...genres.map((id) => labelById.get(id)).filter(Boolean),
@@ -45,7 +46,7 @@ function ManualSheet({ initialTitle, onClose }) {
       <${GenrePicker} genres=${allGenres} selected=${genres} onToggle=${toggleGenre} other=${otherSubjects} onOther=${setOtherSubjects} />
       <p class="muted" style="font-size:13px;margin-top:12px;text-align:center">A capa você pode fotografar depois, na página do livro.</p>
       <div class="sticky-save">
-        <button class="btn primary block" disabled=${saving}>${saving ? 'Criando…' : 'Criar livro'}</button>
+        <button class="btn primary block" disabled=${saving || !form.title.trim()}>${saving ? 'Criando…' : 'Criar livro'}</button>
       </div>
     </form>
   <//>`;
@@ -74,6 +75,7 @@ function Result({ book, onAdd }) {
 
 export function SearchView({ search }) {
   const [q, setQ] = useState(search.get('q') || '');
+  const [retryCount, setRetryCount] = useState(0);
   const [state, setState] = useState({ results: null, loading: false, error: null, query: '' });
   const [manual, setManual] = useState(false);
   const [adding, setAdding] = useState(null);
@@ -96,7 +98,7 @@ export function SearchView({ search }) {
       }
     }, 320);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [q]);
+  }, [q, retryCount]);
 
   const handleSaved = (bookId, update) => {
     const colBooks = update?.collection?.books
@@ -133,21 +135,22 @@ export function SearchView({ search }) {
       </div>
     </div>
 
-    ${state.error && html`<${ErrorBox} error=${state.error} />`}
-    ${state.loading && !state.results && html`<p class="muted" style="padding:16px 0">Procurando nas estantes…</p>`}
+    ${state.error && html`<${ErrorBox} error=${state.error} onRetry=${() => setRetryCount((n) => n + 1)} />`}
+    ${state.loading && html`<p class="muted" role="status" style="padding:12px 0">Procurando nas estantes…</p>`}
     ${!q.trim() && html`<div class="empty" style="margin-top:12px;border:0;padding-top:40px">
       <h3>Qual é o livro?</h3>
       <p>Títulos em português aparecem com a edição brasileira quando existe. Procure também pelo ISBN do verso.</p>
+      <button type="button" class="btn" onClick=${() => setManual(true)}><${Icon.plus} /> Adicionar à mão</button>
     </div>`}
 
     ${state.results && state.results.map((book) => html`<${Result} key=${book.id} book=${book} onAdd=${setAdding} />`)}
 
-    ${state.results && !state.loading && html`<div class=${state.results.length ? '' : 'empty'} style=${state.results.length ? 'padding:20px 0;text-align:center' : 'margin-top:12px'}>
-      ${!state.results.length && html`<h3>Não achei “${state.query}”</h3><p>A Open Library não conhece todo livro brasileiro. Você pode cadastrar este.</p>`}
-      <button class="btn" onClick=${() => setManual(true)}><${Icon.plus} /> Adicionar à mão</button>
+    ${q.trim() && !state.loading && (state.error || state.results || q.trim().length < 2) && html`<div class=${state.results && !state.results.length ? 'empty' : ''} style=${state.results && !state.results.length ? 'margin-top:12px' : 'padding:20px 0;text-align:center'}>
+      ${state.results && !state.results.length && html`<h3>Não achei “${state.query}”</h3><p>A Open Library não conhece todo livro brasileiro. Você pode cadastrar este.</p>`}
+      <button type="button" class="btn" onClick=${() => setManual(true)}><${Icon.plus} /> Adicionar à mão</button>
     </div>`}
 
-    ${manual && html`<${ManualSheet} initialTitle=${state.query} onClose=${() => setManual(false)} />`}
+    ${manual && html`<${ManualSheet} initialTitle=${state.query || q.trim()} onClose=${() => setManual(false)} />`}
     ${adding && html`<${AddBookSheet} book=${adding} onClose=${() => setAdding(null)} onSaved=${(u) => handleSaved(adding.id, u)} />`}
   </main>`;
 }

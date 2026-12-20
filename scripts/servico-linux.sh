@@ -124,7 +124,7 @@ saude() {
 checar_dados() {
   [ -f "$UNIT_FILE" ] || return 0
   local antigo
-  antigo="$(sed -n 's/^WorkingDirectory=//p' "$UNIT_FILE" | head -n 1)"
+  antigo="$(sed -n 's/^WorkingDirectory=//p' "$UNIT_FILE" | head -n 1 | sed 's/^"//; s/"$//; s/%%/%/g; s/\\"/"/g; s/\\\\/\\/g')"
   [ -n "$antigo" ] && [ "$antigo" != "$PROJECT" ] || return 0
   if [ -f "$antigo/data/orelha.sqlite" ] && [ ! -f "$PROJECT/data/orelha.sqlite" ] && [ -z "${ORELHA_BANCO_NOVO:-}" ]; then
     falha "O serviço atual roda de $antigo, onde estão seus dados, e este clone não tem banco. Para atualizar aquela instalação: cd $antigo && scripts/servico-linux.sh atualizar. Para mudar de pasta, pare o serviço e copie $antigo/data para $PROJECT/data antes. Para começar do zero de propósito: ORELHA_BANCO_NOVO=1."
@@ -156,16 +156,31 @@ SystemCallFilter=~@privileged @resources
 SystemCallFilter=@chown
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX'
 
+# Escapa `%` (specifiers do systemd), barras invertidas e aspas para diretivas de unit file.
+sd_quote() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//%/%%}"
+  printf '"%s"' "$s"
+}
+
 escrever_units() {
   local dir="$1"
+  local node_q proj_q entry_q backup_q env_rclone_q
+  node_q="$(sd_quote "$NODE")"
+  proj_q="$(sd_quote "$PROJECT")"
+  entry_q="$(sd_quote "$PROJECT/server/index.js")"
+  backup_q="$(sd_quote "$PROJECT/scripts/backup.js")"
+  env_rclone_q="$(sd_quote "ORELHA_RCLONE=$RCLONE")"
   cat > "$dir/$UNIT" <<UNIT
 [Unit]
 Description=Orelha, diário de leitura
 After=network-online.target
 
 [Service]
-ExecStart="$NODE" "$PROJECT/server/index.js"
-WorkingDirectory=$PROJECT
+ExecStart=$node_q $entry_q
+WorkingDirectory=$proj_q
 Restart=always
 RestartSec=10
 $HARDENING
@@ -179,9 +194,9 @@ Description=Orelha, backup diário do banco
 
 [Service]
 Type=oneshot
-ExecStart="$NODE" "$PROJECT/scripts/backup.js"
-Environment="ORELHA_RCLONE=$RCLONE"
-WorkingDirectory=$PROJECT
+ExecStart=$node_q $backup_q
+Environment=$env_rclone_q
+WorkingDirectory=$proj_q
 Nice=10
 $HARDENING
 UNIT

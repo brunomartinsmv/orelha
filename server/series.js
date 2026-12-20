@@ -1,6 +1,16 @@
 // Descoberta e atualização de séries/coleções via Wikidata e Open Library, com cache em SQLite.
 import { createHash } from 'node:crypto';
 import { db } from './db.js';
+import {
+  OL_EDITION_RE,
+  OL_SERIES_RE,
+  OL_WORK_RE,
+  authorsMatch,
+  foldText,
+  isbnCanonicalKey,
+  sameTitle,
+  titlePrefixKey,
+} from './text.js';
 import { USER_AGENT } from './version.js';
 
 const HOUR = 3600_000;
@@ -9,53 +19,12 @@ const EDITION_TTL = 30 * 24 * HOUR;
 const MAX_SERIES_ITEMS = 100;
 
 const QID_RE = /^Q\d+$/;
-const OL_WORK_RE = /^OL\d+W$/;
-const OL_EDITION_RE = /^OL\d+M$/;
-const OL_SERIES_RE = /^OL\d+L$/;
+const inFlight = new Map();
 
-export const foldTitle = (text) => String(text || '')
-  .normalize('NFD')
-  .replace(/(\p{Script=Latin})[\u0300-\u036f]+/gu, '$1')
-  .normalize('NFC')
-  .toLowerCase()
-  .replace(/[^\p{L}\p{N}]+/gu, ' ')
-  .trim();
+export const foldTitle = foldText;
+export { authorsMatch };
 
-function titlePrefix(text) {
-  return foldTitle(String(text || '').split(/[:(]/)[0]) || foldTitle(text);
-}
-
-function sameTitle(a, b) {
-  const na = foldTitle(a);
-  const nb = foldTitle(b);
-  if (!na || !nb) return false;
-  if (na === nb) return true;
-  const pa = titlePrefix(a);
-  const pb = titlePrefix(b);
-  if (!pa || pa !== pb) return false;
-  return na === pa || nb === pb;
-}
-
-function surnameOf(name) {
-  const parts = foldTitle(name).split(' ').filter(Boolean);
-  return parts.length ? parts[parts.length - 1] : '';
-}
-
-function authorsMatch(candidateAuthors, expectedAuthors) {
-  const expected = (expectedAuthors || []).map(foldTitle).filter(Boolean);
-  if (!expected.length) return true;
-  const candidates = (candidateAuthors || []).map(foldTitle).filter(Boolean);
-  if (!candidates.length) return false;
-  for (const c of candidates) {
-    const cSur = surnameOf(c);
-    for (const e of expected) {
-      if (c === e) return true;
-      const eSur = surnameOf(e);
-      if (cSur && eSur && cSur.length >= 3 && cSur === eSur) return true;
-    }
-  }
-  return false;
-}
+const titlePrefix = (text) => titlePrefixKey(text);
 
 function volumeKeyOf(item) {
   if (item.itemId && QID_RE.test(item.itemId)) return `wd:${item.itemId}`;
@@ -64,28 +33,37 @@ function volumeKeyOf(item) {
   return t ? `title:${t}` : null;
 }
 
-async function fetchCachedJson(url, { ttlMs = SERIES_TTL, forceRefresh = false, headers = {}, fetchImpl = globalThis.fetch } = {}) {
-  const cacheKey = `series:${url}`;
+async function fetchCachedJson(url, { ttlMs = SERIES_TTL, forceRefresh = false, headers = {}, fetchImpl = globalThis.fetch, cacheKey = `series:${url}` } = {}) {
   const cached = db.prepare('SELECT value, expires_at FROM api_cache WHERE key = ?').get(cacheKey);
   if (!forceRefresh && cached && cached.expires_at > Date.now()) {
     return JSON.parse(cached.value);
   }
-  try {
-    const res = await fetchImpl(url, {
-      headers: { 'User-Agent': USER_AGENT, Accept: 'application/json', ...headers },
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    db.prepare(`INSERT INTO api_cache (key, value, expires_at) VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`)
-      .run(cacheKey, JSON.stringify(data), Date.now() + ttlMs);
-    return data;
-  } catch {
-    if (!forceRefresh && cached) return JSON.parse(cached.value);
-    return null;
-  }
+  const canCoalesce = fetchImpl === globalThis.fetch && !forceRefresh;
+  if (canCoalesce && inFlight.has(cacheKey)) return inFlight.get(cacheKey);
+
+  const task = (async () => {
+    try {
+      const res = await fetchImpl(url, {
+        headers: { 'User-Agent': USER_AGENT, Accept: 'application/json', ...headers },
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      db.prepare(`INSERT INTO api_cache (key, value, expires_at) VALUES (?, ?, ?)
+                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`)
+        .run(cacheKey, JSON.stringify(data), Date.now() + ttlMs);
+      return data;
+    } catch {
+      if (!forceRefresh && cached) return JSON.parse(cached.value);
+      return null;
+    } finally {
+      if (canCoalesce) inFlight.delete(cacheKey);
+    }
+  })();
+
+  if (canCoalesce) inFlight.set(cacheKey, task);
+  return task;
 }
 
 function parseNumericOrdinal(value) {
@@ -183,8 +161,10 @@ function groupWikidataBindings(bindings, { seedOlKey = null } = {}) {
     if (!item.title) item.title = cleanLabel(b.itemLabel?.value);
     if (!item.enTitle) item.enTitle = cleanLabel(b.itemEn?.value);
     if (!item.ordinal && b.ordinal?.value) item.ordinal = String(b.ordinal.value).trim();
-    const olVal = b.ol?.value?.trim();
-    if (olVal && (OL_WORK_RE.test(olVal) || OL_EDITION_RE.test(olVal))) item.olKeys.add(olVal);
+    for (const rawOl of String(b.ol?.value || '').split('|')) {
+      const olVal = rawOl.trim();
+      if (olVal && (OL_WORK_RE.test(olVal) || OL_EDITION_RE.test(olVal))) item.olKeys.add(olVal);
+    }
     const pubYear = Number(b.pubYear?.value);
     if (Number.isInteger(pubYear) && pubYear > 0 && (!item.year || pubYear < item.year)) item.year = pubYear;
     const author = cleanLabel(b.authorLabel?.value);
@@ -245,16 +225,27 @@ function groupWikidataBindings(bindings, { seedOlKey = null } = {}) {
 }
 
 function buildWikidataQuery(whereClause) {
+  // Subselect com GROUP BY por (series, item) evita produto cartesiano entre múltiplas datas, autores e IDs OL.
   return `
     SELECT ?series ?seriesLabel ?item ?itemLabel ?itemEn ?ordinal ?ol ?pubYear ?authorLabel WHERE {
-      ${whereClause}
-      ?item p:P179 ?st .
-      ?st ps:P179 ?series .
-      ?item wdt:P31/wdt:P279* wd:Q7725634 .
-      OPTIONAL { ?st pq:P1545 ?ordinal . }
-      OPTIONAL { ?item wdt:P648 ?ol . }
-      OPTIONAL { ?item wdt:P577 ?pub . BIND(YEAR(?pub) AS ?pubYear) }
-      OPTIONAL { ?item wdt:P50 ?author . }
+      {
+        SELECT ?series ?item
+          (SAMPLE(?ord) AS ?ordinal)
+          (GROUP_CONCAT(DISTINCT ?olRaw; separator="|") AS ?ol)
+          (MIN(YEAR(?pub)) AS ?pubYear)
+          (SAMPLE(?auth) AS ?author)
+        WHERE {
+          ${whereClause}
+          ?item p:P179 ?st .
+          ?st ps:P179 ?series .
+          ?item wdt:P31/wdt:P279* wd:Q7725634 .
+          OPTIONAL { ?st pq:P1545 ?ord . }
+          OPTIONAL { ?item wdt:P648 ?olRaw . }
+          OPTIONAL { ?item wdt:P577 ?pub . }
+          OPTIONAL { ?item wdt:P50 ?auth . }
+        }
+        GROUP BY ?series ?item
+      }
       OPTIONAL { ?item rdfs:label ?itemEn . FILTER(LANG(?itemEn) = "en") }
       SERVICE wikibase:label { bd:serviceParam wikibase:language "pt-br,pt,mul,en". }
     }
@@ -333,7 +324,9 @@ export async function fetchOpenLibrarySeriesById(seriesId, { seedOlKey = null, f
 
 export async function fetchOpenLibrarySeriesByWork(olKey, { forceRefresh = false, fetchImpl = globalThis.fetch } = {}) {
   if (!olKey || !OL_WORK_RE.test(olKey)) return null;
-  const work = await fetchCachedJson(`https://openlibrary.org/works/${olKey}.json`, { ttlMs: SERIES_TTL, forceRefresh, fetchImpl });
+  const workUrl = `https://openlibrary.org/works/${olKey}.json`;
+  // Compartilha a mesma chave de cache usada por openlibrary.js para evitar buscas/entradas duplicadas.
+  const work = await fetchCachedJson(workUrl, { ttlMs: SERIES_TTL, forceRefresh, fetchImpl, cacheKey: workUrl });
   const rawSeries = Array.isArray(work?.series) ? work.series : [];
   for (const entry of rawSeries) {
     const key = typeof entry === 'string' ? entry : entry?.series?.key;
@@ -364,7 +357,10 @@ export async function discoverRawSeriesForBook(book, { forceRefresh = false, fet
   ]);
 
   if (wd && olSeries) {
-    // Prefere Wikidata quando traz a série tão completa quanto (ou mais completa que) a Open Library.
+    // Alinha com groupWikidataBindings: prefere séries específicas (<= 25) a universos gigantes.
+    const wdReasonable = wd.total_in_series <= 25;
+    const olReasonable = olSeries.total_in_series <= 25;
+    if (wdReasonable !== olReasonable) return wdReasonable ? wd : olSeries;
     return wd.total_in_series >= olSeries.total_in_series ? wd : olSeries;
   }
   return wd || olSeries || null;
@@ -377,11 +373,20 @@ export async function fetchRawSeriesByExternalKey(externalKey, { forceRefresh = 
   return null;
 }
 
-async function mapBatched(items, size, fn) {
+const sleep = (ms) => new Promise((resolve) => {
+  const timer = setTimeout(resolve, ms);
+  timer.unref?.();
+});
+
+async function mapBatched(items, size, fn, { delayMs = 0, shouldDelay = null } = {}) {
   const out = [];
   for (let i = 0; i < items.length; i += size) {
-    const chunk = await Promise.all(items.slice(i, i + size).map((item, j) => fn(item, i + j)));
+    const slice = items.slice(i, i + size);
+    const chunk = await Promise.all(slice.map((item, j) => fn(item, i + j)));
     out.push(...chunk);
+    if (delayMs > 0 && i + size < items.length && (!shouldDelay || chunk.some(shouldDelay))) {
+      await sleep(delayMs);
+    }
   }
   return out;
 }
@@ -397,21 +402,76 @@ function exactTitleMatch(a, b) {
   return !!na && na === nb;
 }
 
+function parseAuthors(raw) {
+  try {
+    const parsed = JSON.parse(raw || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function pushToMap(map, key, value) {
+  if (!key) return;
+  let list = map.get(key);
+  if (!list) {
+    list = [];
+    map.set(key, list);
+  }
+  list.push(value);
+}
+
+// Carrega e indexa `books` uma única vez por resolução de série, evitando centenas de full table scans.
+function createLocalBookIndex() {
+  const rows = db.prepare(`SELECT b.id, b.ol_key, b.isbn, b.title, b.original_title, b.authors, b.source, b.created_at,
+      (s.status IS NOT NULL OR s.owned_formats != '[]' OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)) AS owned_or_logged
+    FROM books b LEFT JOIN shelf s ON s.book_id = b.id
+    ORDER BY owned_or_logged DESC, b.created_at`).all();
+
+  const byId = new Map();
+  const byOlKey = new Map();
+  const byIsbn = new Map();
+  const byTitle = new Map();
+  const byPrefix = new Map();
+
+  for (const raw of rows) {
+    const entry = {
+      id: raw.id,
+      ol_key: raw.ol_key,
+      isbnKey: isbnCanonicalKey(raw.isbn),
+      title: raw.title,
+      original_title: raw.original_title,
+      authors: parseAuthors(raw.authors),
+      source: raw.source,
+      owned_or_logged: !!raw.owned_or_logged,
+    };
+    byId.set(entry.id, entry);
+    if (entry.ol_key && !byOlKey.has(entry.ol_key)) byOlKey.set(entry.ol_key, entry);
+    if (entry.isbnKey) pushToMap(byIsbn, entry.isbnKey, entry);
+
+    const exactKeys = new Set([foldTitle(entry.title), foldTitle(entry.original_title)].filter(Boolean));
+    for (const k of exactKeys) pushToMap(byTitle, k, entry);
+
+    const prefixKeys = new Set([titlePrefix(entry.title), titlePrefix(entry.original_title)].filter(Boolean));
+    for (const k of prefixKeys) pushToMap(byPrefix, k, entry);
+  }
+
+  return { byId, byOlKey, byIsbn, byTitle, byPrefix };
+}
+
 // Reaproveita livros que o leitor já tem no banco (mesmo sem ol_key: manuais, CSV, "Em casa"),
 // dando prioridade a registros com estante ou diário, sem nunca confundir obras com ol_key distinto
 // nem deixar um mesmo livro local engolir múltiplos volumes da mesma série.
-function findLocalBookMatch({ workKey, workKeys = [], isbn, titles, authors, excludeIds, allowPrefix = true, allowRedirectedShelf = false, seriesWorkKeys = null }) {
+function findLocalBookMatch(index, { workKey, workKeys = [], isbn, titles, authors, excludeIds, allowPrefix = true, allowRedirectedShelf = false, seriesWorkKeys = null }) {
   const excluded = excludeIds || new Set();
   const keys = [...new Set([workKey, ...workKeys].filter((k) => k && OL_WORK_RE.test(k)))];
   for (const k of keys) {
-    const byOl = db.prepare('SELECT id FROM books WHERE ol_key = ?').get(k);
+    const byOl = index.byOlKey.get(k);
     if (byOl && !excluded.has(byOl.id)) return byOl.id;
   }
-  if (isbn) {
-    const byIsbn = db.prepare(`SELECT b.id, b.ol_key FROM books b
-      LEFT JOIN shelf s ON s.book_id = b.id
-      WHERE b.isbn = ?
-      ORDER BY (s.status IS NOT NULL OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)) DESC, b.created_at`).all(isbn);
+  const wantedIsbnKey = isbnCanonicalKey(isbn);
+  if (wantedIsbnKey) {
+    const byIsbn = index.byIsbn.get(wantedIsbnKey) || [];
     const hit = byIsbn.find((r) => !excluded.has(r.id) && !(keys.length && r.ol_key && !keys.includes(r.ol_key)));
     if (hit) return hit.id;
   }
@@ -419,13 +479,23 @@ function findLocalBookMatch({ workKey, workKeys = [], isbn, titles, authors, exc
   const wantedTitles = [...new Set((titles || []).filter(Boolean))];
   if (!wantedTitles.length) return null;
 
-  const candidates = db.prepare(`SELECT b.id, b.ol_key, b.title, b.original_title, b.authors, b.source,
-      (s.status IS NOT NULL OR s.owned_formats != '[]' OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)) AS owned_or_logged
-    FROM books b LEFT JOIN shelf s ON s.book_id = b.id`).all();
+  const candidateSet = new Set();
+  for (const t of wantedTitles) {
+    const exactKey = foldTitle(t);
+    if (exactKey) {
+      for (const row of index.byTitle.get(exactKey) || []) candidateSet.add(row);
+    }
+    if (allowPrefix) {
+      const pKey = titlePrefix(t);
+      if (pKey) {
+        for (const row of index.byPrefix.get(pKey) || []) candidateSet.add(row);
+      }
+    }
+  }
 
   let best = null;
   let bestScore = -1;
-  for (const row of candidates) {
+  for (const row of candidateSet) {
     if (excluded.has(row.id)) continue;
     const keyDiffers = keys.length > 0 && row.ol_key && !keys.includes(row.ol_key);
     if (keyDiffers) {
@@ -433,8 +503,7 @@ function findLocalBookMatch({ workKey, workKeys = [], isbn, titles, authors, exc
       // só aceita livro do leitor com título+autor exatos cuja chave não pertence a outro volume da série.
       if (!allowRedirectedShelf || !row.owned_or_logged || (seriesWorkKeys && seriesWorkKeys.has(row.ol_key))) continue;
     }
-    const rowAuthors = JSON.parse(row.authors || '[]');
-    if (!authorsMatch(rowAuthors, authors)) continue;
+    if (!authorsMatch(row.authors, authors)) continue;
 
     const exact = wantedTitles.some((t) => exactTitleMatch(row.title, t) || (row.original_title && exactTitleMatch(row.original_title, t)));
     const prefix = !exact && !keyDiffers && allowPrefix && !row.ol_key && wantedTitles.some(
@@ -499,7 +568,7 @@ function promoteProvisionalBook(provisionalId, doc) {
 }
 
 // Resolve os volumes de uma série para registros reais na tabela `books` (reaproveitando o que já existe localmente).
-export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule, upsertFromOl, getBookRow, presentBook, fetchImpl = globalThis.fetch }) {
+export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule, upsertFromOl, getBookRow, presentBook, fetchImpl = globalThis.fetch, batchDelayMs = 80 }) {
   if (!rawSeries?.items?.length) return null;
   const seedAuthor = seedBook?.authors?.[0] || rawSeries.author || null;
 
@@ -516,6 +585,7 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
     return { item, workKey, workKeys, expectedAuthors, itemTitles, provisionalId };
   });
 
+  const localIndex = createLocalBookIndex();
   const seriesWorkKeys = new Set(prepared.flatMap((p) => p.workKeys));
 
   // Conta quantos volumes compartilham o mesmo prefixo de título: se mais de um volume tiver o mesmo
@@ -537,7 +607,7 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
 
   for (let i = 0; i < prepared.length; i++) {
     const p = prepared[i];
-    const match = findLocalBookMatch({
+    const match = findLocalBookMatch(localIndex, {
       workKey: p.workKey,
       workKeys: p.workKeys,
       titles: p.itemTitles,
@@ -554,7 +624,7 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
     if (initialMatches[i]) continue;
     const p = prepared[i];
     if (!allowsPrefixFor(p.itemTitles)) continue;
-    const match = findLocalBookMatch({
+    const match = findLocalBookMatch(localIndex, {
       workKey: p.workKey,
       workKeys: p.workKeys,
       titles: p.itemTitles,
@@ -568,21 +638,26 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
     }
   }
 
-  // Passo 3: para os volumes ainda não resolvidos (ou provisórios sem ol_key), consulta a Open Library em lotes.
-  const fetchedDocs = await mapBatched(prepared, 4, async (entry, idx) => {
+  // Passo 3: para os volumes ainda não resolvidos (ou provisórios sem ol_key), consulta a Open Library
+  // em lotes menores e cadenciados para evitar rajadas de 429.
+  const fetchedDocs = await mapBatched(prepared, 2, async (entry, idx) => {
     const localId = initialMatches[idx];
-    const hasProvisional = !!db.prepare('SELECT 1 FROM books WHERE id = ?').get(entry.provisionalId);
-    const foundOnlyProvisional = localId === entry.provisionalId
-      && hasProvisional
-      && !db.prepare('SELECT ol_key FROM books WHERE id = ?').get(entry.provisionalId)?.ol_key;
+    const provisionalRow = localIndex.byId.get(entry.provisionalId);
+    const hasProvisional = !!provisionalRow;
+    const foundOnlyProvisional = localId === entry.provisionalId && hasProvisional && !provisionalRow.ol_key;
 
-    if (localId && !foundOnlyProvisional) return { olDoc: null, foundOnlyProvisional: false, hasProvisional };
+    if (localId && !foundOnlyProvisional) {
+      return { olDoc: null, foundOnlyProvisional: false, hasProvisional, remoteQueried: false };
+    }
 
     let olDoc = null;
+    let remoteQueried = false;
     if (entry.workKey && olModule?.fetchWorkDoc) {
+      remoteQueried = true;
       olDoc = await olModule.fetchWorkDoc(entry.workKey).catch(() => null);
     }
     if (!olDoc && olModule?.searchBooks) {
+      remoteQueried = true;
       const searchQuery = `${entry.item.enTitle || entry.item.title} ${entry.expectedAuthors[0] || ''}`.trim();
       const docs = await olModule.searchBooks(searchQuery).catch(() => []);
       olDoc = docs.find((d) => {
@@ -592,8 +667,8 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
           || (allowsPrefixFor(entry.itemTitles) && (sameTitle(d.title, t) || (d.original_title && sameTitle(d.original_title, t)))));
       }) || null;
     }
-    return { olDoc, foundOnlyProvisional, hasProvisional };
-  });
+    return { olDoc, foundOnlyProvisional, hasProvisional, remoteQueried };
+  }, { delayMs: batchDelayMs, shouldDelay: (r) => r.remoteQueried });
 
   // Passo 4: persiste/promove sequencialmente respeitando `claimedIds`.
   const resolved = [];
@@ -614,7 +689,7 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
       const allTitles = [...itemTitles, enriched.title, enriched.original_title].filter(Boolean);
       const allAuthors = [...expectedAuthors, ...(enriched.authors || [])];
       const existingLocal = !foundOnlyProvisional
-        ? findLocalBookMatch({
+        ? findLocalBookMatch(localIndex, {
             workKey: enriched.ol_key,
             isbn: enriched.isbn,
             titles: allTitles,
@@ -635,7 +710,7 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
     if (!bookId) {
       // Último recurso quando a Open Library não responde: casa livro já na estante com título+autor
       // exatos mesmo se a chave na Wikidata for um redirecionamento antigo da OL.
-      const redirectedLocal = findLocalBookMatch({
+      const redirectedLocal = findLocalBookMatch(localIndex, {
         workKey: prepared[i].workKey,
         workKeys: prepared[i].workKeys,
         titles: itemTitles,

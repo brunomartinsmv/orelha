@@ -20,12 +20,13 @@ A maioria dos apps de leitura disputa sua atenção com feed, ranking social e a
 ### Estante e diário
 
 - **Estante física de lombadas:** cada livro ganha uma lombada proporcional ao número de páginas, cor extraída automaticamente da capa e tipografia escolhida pelo gênero literário. Ordene por nota, recentes, autor, título, páginas ou **por cor** — e clique na lombada para puxar o livro da prateleira em 3D e abrir suas anotações ao lado.
-- **Diário completo, do seu jeito:** notas de meia em meia estrela (½ a 5), datas de início e término, formato (`papel`, `e-book`, `áudio`), marcação de releituras e abandonos, resenhas com ocultação opcional de spoilers e edição livre de ISBN, sinopse e gêneros (preservada contra sobrescritas externas).
-- **Coleções e sublinhados:** destaque seus **4 livros favoritos**, organize listas comuns ou ranqueadas e mantenha um caderno de trechos com o número da página.
+- **Diário completo e calendário mensal:** notas de meia em meia estrela (½ a 5), datas de início e término, formato (`papel`, `e-book`, `áudio`), marcação de releituras e abandonos, resenhas com ocultação opcional de spoilers, edição livre de ISBN, sinopse e gêneros (preservada contra sobrescritas externas) e **calendário mensal** mostrando os dias com leitura registrada e as capas dos livros concluídos.
+- **Posse por formato e empréstimos físicos:** indique em quais formatos você possui cada livro (`físico`, `e-book`, `PDF`, `áudio`) e registre **empréstimos de exemplares físicos** com destinatário, data, observações, histórico de devoluções e filtro de livros emprestados na estante.
+- **Listas, coleções/séries e sublinhados:** destaque seus **4 livros favoritos**, organize listas comuns ou ranqueadas, monte **coleções e séries** (manuais ou descobertas automaticamente via Wikidata e Open Library, com acompanhamento de leitura e verificação de novos volumes) e mantenha um caderno de trechos com o número da página.
 
 ### Leitura viva, números e descoberta
 
-- **Uma tela inicial que respira:** o livro em leitura aparece em 3D com barra de progresso por página, acompanhado da sua meta anual e de uma epígrafe diária garimpada no [Wikiquote em português](https://pt.wikiquote.org). Sem nenhum livro aberto, sua fila de *Quero ler* assume o lugar.
+- **Uma tela inicial que respira:** o livro em leitura aparece em 3D com barra de progresso por página e **previsão de término** baseada no ritmo recente (além de estimativa de leitura configurável por minutos/página e tempo diário para a fila de *Quero ler*), acompanhado da sua meta anual e de uma epígrafe diária garimpada no [Wikiquote em português](https://pt.wikiquote.org). Sem nenhum livro aberto, sua fila de *Quero ler* assume o lugar.
 - **Números da leitura e Retrospectiva:** acompanhe livros e páginas por mês ou por ano, distribuição de notas, gêneros, formatos, décadas de publicação, autores mais lidos, extremos de tamanho e **A pilha** (a altura física equivalente em papel). Para qualquer ano fechado ou em curso, abra o modo **Retrospectiva** (*"Seu ano em livros"*).
 - **Recomendações locais:** descoberta em português baseada no seu histórico via [Open Library](https://openlibrary.org), com fallback na [BrasilAPI](https://brasilapi.com.br) para ISBNs brasileiros.
 
@@ -152,7 +153,7 @@ Para lançar uma versão:
 - **Acesso restrito por aparelho:** requisições vindas do `tailscale serve` trazem o IP real do cliente no final de `X-Forwarded-For`; dispositivos fora de `allowedDevices`, `Host` desconhecidos (proteção contra *DNS rebinding*) ou escritas de outras origens recebem `403 Forbidden`.
 - **Backups automáticos (e espelho na nuvem, se quiser):** ficam em `~/.local/share/orelha/backups` no Linux e em `~/Library/Application Support/Orelha/backups` no macOS (ou em `ORELHA_BACKUP_DIR`). Para manter uma cópia fora do computador, configure um remoto no [rclone](https://rclone.org) (ex.: Google Drive com `scope = drive.file`) e adicione `"backupRemoto": "gdrive:Orelha/backups"` no `config.json`: cada backup diário espelha a pasta lá.
 - **Seus dados ficam com você:** o banco reside em `data/orelha.sqlite` e as capas em `data/covers/` (ambos ignorados pelo Git).
-- **Consultas externas mínimas:** metadados e capas vêm da **Open Library** (e da **BrasilAPI** para ISBNs nacionais ausentes lá), sempre cacheados localmente. A epígrafe da página inicial consulta apenas títulos e nomes de autores no **Wikiquote em português** (cache de 30 dias). Suas notas, resenhas, datas e trechos pessoais nunca saem da sua máquina.
+- **Consultas externas mínimas:** metadados e capas vêm da **Open Library** (e da **BrasilAPI** para ISBNs nacionais ausentes lá), sempre cacheados localmente. A descoberta e atualização de coleções/séries consulta apenas títulos, autores e chaves da Open Library no **Wikidata** (`query.wikidata.org`) e na Open Library (também com cache local). A epígrafe da página inicial consulta apenas títulos e nomes de autores no **Wikiquote em português** (cache de 30 dias). Suas notas, resenhas, datas, empréstimos e trechos pessoais nunca saem da sua máquina.
 
 ---
 
@@ -162,12 +163,15 @@ Para lançar uma versão:
 ├── CHANGELOG.md                 # Histórico de versões (Keep a Changelog)
 ├── config.example.json          # Modelo de configuração de portas e IPs da tailnet
 ├── server/
-│   ├── index.js                 # Ponto de entrada (escuta apenas em 127.0.0.1)
+│   ├── index.js                 # Ponto de entrada (escuta apenas em 127.0.0.1) e encerramento gracioso
 │   ├── version.js               # Versão lida do package.json (User-Agent e /api/health)
 │   ├── app.js                   # Roteador HTTP, controle de acesso, upload e cache de capas
-│   ├── db.js                    # Esquema SQLite nativo (node:sqlite) e transações
-│   ├── library.js               # Regras de domínio: estante, diário, listas, metas e estatísticas
+│   ├── db.js                    # Esquema SQLite nativo (node:sqlite), migrações versionadas e transações
+│   ├── library.js               # Fachada de domínio: estante, progresso, tela inicial e descoberta
+│   ├── library/                 # Submódulos de domínio (books, diary, loans, collections, stats, shared)
+│   ├── text.js                  # Normalização Unicode-safe de títulos/autores, ISBN-10/13 e chaves OL
 │   ├── openlibrary.js           # Busca e normalização de catálogo (Open Library + BrasilAPI)
+│   ├── series.js                # Descoberta e resolução de séries/coleções (Wikidata + Open Library)
 │   ├── recommend.js             # Motor local de recomendações por perfil de leitura
 │   ├── quotations.js            # Extração e cache diário de citações do Wikiquote
 │   └── importers.js             # Importação (Skoob, Goodreads, StoryGraph, Orelha CSV/JSON) e enriquecimento

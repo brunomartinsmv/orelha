@@ -1,5 +1,5 @@
 import { html, useEffect, useMemo, useRef, useState } from '/vendor/htm-preact.js';
-import { authorLine, formatDate, hash, hexToHsl, num, onColor, OWNED_FORMATS, ownedSummary, plural, prefetchCover, prefetchCovers, toneOf, useBookTone, useFetch } from '../lib.js';
+import { authorLine, formatDate, hash, hexToHsl, invalidate, num, onColor, OWNED_FORMATS, ownedSummary, plural, prefetchCover, prefetchCovers, toneOf, useBookTone, useFetch } from '../lib.js';
 import { computeForecast, formatCalendarSpan, formatDailyPace, formatFinishDate, formatMinutesPerPage, formatReadingTime } from '../forecast.js';
 import { spineLayout, surname, useSpineFonts } from '../spine.js';
 import { Cover, ErrorBox, Icon, PageHeader, Stars } from '../ui.js';
@@ -74,8 +74,9 @@ const LEAN_ROOM = 16;
 const opener = (book, onOpen, kind) => (e) => {
   if (!onOpen || e.metaKey || e.ctrlKey || e.shiftKey || e.button) return;
   e.preventDefault();
-  const el = kind === 'spine' ? e.currentTarget : e.currentTarget.querySelector('.cover');
-  onOpen(book, el, kind);
+  const trigger = e.currentTarget;
+  const el = kind === 'spine' ? trigger : trigger.querySelector('.cover');
+  onOpen(book, el, kind, trigger);
 };
 
 function Spine({ book, layout, lean, onOpen }) {
@@ -239,8 +240,15 @@ export function ShelfView({ search, focus }) {
   const [wantTab, setWantTab] = useState(() => (search.get('aba') === 'colecoes' ? 'collections' : 'books'));
   const [ownedFilter, setOwnedFilter] = useState('all');
   const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [paceOpen, setPaceOpen] = useState(false);
   const [missingOpen, setMissingOpen] = useState(null);
+
+  useEffect(() => {
+    if (!query.trim()) { setDebouncedQuery(''); return undefined; }
+    const timer = setTimeout(() => setDebouncedQuery(query), 120);
+    return () => clearTimeout(timer);
+  }, [query]);
 
   const searchKey = search.toString();
   useEffect(() => {
@@ -320,7 +328,7 @@ export function ShelfView({ search, focus }) {
   useEffect(() => { if (tabBooks.length) return prefetchCovers(tabBooks); }, [tabBooks]);
 
   const books = useMemo(() => {
-    const needle = fold(query.trim());
+    const needle = fold(debouncedQuery.trim());
     const filtered = tabBooks.filter((b) => {
       if (!isLent && !matchesOwnership(b, ownedFilter)) return false;
       if (!needle) return true;
@@ -334,7 +342,7 @@ export function ShelfView({ search, focus }) {
     }
     const fn = SORTS[sort]?.fn;
     return fn ? [...filtered].sort(fn) : filtered;
-  }, [tabBooks, isLent, ownedFilter, query, sort, genreLabels]);
+  }, [tabBooks, isLent, ownedFilter, debouncedQuery, sort, genreLabels]);
 
   const pickFilter = (id) => {
     setFilter(id);
@@ -348,13 +356,13 @@ export function ShelfView({ search, focus }) {
   };
   const pickSort = (e) => { writePref(prefKey('shelfSort'), e.target.value); setPrefs(prefs + 1); };
   const pickView = (v) => { writePref(prefKey('view'), v); setPrefs(prefs + 1); };
-  const openBook = (book, origin, kind) => { if (!peek) setPeek({ book, origin, kind }); };
-  const hasQuery = !!query.trim();
+  const openBook = (book, origin, kind, trigger) => { if (!peek) setPeek({ book, origin, kind, trigger }); };
+  const hasQuery = !!debouncedQuery.trim();
   const hasFilter = hasQuery || ownedFilter !== 'all';
 
   const forecastScope = ownedFilter === 'all' && !hasQuery
     ? 'Previsão da fila'
-    : `Previsão · ${[ownedFilter !== 'all' ? OWNERSHIP_LABEL[ownedFilter] : null, hasQuery ? `“${query.trim()}”` : null].filter(Boolean).join(' · ')}`;
+    : `Previsão · ${[ownedFilter !== 'all' ? OWNERSHIP_LABEL[ownedFilter] : null, hasQuery ? `“${debouncedQuery.trim()}”` : null].filter(Boolean).join(' · ')}`;
 
   return html`<main class="page">
     <${PageHeader} title="Estante" sub=${showCollections
@@ -424,7 +432,7 @@ export function ShelfView({ search, focus }) {
           onEditPace=${() => setPaceOpen(true)}
           onFixPages=${(missing) => setMissingOpen(missing)} />`}
 
-        ${error && !allBooks && html`<div style="margin-top:20px"><${ErrorBox} error=${error} /></div>`}
+        ${error && !allBooks && html`<div style="margin-top:20px"><${ErrorBox} error=${error} onRetry=${invalidate} /></div>`}
         ${allBooks && !tabBooks.length && html`<div class="empty" style="margin-top:22px">
           <h3>${filter === 'want' ? 'Nada na fila' : filter === 'dropped' ? 'Nenhum livro abandonado' : filter === 'unassigned' ? 'Nenhum livro sem status' : filter === 'lent' ? 'Nenhum livro emprestado' : 'Prateleira vazia'}</h3>
           <p>${filter === 'want'

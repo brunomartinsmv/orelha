@@ -33,19 +33,31 @@ function originFrames(origin, kind, slot) {
   };
 }
 
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 const visible = (el) => {
   if (!el?.isConnected) return false;
   const r = el.getBoundingClientRect();
   return r.width > 0 && r.bottom > 0 && r.top < innerHeight;
 };
 
-export function BookPeek({ book, origin, kind, onClosed }) {
+function focusTargetFor(trigger, origin, opener) {
+  if (trigger?.isConnected && typeof trigger.focus === 'function') return trigger;
+  const parent = origin?.closest?.('a[href], button, [tabindex]');
+  if (parent?.isConnected) return parent;
+  if (opener?.isConnected && typeof opener.focus === 'function') return opener;
+  return origin;
+}
+
+export function BookPeek({ book, origin, trigger = null, kind, onClosed }) {
   const { data, error } = useFetch(`/books/${encodeURIComponent(book.id)}`);
   const peekRef = useRef(null);
   const bookRef = useRef(null);
   const pageRef = useRef(null);
   const scrimRef = useRef(null);
   const closeRef = useRef(null);
+  const openerRef = useRef(null);
+  const mountedRef = useRef(true);
   const motion = useRef({ frames: null, closing: false });
   // A lombada que sai da estante é a mesma que estava lá: mesma cor, título e enfeites.
   const [spine] = useState(() => (kind === 'spine' && origin ? { markup: origin.innerHTML, style: origin.getAttribute('style') || '' } : null));
@@ -63,26 +75,50 @@ export function BookPeek({ book, origin, kind, onClosed }) {
   };
 
   useLayoutEffect(() => {
+    mountedRef.current = true;
+    openerRef.current = document.activeElement;
     document.body.classList.add('locked');
     closeRef.current?.focus({ preventScroll: true });
     pushOverlay(() => close(true));
-    if (reducedMotion() || !origin?.isConnected) return;
+    if (reducedMotion() || !origin?.isConnected || !bookRef.current) return;
     const { depth, scale, frames } = originFrames(origin, kind, bookRef.current);
     bookRef.current.style.setProperty('--d', `${depth}px`);
     bookRef.current.style.setProperty('--k', String(1 / scale));
     motion.current.frames = frames;
     origin.style.visibility = 'hidden';
-    scrimRef.current.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 320, easing: 'ease-out' });
+    scrimRef.current?.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 320, easing: 'ease-out' });
     bookRef.current.animate(frames, { duration: 980 });
-    pageRef.current.animate(pageFrames(), { duration: 620, delay: 700, easing: 'cubic-bezier(.2, .8, .2, 1)', fill: 'backwards' });
+    pageRef.current?.animate(pageFrames(), { duration: 620, delay: 700, easing: 'cubic-bezier(.2, .8, .2, 1)', fill: 'backwards' });
   }, []);
 
   useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') close(); };
+    const onKey = (e) => {
+      if (document.querySelector('.sheet-backdrop')) return;
+      if (e.key === 'Escape') { close(); return; }
+      if (e.key !== 'Tab' || !peekRef.current) return;
+      const list = [...peekRef.current.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null || el === closeRef.current);
+      if (!list.length) { e.preventDefault(); return; }
+      const first = list[0];
+      const last = list[list.length - 1];
+      const active = document.activeElement;
+      if (!peekRef.current.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
     window.addEventListener('keydown', onKey);
     return () => {
+      mountedRef.current = false;
       window.removeEventListener('keydown', onKey);
-      document.body.classList.remove('locked');
+      if (!document.querySelector('.sheet-backdrop')) {
+        document.body.classList.remove('locked');
+      }
       if (origin) origin.style.visibility = '';
     };
   }, []);
@@ -93,18 +129,20 @@ export function BookPeek({ book, origin, kind, onClosed }) {
     motion.current.closing = true;
     if (!fromHistory) popOverlay();
     const back = motion.current.frames && visible(origin) && !reducedMotion();
-    if (back) {
+    if (back && bookRef.current && pageRef.current) {
       [bookRef.current, pageRef.current].forEach((el) => el.getAnimations().forEach((a) => a.finish()));
       // A página está rolada no celular: o livro precisa sair de onde está agora, não de onde abriu.
       const fresh = originFrames(origin, kind, bookRef.current).frames;
       await pageRef.current.animate([...pageFrames()].reverse(), { duration: 220, easing: 'ease-in', fill: 'forwards' }).finished;
-      scrimRef.current.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 480, easing: 'ease-in', fill: 'forwards' });
+      if (!mountedRef.current || !bookRef.current) return;
+      scrimRef.current?.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 480, easing: 'ease-in', fill: 'forwards' });
       await bookRef.current.animate([...fresh].reverse().map((f) => ({ ...f, offset: 1 - f.offset })), { duration: 560, easing: 'cubic-bezier(.5, 0, .3, 1)', fill: 'forwards' }).finished;
-    } else if (!reducedMotion()) {
+    } else if (!reducedMotion() && peekRef.current) {
       await peekRef.current.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 200, fill: 'forwards' }).finished;
     }
+    if (!mountedRef.current) return;
     if (origin) origin.style.visibility = '';
-    origin?.focus?.({ preventScroll: true });
+    focusTargetFor(trigger, origin, openerRef.current)?.focus?.({ preventScroll: true });
     onClosed();
   }
 
