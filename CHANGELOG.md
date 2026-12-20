@@ -7,14 +7,26 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
+## [1.3.0] - 2026-12-19
+
 ### Adicionado
 
 - Controle de empréstimos de exemplares físicos (`loans`), com registro de destinatário, data e observação na página do livro, devolução em um toque com histórico recolhido, bloqueio de remoção da posse física enquanto emprestado, aba e filtros de Emprestados com indicadores nas lombadas, capas e BookPeek, além de exportação/restauração JSON e CSV (com proteção contra fórmulas).
 - Suporte offline na fila de sincronização em IndexedDB para criar, editar e apagar registros do diário (`POST /api/books/:id/logs`, `PATCH /api/logs/:id`, `DELETE /api/logs/:id`) e apagar trechos (`DELETE /api/quotes/:id`), com idempotência por `op_id`, detecção de conflito (`409`) na edição de registros e projeção otimista em Home, livro, Estante, Diário, calendário, Coleções, Trechos e Perfil.
 
+### Modificado
+
+- Núcleo backend modularizado em `server/library/*` e utilitário compartilhado `server/text.js`, com migrações versionadas por `PRAGMA user_version`, índices adicionais no SQLite (`quotes`, `list_items`, `shelf`, `sync_ops`, `api_cache`), `PRAGMA busy_timeout`, `BEGIN IMMEDIATE`, eliminação de queries N+1 e encerramento gracioso em `SIGTERM`/`SIGINT`.
+- Service Worker atualizado para `orelha-v15` com app shell cache-first atômico, alinhamento completo de ícones e manifest no pré-cache, timeout em `/covers/` e eviction LRU nos caches de dados e capas.
+- `README.md` atualizado com o uso do Wikidata na seção de privacidade, nova estrutura de módulos e recursos recentes.
+
 ### Corrigido
 
 - Detecção imediata do estado offline na interface (leitura inicial de `navigator.onLine`, evento `offline` do navegador e revalidação ao retornar ao app visível) e rebaixamento do cache em memória em abas secundárias após sincronizações em outra aba.
+- Normalização Unicode-safe para títulos e autores não-latinos em recomendações, busca e citações; validação rigorosa em `PATCH /api/logs/:id` parcial, `createLog`, `createManualBook`, `asInt`, `PUT /api/settings`, `expected.owned_formats` e `ol_key`; proteção CSRF (`Sec-Fetch-Site`, protocolo de `Origin`, `Content-Type: application/json`), resposta `413` intacta em `readBody`, métodos/limites/tratamento de erro em `serveCover` e escrita atômica com limpeza de capas `up-*` órfãs.
+- Importadores e integrações externas: correção de releituras/intervalos ISO no StoryGraph, deduplicação ISBN-10/ISBN-13, `parseCsv` com `\r` solto, validação de título/autor e aproveitamento da BrasilAPI em `enrichImported`, proteção contra `unhandledRejection`, escape de `:` no Solr, coalescing e retry em 429/503 na Open Library, eliminação de full table scans em `series.js`, regras de gênero e exclusão de abandonados em `recommend.js`, e paginação/prazo curto no Wikiquote.
+- Sincronização offline e PWA: tratamento de `onclose`/`onblocked` e fallback para memória no IndexedDB sem travar o primeiro render, isolamento de bloqueios na fila por livro (`runnableCount`), recuperação de trava corrompida entre abas, `ErrorBoundary` e `decodeURIComponent` seguro.
+- Interface, acessibilidade e scripts: correção do crash em lombadas iniciadas por `:` e do recálculo excessivo de fontes ao filtrar a estante; campo de data estável no `LogSheet` e `LoanSheet`; contraste WCAG AA no tema claro (compatível com Safari/iOS 16.2+); foco/teclado em `BookPeek`, `Sheet`, spoilers e landing page; botão "Adicionar à mão" sempre visível na busca; correções de layout em 360 px e desktop; proteção contra sobrescrita de dados pessoais em `seed-demo.js` e `import-home-catalogue.js`; e endurecimento de `backup.js`, `servico.sh` e `servico-linux.sh`.
 
 ## [1.2.0] - 2026-12-10
 
@@ -75,7 +87,8 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 - Acesso pela tailnet com `tailscale serve`, lista de aparelhos permitidos e proteção contra DNS rebinding.
 - Serviço em segundo plano no macOS via LaunchAgent (`scripts/servico.sh`).
 
-[Não publicado]: https://github.com/brunomartinsmv/orelha/compare/v1.2.0...HEAD
+[Não publicado]: https://github.com/brunomartinsmv/orelha/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/brunomartinsmv/orelha/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/brunomartinsmv/orelha/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/brunomartinsmv/orelha/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/brunomartinsmv/orelha/releases/tag/v1.0.0
