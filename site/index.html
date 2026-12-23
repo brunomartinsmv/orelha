@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Orelha — Um lugar quieto para os seus livros</title>
-  <meta name="description" content="Diário de leitura pessoal e estante virtual auto-hospedada. Roda no seu computador com Node.js 24+ e SQLite nativo, sem dependências externas." />
+  <meta name="description" content="Estante particular e diário de leitura no seu próprio computador. Guarde notas, resenhas e trechos sem rede social nem anúncios, com acesso no celular mesmo offline." />
   <meta property="og:title" content="Orelha — Um lugar quieto para os seus livros" />
   <meta property="og:description" content="Estante de lombadas em 3D, diário de leitura, retrospectiva anual e modo offline, rodando no seu próprio computador." />
   <meta property="og:image" content="./docs/livro.png" />
@@ -41,7 +41,7 @@
         <div class="hero-copy">
           <h1 class="hero-title">Um lugar quieto para os seus livros.</h1>
           <p class="hero-lead">
-            Diário de leitura pessoal e estante auto-hospedada em Node.js 24 e SQLite local. Sem rede social, sem anúncios e acessível no celular pela sua rede Tailscale, mesmo offline.
+            Estante particular e diário de leitura no seu próprio computador. Guarde notas, resenhas e trechos sem rede social nem anúncios, e leve tudo no celular, mesmo offline.
           </p>
           <div class="hero-actions">
             <a class="btn-primary" href="https://github.com/brunomartinsmv/orelha" target="_blank" rel="noreferrer">
@@ -54,7 +54,7 @@
 
       <div class="hero-shelf-stage">
         <div class="wrap shelf-wrap">
-          <svg class="hero-shelf-svg" viewBox="0 0 760 228" role="group" aria-label="Estante ilustrada com lombadas proporcionais ao número de páginas no Orelha">
+          <svg class="hero-shelf-svg" viewBox="0 -18 760 246" role="group" aria-label="Estante ilustrada com lombadas proporcionais ao número de páginas no Orelha">
             <defs>
               <linearGradient id="spineHighlight" x1="0" y1="0" x2="1" y2="0">
                 <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22" />
@@ -78,7 +78,7 @@
                 <text x="45" y="114" fill="#181210" font-family="Literata, Georgia, serif" font-size="13" font-weight="500" text-anchor="middle" transform="rotate(90 45 114)">Torto Arado</text>
               </g>
 
-              <g class="spine-group" data-book="sertao" data-pulled="true" aria-pressed="true" tabindex="0" role="button" aria-label="Grande Sertão: Veredas, João Guimarães Rosa">
+              <g class="spine-group" data-book="sertao" data-pulled="false" aria-pressed="false" tabindex="0" role="button" aria-label="Grande Sertão: Veredas, João Guimarães Rosa">
                 <rect x="66" y="24" width="54" height="186" rx="2" fill="#1A2220" />
                 <rect x="66" y="24" width="54" height="186" rx="2" fill="url(#spineHighlight)" />
                 <rect x="66" y="38" width="54" height="2" fill="#E6B84C" opacity="0.85" />
@@ -181,11 +181,69 @@
 
       <div class="shelf-rail">
         <div class="wrap shelf-rail-inner">
-          <span id="shelf-readout" role="status" aria-live="polite"><strong>Grande Sertão: Veredas</strong>, Guimarães Rosa, 608 p., nota 5</span>
+          <span id="shelf-readout" role="status" aria-live="polite"><strong>15 livros</strong> na estante de exemplo</span>
           <span class="shelf-hint">Clique numa lombada para puxar</span>
         </div>
       </div>
     </section>
+  </div>
+
+  <div class="peek" id="shelf-peek" hidden role="dialog" aria-modal="true" aria-labelledby="peek-title">
+    <div class="peek-scrim" id="peek-scrim" data-peek-close></div>
+    <button type="button" class="peek-close" id="peek-close" aria-label="Guardar na estante">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+        <path d="M6 6l12 12M18 6 6 18" />
+      </svg>
+    </button>
+
+    <div class="peek-stage" data-peek-close>
+      <div class="peek-book" id="peek-book">
+        <div class="peek-front">
+          <div class="peek-cover" id="peek-cover">
+            <span class="peek-cover-band peek-cover-band-top" aria-hidden="true"></span>
+            <span class="peek-cover-author" id="peek-cover-author"></span>
+            <span class="peek-cover-title" id="peek-cover-title"></span>
+            <span class="peek-cover-year" id="peek-cover-year"></span>
+            <span class="peek-cover-band peek-cover-band-bottom" aria-hidden="true"></span>
+          </div>
+        </div>
+        <div class="peek-spine" id="peek-spine" aria-hidden="true">
+          <span class="peek-spine-band peek-spine-band-top"></span>
+          <span class="peek-spine-title" id="peek-spine-title"></span>
+          <span class="peek-spine-band peek-spine-band-bottom"></span>
+        </div>
+      </div>
+
+      <article class="peek-page" id="peek-page">
+        <h2 class="peek-title" id="peek-title"></h2>
+        <p class="peek-author" id="peek-author"></p>
+        <p class="peek-meta" id="peek-meta"></p>
+
+        <div class="peek-rating">
+          <span class="peek-stars" id="peek-stars" aria-hidden="true"></span>
+          <span class="peek-rating-label" id="peek-rating-label"></span>
+        </div>
+
+        <div class="peek-section">
+          <h3 class="peek-h">No seu diário</h3>
+          <p class="peek-log-meta" id="peek-log-meta"></p>
+          <p class="peek-review" id="peek-review"></p>
+        </div>
+
+        <div class="peek-section" id="peek-quote-wrap" hidden>
+          <h3 class="peek-h">Trecho guardado</h3>
+          <blockquote class="peek-quote" id="peek-quote"></blockquote>
+        </div>
+
+        <div class="peek-foot">
+          <div class="peek-nav">
+            <button type="button" class="peek-nav-btn" id="peek-prev" aria-label="Livro anterior na estante">Anterior</button>
+            <button type="button" class="peek-nav-btn" id="peek-next" aria-label="Próximo livro na estante">Próximo</button>
+          </div>
+          <button type="button" class="peek-shelve" id="peek-shelve">Guardar na estante</button>
+        </div>
+      </article>
+    </div>
   </div>
 
   <main>
@@ -332,53 +390,592 @@
   <script>
     (() => {
       const BOOKS = {
-        torto: '<strong>Torto Arado</strong>, Itamar Vieira Júnior, 264 p., nota 5',
-        sertao: '<strong>Grande Sertão: Veredas</strong>, Guimarães Rosa, 608 p., nota 5',
-        solidao: '<strong>Cem Anos de Solidão</strong>, García Márquez, 448 p., nota 5',
-        aneis: '<strong>O Senhor dos Anéis</strong>, J. R. R. Tolkien, 1.216 p., nota 5',
-        duna: '<strong>Duna</strong>, Frank Herbert, 680 p., nota 4,5',
-        estrela: '<strong>A Hora da Estrela</strong>, Clarice Lispector, 88 p., nota 5',
-        escuridao: '<strong>A Mão Esquerda da Escuridão</strong>, Ursula K. Le Guin, 304 p., nota 4,5',
-        casmurro: '<strong>Dom Casmurro</strong>, Machado de Assis, 256 p., nota 5',
-        bras: '<strong>Memórias Póstumas de Brás Cubas</strong>, Machado de Assis, 240 p., nota 4,5',
-        crime: '<strong>Crime e Castigo</strong>, Fiódor Dostoiévski, 592 p., nota 5',
-        vidas: '<strong>Vidas Secas</strong>, Graciliano Ramos, 176 p., nota 4,5',
-        '1984': '<strong>1984</strong>, George Orwell, 416 p., nota 4,5',
-        aia: '<strong>O Conto da Aia</strong>, Margaret Atwood, 368 p., nota 4',
-        hobbit: '<strong>O Hobbit</strong>, J. R. R. Tolkien, 336 p., nota 4,5',
-        sapiens: '<strong>Sapiens</strong>, Yuval Noah Harari, 464 p., nota 4'
+        torto: {
+          title: 'Torto Arado',
+          spineTitle: 'Torto Arado',
+          author: 'Itamar Vieira Júnior',
+          shortAuthor: 'Itamar Vieira Júnior',
+          year: 2019,
+          pages: '264',
+          rating: 5,
+          format: 'papel',
+          readDate: 'outubro de 2025',
+          review: 'Bibiana e Belonísia carregam o livro nas costas, e a terra carrega todo o resto. Terminei e fiquei um tempo olhando para a parede.',
+          bg: '#D47E6A',
+          ink: '#181210',
+          band: 'rgba(30, 20, 18, 0.28)',
+          bands: 'both',
+          font: 'serif'
+        },
+        sertao: {
+          title: 'Grande Sertão: Veredas',
+          spineTitle: 'Grande Sertão',
+          author: 'João Guimarães Rosa',
+          shortAuthor: 'Guimarães Rosa',
+          year: 1956,
+          pages: '608',
+          rating: 5,
+          format: 'papel',
+          readDate: 'setembro de 2025',
+          review: 'As primeiras cinquenta páginas pedem paciência. Depois a língua vira outra coisa e você não quer mais sair do sertão.',
+          quote: 'O real não está na saída nem na chegada: ele se dispõe para a gente é no meio da travessia.',
+          bg: '#1A2220',
+          ink: '#F2F5F3',
+          band: 'rgba(230, 184, 76, 0.85)',
+          bands: 'both',
+          font: 'serif'
+        },
+        solidao: {
+          title: 'Cem Anos de Solidão',
+          spineTitle: 'Cem Anos de Solidão',
+          author: 'Gabriel García Márquez',
+          shortAuthor: 'García Márquez',
+          year: 1967,
+          pages: '448',
+          rating: 5,
+          format: 'papel',
+          readDate: 'julho de 2025',
+          review: 'Precisei de uma árvore genealógica e não me arrependo de nada.',
+          bg: '#4E8B8A',
+          ink: '#0E2121',
+          band: 'rgba(15, 38, 38, 0.32)',
+          bands: 'top',
+          font: 'serif'
+        },
+        aneis: {
+          title: 'O Senhor dos Anéis',
+          spineTitle: 'O Senhor dos Anéis',
+          author: 'J. R. R. Tolkien',
+          shortAuthor: 'J. R. R. Tolkien',
+          year: 1954,
+          pages: '1.216',
+          rating: 5,
+          format: 'papel',
+          readDate: 'dezembro de 2024',
+          reread: true,
+          review: 'Todo fim de ano eu ameaço reler. Este ano cumpri.',
+          bg: '#2B3E44',
+          ink: '#EBF0F2',
+          band: 'rgba(213, 178, 99, 0.68)',
+          bands: 'both',
+          font: 'serif'
+        },
+        duna: {
+          title: 'Duna',
+          spineTitle: 'DUNA',
+          author: 'Frank Herbert',
+          shortAuthor: 'Frank Herbert',
+          year: 1965,
+          pages: '680',
+          rating: 4.5,
+          format: 'e-book',
+          readDate: 'agosto de 2025',
+          review: 'Política, ecologia e religião num deserto. Envelheceu melhor do que tinha direito.',
+          quote: 'O medo é o assassino da mente.',
+          bg: '#5D878A',
+          ink: '#F2F6F6',
+          bands: 'none',
+          font: 'sans',
+          uppercase: true
+        },
+        estrela: {
+          title: 'A Hora da Estrela',
+          spineTitle: 'A Hora da Estrela',
+          author: 'Clarice Lispector',
+          shortAuthor: 'Clarice Lispector',
+          year: 1977,
+          pages: '88',
+          rating: 5,
+          format: 'papel',
+          readDate: 'agosto de 2025',
+          review: 'Tão curto e tão incômodo. Macabéa fica.',
+          quote: 'Tudo no mundo começou com um sim.',
+          bg: '#C7D7DC',
+          ink: '#172328',
+          bands: 'none',
+          font: 'serif'
+        },
+        escuridao: {
+          title: 'A Mão Esquerda da Escuridão',
+          spineTitle: 'A Mão Esquerda',
+          author: 'Ursula K. Le Guin',
+          shortAuthor: 'Ursula K. Le Guin',
+          year: 1969,
+          pages: '304',
+          rating: 4.5,
+          format: 'e-book',
+          readDate: 'maio de 2025',
+          review: 'A travessia no gelo vale o livro inteiro. Ficção científica que escuta mais do que explica.',
+          bg: '#152C4A',
+          ink: '#E9F0F7',
+          bands: 'none',
+          font: 'sans'
+        },
+        casmurro: {
+          title: 'Dom Casmurro',
+          spineTitle: 'Dom Casmurro',
+          author: 'Machado de Assis',
+          shortAuthor: 'Machado de Assis',
+          year: 1899,
+          pages: '256',
+          rating: 5,
+          format: 'papel',
+          readDate: 'abril de 2025',
+          reread: true,
+          review: 'Releitura. Agora tenho certeza. Na próxima, terei certeza do contrário.',
+          quote: 'Olhos de cigana oblíqua e dissimulada.',
+          bg: '#5D6962',
+          ink: '#F2F5F3',
+          band: 'rgba(240, 244, 241, 0.34)',
+          bands: 'top',
+          font: 'serif'
+        },
+        bras: {
+          title: 'Memórias Póstumas de Brás Cubas',
+          spineTitle: 'Brás Cubas',
+          author: 'Machado de Assis',
+          shortAuthor: 'Machado de Assis',
+          year: 1881,
+          pages: '240',
+          rating: 4.5,
+          format: 'papel',
+          readDate: 'janeiro de 2025',
+          review: 'Capítulos de meia página, ironia seca e um narrador que ri na cara do leitor.',
+          bg: '#D9B738',
+          ink: '#19160A',
+          bands: 'none',
+          font: 'serif'
+        },
+        crime: {
+          title: 'Crime e Castigo',
+          spineTitle: 'Crime e Castigo',
+          author: 'Fiódor Dostoiévski',
+          shortAuthor: 'Fiódor Dostoiévski',
+          year: 1866,
+          pages: '592',
+          rating: 5,
+          format: 'papel',
+          readDate: 'setembro de 2024',
+          review: 'Febril do primeiro capítulo ao epílogo. Raskólnikov não dá trégua nem por duas páginas.',
+          bg: '#DCE3E0',
+          ink: '#141F1B',
+          band: 'rgba(26, 38, 33, 0.25)',
+          bands: 'top',
+          font: 'serif'
+        },
+        vidas: {
+          title: 'Vidas Secas',
+          spineTitle: 'Vidas Secas',
+          author: 'Graciliano Ramos',
+          shortAuthor: 'Graciliano Ramos',
+          year: 1938,
+          pages: '176',
+          rating: 4.5,
+          format: 'papel',
+          readDate: 'junho de 2025',
+          review: 'Seco como o título promete. Baleia me destruiu.',
+          bg: '#BCC6C1',
+          ink: '#16211D',
+          bands: 'none',
+          font: 'serif'
+        },
+        '1984': {
+          title: '1984',
+          spineTitle: '1984',
+          author: 'George Orwell',
+          shortAuthor: 'George Orwell',
+          year: 1949,
+          pages: '416',
+          rating: 4.5,
+          format: 'e-book',
+          readDate: 'março de 2025',
+          review: 'O terceiro ato continua sendo mais sufocante do que eu lembrava.',
+          bg: '#EFF3F1',
+          ink: '#111A16',
+          bands: 'none',
+          font: 'sans'
+        },
+        aia: {
+          title: 'O Conto da Aia',
+          spineTitle: 'O Conto da Aia',
+          author: 'Margaret Atwood',
+          shortAuthor: 'Margaret Atwood',
+          year: 1985,
+          pages: '368',
+          rating: 4,
+          format: 'papel',
+          readDate: 'fevereiro de 2025',
+          review: 'Incômodo justamente porque quase tudo ali parece banal demais para ser ficção.',
+          bg: '#9E2528',
+          ink: '#F9F4F4',
+          bands: 'none',
+          font: 'sans'
+        },
+        hobbit: {
+          title: 'O Hobbit',
+          spineTitle: 'O Hobbit',
+          author: 'J. R. R. Tolkien',
+          shortAuthor: 'J. R. R. Tolkien',
+          year: 1937,
+          pages: '336',
+          rating: 4.5,
+          format: 'papel',
+          readDate: 'novembro de 2024',
+          review: 'Ritmo de história contada em voz alta. Ainda é a melhor porta de entrada para a Terra-média.',
+          bg: '#2A5844',
+          ink: '#EDF3F0',
+          band: 'rgba(230, 184, 76, 0.72)',
+          bands: 'top',
+          font: 'serif'
+        },
+        sapiens: {
+          title: 'Sapiens',
+          spineTitle: 'SAPIENS',
+          author: 'Yuval Noah Harari',
+          shortAuthor: 'Yuval Noah Harari',
+          year: 2011,
+          pages: '464',
+          rating: 4,
+          format: 'e-book',
+          readDate: 'maio de 2024',
+          review: 'Divertido enquanto dura, frouxo quando se olha de perto.',
+          bg: '#E4EAE7',
+          ink: '#16211D',
+          bands: 'none',
+          font: 'sans',
+          uppercase: true,
+          tiltDeg: -7
+        }
       };
 
       const readout = document.getElementById('shelf-readout');
-      const spines = document.querySelectorAll('.spine-group');
+      const spines = [...document.querySelectorAll('.spine-group')];
+      const ORDER = spines.map((el) => el.dataset.book);
+      const spineByKey = new Map(spines.map((el) => [el.dataset.book, el]));
 
-      const pullSpine = (key) => {
+      const peek = document.getElementById('shelf-peek');
+      const peekScrim = document.getElementById('peek-scrim');
+      const peekBook = document.getElementById('peek-book');
+      const peekCover = document.getElementById('peek-cover');
+      const peekCoverAuthor = document.getElementById('peek-cover-author');
+      const peekCoverTitle = document.getElementById('peek-cover-title');
+      const peekCoverYear = document.getElementById('peek-cover-year');
+      const peekSpine = document.getElementById('peek-spine');
+      const peekSpineTitle = document.getElementById('peek-spine-title');
+      const peekPage = document.getElementById('peek-page');
+      const peekTitle = document.getElementById('peek-title');
+      const peekAuthor = document.getElementById('peek-author');
+      const peekMeta = document.getElementById('peek-meta');
+      const peekStars = document.getElementById('peek-stars');
+      const peekRatingLabel = document.getElementById('peek-rating-label');
+      const peekLogMeta = document.getElementById('peek-log-meta');
+      const peekReview = document.getElementById('peek-review');
+      const peekQuoteWrap = document.getElementById('peek-quote-wrap');
+      const peekQuote = document.getElementById('peek-quote');
+      const peekClose = document.getElementById('peek-close');
+      const peekShelve = document.getElementById('peek-shelve');
+      const peekPrev = document.getElementById('peek-prev');
+      const peekNext = document.getElementById('peek-next');
+
+      const PERSPECTIVE = 'perspective(1400px)';
+      const PAGE_PERSPECTIVE = 'perspective(2600px)';
+      const FOCUSABLE = 'button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+      const isWide = () => window.matchMedia('(min-width: 760px)').matches;
+      const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+      const isReduced = () => Boolean(reducedMotion?.matches);
+
+      let activeKey = null;
+      let closing = false;
+      let openedByKeyboard = false;
+
+      const formatRating = (n) => String(n).replace('.', ',');
+
+      const setReadout = (key) => {
+        const b = BOOKS[key];
+        if (!b) return;
+        readout.replaceChildren();
+        const strong = document.createElement('strong');
+        strong.textContent = b.title;
+        readout.append(strong, `, ${b.shortAuthor}, ${b.pages} p., nota ${formatRating(b.rating)}`);
+      };
+
+      const renderStars = (rating) => {
+        const parts = [];
+        for (let i = 1; i <= 5; i += 1) {
+          const full = rating >= i;
+          const half = !full && rating >= i - 0.5;
+          const id = `star-half-${i}`;
+          if (full) {
+            parts.push('<svg viewBox="0 0 20 20" fill="currentColor"><path d="M10 1.8l2.5 5.1 5.6.8-4.1 4 1 5.6L10 14.6l-5 2.7 1-5.6-4.1-4 5.6-.8L10 1.8Z"/></svg>');
+          } else if (half) {
+            parts.push(`<svg viewBox="0 0 20 20"><defs><clipPath id="${id}"><rect x="0" y="0" width="10" height="20"/></clipPath></defs><path d="M10 1.8l2.5 5.1 5.6.8-4.1 4 1 5.6L10 14.6l-5 2.7 1-5.6-4.1-4 5.6-.8L10 1.8Z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10 1.8l2.5 5.1 5.6.8-4.1 4 1 5.6L10 14.6l-5 2.7 1-5.6-4.1-4 5.6-.8L10 1.8Z" fill="currentColor" clip-path="url(#${id})"/></svg>`);
+          } else {
+            parts.push('<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M10 1.8l2.5 5.1 5.6.8-4.1 4 1 5.6L10 14.6l-5 2.7 1-5.6-4.1-4 5.6-.8L10 1.8Z"/></svg>');
+          }
+        }
+        peekStars.innerHTML = parts.join('');
+      };
+
+      const renderBook = (key) => {
+        const b = BOOKS[key];
+        if (!b) return;
+        peekBook.style.setProperty('--cover-bg', b.bg);
+        peekBook.style.setProperty('--cover-ink', b.ink);
+        peekBook.style.setProperty('--cover-band', b.band || 'transparent');
+        peekBook.dataset.font = b.font;
+        peekBook.dataset.bands = b.bands;
+        peekBook.dataset.uppercase = b.uppercase ? 'true' : 'false';
+
+        peekCoverAuthor.textContent = b.author;
+        peekCoverTitle.textContent = b.title;
+        peekCoverYear.textContent = String(b.year);
+        peekSpineTitle.textContent = b.spineTitle;
+
+        peekTitle.textContent = b.title;
+        peekAuthor.textContent = b.author;
+        peekMeta.textContent = `${b.year}, ${b.pages} páginas, ${b.format}`;
+        renderStars(b.rating);
+        peekRatingLabel.textContent = `${formatRating(b.rating)} de 5`;
+        peekLogMeta.textContent = `${b.reread ? 'Releu' : 'Leu'} em ${b.readDate}`;
+        peekReview.textContent = b.review;
+
+        if (b.quote) {
+          peekQuote.textContent = `“${b.quote}”`;
+          peekQuoteWrap.hidden = false;
+        } else {
+          peekQuote.textContent = '';
+          peekQuoteWrap.hidden = true;
+        }
+      };
+
+      const setSpineState = (pulledKey, outKey) => {
         spines.forEach((s) => {
-          const active = s.dataset.book === key;
-          s.dataset.pulled = String(active);
-          s.setAttribute('aria-pressed', String(active));
+          const isPulled = s.dataset.book === pulledKey;
+          const isOut = s.dataset.book === outKey;
+          s.dataset.pulled = String(isPulled);
+          s.dataset.out = String(isOut);
+          s.setAttribute('aria-pressed', String(isPulled));
         });
-        if (BOOKS[key]) readout.innerHTML = BOOKS[key];
+      };
+
+      const originFrames = (origin, slot, book, rectOverride = null) => {
+        const o = rectOverride || origin.getBoundingClientRect();
+        const s = slot.getBoundingClientRect();
+        const rect = origin.querySelector('rect');
+        const rw = rect ? Number(rect.getAttribute('width')) : 42;
+        const rh = rect ? Number(rect.getAttribute('height')) : 170;
+        const tilt = book.tiltDeg || 0;
+        const rad = Math.abs((tilt * Math.PI) / 180);
+        const trueHeight = tilt ? o.height / (Math.cos(rad) + (rw / rh) * Math.sin(rad)) : o.height;
+        const scale = trueHeight / s.height;
+        const dx = o.left + o.width / 2 - (s.left + s.width / 2);
+        const dy = o.top + o.height / 2 - (s.top + s.height / 2);
+        const lift = Math.min(54, trueHeight * 0.28);
+        const depth = Math.max(26, Math.min(92, (rw / rh) * s.height));
+        const at = (x, y, k, ry, rz) =>
+          `translate(${x}px, ${y}px) ${PERSPECTIVE} scale3d(${k}, ${k}, ${k}) rotateZ(${rz}deg) rotateY(${ry}deg)`;
+        return {
+          depth,
+          frames: [
+            { transform: at(dx, dy, scale, 90, tilt), offset: 0, easing: 'cubic-bezier(.2, .7, .3, 1)' },
+            { transform: at(dx, dy - lift, scale * 1.04, 90, tilt * 0.6), offset: 0.2, easing: 'cubic-bezier(.45, 0, .55, 1)' },
+            { transform: at(dx * 0.35, dy * 0.35 - lift * 0.6, 0.35 * scale + 0.65, 40, tilt * 0.15), offset: 0.62, easing: 'cubic-bezier(.2, .6, .25, 1)' },
+            { transform: at(0, 0, 1, 0, 0), offset: 1 }
+          ]
+        };
+      };
+
+      const pageFrames = () => {
+        const axis = isWide() ? 'rotateY' : 'rotateX';
+        const sign = isWide() ? -1 : 1;
+        return [
+          { transform: `${PAGE_PERSPECTIVE} ${axis}(${sign * 90}deg)`, opacity: 0 },
+          { transform: `${PAGE_PERSPECTIVE} ${axis}(${sign * 62}deg)`, opacity: 1, offset: 0.22 },
+          { transform: `${PAGE_PERSPECTIVE} ${axis}(0deg)`, opacity: 1 }
+        ];
+      };
+
+      const finishAnimations = () => {
+        [peek, peekScrim, peekBook, peekPage].forEach((el) => {
+          el.getAnimations?.().forEach((a) => a.cancel());
+        });
+      };
+
+      const isVisibleOnScreen = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth;
+      };
+
+      const pullSpine = (key, byKeyboard = false) => {
+        const b = BOOKS[key];
+        const origin = spineByKey.get(key);
+        if (!b || !origin || closing) return;
+
+        openedByKeyboard = byKeyboard;
+        activeKey = key;
+        setReadout(key);
+        renderBook(key);
+        finishAnimations();
+
+        const startRect = origin.getBoundingClientRect();
+        const originVisible = isVisibleOnScreen(origin);
+        const rect = origin.querySelector('rect');
+        const rw = rect ? Number(rect.getAttribute('width')) : 42;
+        const rh = rect ? Number(rect.getAttribute('height')) : 170;
+
+        peek.hidden = false;
+        document.body.classList.add('peek-locked');
+        setSpineState(key, key);
+
+        const s = peekBook.getBoundingClientRect();
+        const fallbackDepth = Math.max(26, Math.min(92, (rw / rh) * (s.height || 340)));
+        peekBook.style.setProperty('--d', `${fallbackDepth}px`);
+
+        if (!isReduced() && typeof peekBook.animate === 'function' && originVisible) {
+          const { depth, frames } = originFrames(origin, peekBook, b, startRect);
+          peekBook.style.setProperty('--d', `${depth}px`);
+          peekScrim.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 280, easing: 'ease-out' });
+          peekBook.animate(frames, { duration: 860 });
+          peekPage.animate(pageFrames(), { duration: 520, delay: 560, easing: 'cubic-bezier(.2, .8, .2, 1)', fill: 'backwards' });
+        }
+
+        peekClose.focus({ preventScroll: true });
+      };
+
+      const stepBook = (delta) => {
+        if (!activeKey || closing) return;
+        const idx = ORDER.indexOf(activeKey);
+        const nextKey = ORDER[(idx + delta + ORDER.length) % ORDER.length];
+        const nextOrigin = spineByKey.get(nextKey);
+        activeKey = nextKey;
+        setReadout(nextKey);
+        renderBook(nextKey);
+        setSpineState(nextKey, nextKey);
+        nextOrigin?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+
+        const rect = nextOrigin?.querySelector('rect');
+        if (rect) {
+          const rw = Number(rect.getAttribute('width'));
+          const rh = Number(rect.getAttribute('height'));
+          const s = peekBook.getBoundingClientRect();
+          peekBook.style.setProperty('--d', `${Math.max(26, Math.min(92, (rw / rh) * (s.height || 340)))}px`);
+        }
+
+        if (!isReduced() && typeof peekBook.animate === 'function') {
+          const shift = delta > 0 ? 18 : -18;
+          peekBook.animate(
+            [
+              { transform: `translateX(${shift}px) ${PERSPECTIVE} rotateY(${delta > 0 ? -14 : 14}deg)`, opacity: 0.4 },
+              { transform: `translateX(0) ${PERSPECTIVE} rotateY(0deg)`, opacity: 1 }
+            ],
+            { duration: 240, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+          );
+          peekPage.animate(
+            [{ opacity: 0.35, transform: `translateX(${shift * 0.5}px)` }, { opacity: 1, transform: 'translateX(0)' }],
+            { duration: 220, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+          );
+        }
+      };
+
+      const closePeek = async (viaKeyboard = false) => {
+        if (!activeKey || closing) return;
+        closing = true;
+        const key = activeKey;
+        const origin = spineByKey.get(key);
+        const b = BOOKS[key];
+
+        if (!isReduced() && typeof peekBook.animate === 'function' && origin && isVisibleOnScreen(origin)) {
+          finishAnimations();
+          const { depth, frames } = originFrames(origin, peekBook, b);
+          peekBook.style.setProperty('--d', `${depth}px`);
+          try {
+            await peekPage.animate([...pageFrames()].reverse(), { duration: 200, easing: 'ease-in', fill: 'forwards' }).finished;
+            peekScrim.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 420, easing: 'ease-in', fill: 'forwards' });
+            await peekBook.animate(
+              [...frames].reverse().map((f) => ({ ...f, offset: 1 - f.offset })),
+              { duration: 500, easing: 'cubic-bezier(.5, 0, .3, 1)', fill: 'forwards' }
+            ).finished;
+          } catch {}
+        }
+
+        finishAnimations();
+        peek.hidden = true;
+        document.body.classList.remove('peek-locked');
+        setSpineState(null, null);
+        activeKey = null;
+        closing = false;
+
+        if ((openedByKeyboard || viaKeyboard) && origin) {
+          origin.focus({ preventScroll: true });
+        }
       };
 
       spines.forEach((s) => {
+        s.addEventListener('pointerenter', () => {
+          if (!activeKey) setReadout(s.dataset.book);
+        });
         s.addEventListener('click', () => {
-          pullSpine(s.dataset.book);
           s.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          pullSpine(s.dataset.book, false);
         });
         s.addEventListener('focus', () => {
+          if (!activeKey) setReadout(s.dataset.book);
           s.scrollIntoView({ block: 'nearest', inline: 'nearest' });
         });
         s.addEventListener('keydown', (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            pullSpine(s.dataset.book);
+            pullSpine(s.dataset.book, true);
           }
         });
       });
 
+      peek.addEventListener('click', (e) => {
+        if (e.target === peek || e.target.hasAttribute('data-peek-close')) closePeek(false);
+      });
+      peekClose.addEventListener('click', () => closePeek(false));
+      peekShelve.addEventListener('click', () => closePeek(false));
+      peekPrev.addEventListener('click', () => stepBook(-1));
+      peekNext.addEventListener('click', () => stepBook(1));
+
+      window.addEventListener('keydown', (e) => {
+        if (!activeKey) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          closePeek(true);
+          return;
+        }
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          stepBook(-1);
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          stepBook(1);
+          return;
+        }
+        if (e.key === 'Tab') {
+          const list = [...peek.querySelectorAll(FOCUSABLE)].filter((el) => !el.hidden);
+          if (!list.length) return;
+          const first = list[0];
+          const last = list[list.length - 1];
+          const active = document.activeElement;
+          if (!peek.contains(active)) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
+          } else if (e.shiftKey && active === first) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && active === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+      });
+
       const demoVideo = document.querySelector('.video-frame video');
-      const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
       if (demoVideo && reducedMotion) {
         const syncMotion = () => {
           if (reducedMotion.matches) {
