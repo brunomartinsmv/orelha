@@ -166,6 +166,8 @@ test('site/index.html e site/styles.css corrigem ARIA da estante, rotação de S
   const heroLead = html.match(/<p class="hero-lead">([\s\S]*?)<\/p>/)?.[1] || '';
   assert.ok(heroLead.trim().length > 0, 'hero-lead presente');
   assert.doesNotMatch(heroLead, /\b(Node\.js|SQLite|Tailscale)\b/, 'copy principal do hero não mistura jargão técnico de stack');
+  assert.doesNotMatch(html, /class="plate-caption"/, 'legendas redundantes de mídia removidas do site');
+  assert.doesNotMatch(html, /class="margin-note"/, 'nota de retrospectiva removida do site');
 });
 
 test('invariantes de sheets.js, peek.js e views corrigidas', () => {
@@ -200,6 +202,7 @@ test('invariantes de sheets.js, peek.js e views corrigidas', () => {
 
   const settings = read('public', 'app', 'views', 'settings.js');
   assert.match(settings, /if \(!data\)\s*\{[\s\S]*?<div class="skel"/, 'SettingsView mostra carregamento enquanto !data');
+  assert.match(settings, /<h2>Retrospectiva anual<\/h2>[\s\S]*?\/numeros\?modo=retrospectiva/, 'SettingsView oferece acesso à retrospectiva anual');
 
   const stats = read('public', 'app', 'views', 'stats.js');
   assert.match(stats, /useEffect\(\(\) => setActive\(null\), \[title, items\.length, resetKey\]\);/, 'BarChart reseta seleção ao trocar período');

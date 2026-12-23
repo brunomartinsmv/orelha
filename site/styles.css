@@ -828,13 +828,6 @@ body.peek-locked {
   border: 1px solid #1E2E27;
 }
 
-.plate-caption {
-  margin: 10px 0 0;
-  font-size: var(--size-meta);
-  color: var(--ink-muted);
-  line-height: 1.48;
-}
-
 .spread-copy h2 {
   margin: 0 0 14px;
   font-family: var(--font-serif);
@@ -857,28 +850,6 @@ body.peek-locked {
 
 .spread-copy p:last-child {
   margin-bottom: 0;
-}
-
-/* Nota marginal com filete em latão */
-.margin-note {
-  margin-top: 20px;
-  padding: 2px 0 2px 16px;
-  border-left: 2px solid var(--brass-dark);
-}
-
-.margin-note-title {
-  margin: 0 0 4px;
-  font-size: var(--size-meta);
-  font-weight: 600;
-  color: var(--brass-dark);
-}
-
-.margin-note p {
-  margin: 0;
-  font-family: var(--font-sans);
-  font-size: var(--size-ui);
-  line-height: 1.54;
-  color: var(--ink-muted);
 }
 
 /* Ledger técnico */
