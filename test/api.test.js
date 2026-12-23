@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { freePort } from './free-port.js';
 
 const dataDir = mkdtempSync(join(tmpdir(), 'orelha-test-'));
 process.env.ORELHA_DATA_DIR = dataDir;
@@ -23,7 +24,7 @@ let server, base, port;
 
 before(async () => {
   // A porta precisa ser conhecida antes, porque entra na lista de hosts permitidos.
-  port = 40000 + Math.floor(Math.random() * 20000);
+  port = await freePort();
   server = createApp({
     port,
     publicPort: 8443,

@@ -5,6 +5,7 @@ import {
   asDate,
   asInt,
   checkLogConflict,
+  checkQuoteConflict,
   clampText,
   ensureShelf,
   findSyncOp,
@@ -162,18 +163,49 @@ export function addQuote(bookId, body) {
   });
 }
 
+export function updateQuote(id, body) {
+  const opId = parseOpId(body.op_id);
+  return transaction(() => {
+    const scope = `quote:${id}`;
+    const replayed = findSyncOp(opId, 'update_quote', scope);
+    if (replayed) return replayed;
+    const existing = db.prepare('SELECT * FROM quotes WHERE id = ?').get(id);
+    if (!existing) throw new HttpError(404, 'Trecho não encontrado.');
+    checkQuoteConflict(existing, body.expected);
+    const text = body.text === undefined ? existing.text : clampText(body.text, 5000);
+    if (!text) throw new HttpError(400, 'Escreva o trecho.');
+    const page = body.page === undefined ? existing.page : asInt(body.page, { min: 0, message: 'Página inválida.' });
+    db.prepare('UPDATE quotes SET text = ?, page = ? WHERE id = ?').run(text, page, id);
+    const result = db.prepare('SELECT * FROM quotes WHERE id = ?').get(id);
+    saveSyncOp(opId, 'update_quote', scope, result);
+    return result;
+  });
+}
+
 export function deleteQuote(id, rawOpId = null) {
   const opId = parseOpId(rawOpId);
   return transaction(() => {
     const scope = `quote:${id}`;
     const replayed = findSyncOp(opId, 'delete_quote', scope);
     if (replayed) return replayed;
-    const existing = db.prepare('SELECT id, book_id FROM quotes WHERE id = ?').get(id);
+    const existing = db.prepare('SELECT id, book_id, source_key FROM quotes WHERE id = ?').get(id);
+    if (existing?.source_key) {
+      db.prepare('INSERT INTO dismissed_quotes (source_key) VALUES (?) ON CONFLICT DO NOTHING').run(existing.source_key);
+    }
     db.prepare('DELETE FROM quotes WHERE id = ?').run(id);
     const result = { ok: true, id, book_id: existing?.book_id ?? null };
     saveSyncOp(opId, 'delete_quote', scope, result);
     return result;
   });
+}
+
+// Um trecho do próprio caderno por dia, em rodízio.
+export function ownDailyQuote(day) {
+  const { n } = db.prepare('SELECT COUNT(*) AS n FROM quotes').get();
+  if (!n) return null;
+  const index = Math.floor(Date.parse(day) / 86_400_000) % n;
+  const row = db.prepare('SELECT * FROM quotes ORDER BY id LIMIT 1 OFFSET ?').get(index);
+  return { quote_id: row.id, text: row.text, page: row.page, book: presentBook(getBookRow(row.book_id)) };
 }
 
 export function allQuotes() {

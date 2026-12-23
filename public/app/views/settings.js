@@ -1,6 +1,7 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, invalidate, onTheme, plural, savedTheme, setTheme, toast, useFetch } from '../lib.js';
-import { ErrorBox, PageHeader } from '../ui.js';
+import { act, api, invalidate, num, onTheme, plural, savedTheme, setTheme, toast, useFetch } from '../lib.js';
+import { ErrorBox, PageHeader, Toggle } from '../ui.js';
+import { discardReadingSession, ShortcutsSheet, useReadingSession } from '../sheets.js';
 
 export function SettingsView() {
   const { data, error } = useFetch('/profile');
@@ -11,6 +12,9 @@ export function SettingsView() {
   const [importing, setImporting] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPace, setSavingPace] = useState(false);
+  const [ambiguous, setAmbiguous] = useState([]);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const session = useReadingSession();
   const fileRef = useRef(null);
   const [theme, setThemeState] = useState(savedTheme);
   useEffect(() => onTheme(setThemeState), []);
@@ -31,13 +35,13 @@ export function SettingsView() {
 
   if (error && !data) {
     return html`<main class="page">
-      <${PageHeader} title="Ajustes" back=${true} />
+      <${PageHeader} title="Ajustes" back="/voce" />
       <div style="margin-top:16px"><${ErrorBox} error=${error} onRetry=${invalidate} /></div>
     </main>`;
   }
   if (!data) {
     return html`<main class="page">
-      <${PageHeader} title="Ajustes" back=${true} />
+      <${PageHeader} title="Ajustes" back="/voce" />
       <div class="settings-list" aria-hidden="true">
         <div class="skel" style="height:180px;margin-top:16px"></div>
         <div class="skel" style="height:140px;margin-top:16px"></div>
@@ -66,6 +70,12 @@ export function SettingsView() {
     setSavingPace(false);
   };
 
+  const saveOption = (body) => act(() => api('/settings', { method: 'PUT', body }), 'Salvo.');
+  const setTimer = async (on) => {
+    if (!on && session && !confirm(`Há uma sessão aberta em ${session.title}. Desligar e descartar o tempo?`)) return;
+    if (await saveOption({ reading_timer: on }) && !on) discardReadingSession();
+  };
+
   const importFile = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -82,7 +92,16 @@ export function SettingsView() {
     } finally {
       setImporting(false);
     }
-    if (result) {
+    if (result?.format === 'Kindle') {
+      const parts = [
+        plural(result.quotes_added, 'trecho novo', 'trechos novos'),
+        ...(result.quotes_updated ? [plural(result.quotes_updated, 'trecho estendido', 'trechos estendidos')] : []),
+        ...(result.books_added ? [plural(result.books_added, 'livro novo', 'livros novos')] : []),
+        ...(result.quotes_known ? [`${num(result.quotes_known)} já importados`] : []),
+      ];
+      toast(`Kindle: ${parts.join(', ')}.`);
+      setAmbiguous(result.ambiguous);
+    } else if (result) {
       const parts = [
         plural(result.books_added, 'livro novo', 'livros novos'),
         plural(result.logs_added, 'registro', 'registros'),
@@ -96,7 +115,7 @@ export function SettingsView() {
   };
 
   return html`<main class="page">
-    <${PageHeader} title="Ajustes" back=${true} />
+    <${PageHeader} title="Ajustes" back="/voce" />
 
     <div class="settings-list">
       <form class="setting-block" onSubmit=${save}>
@@ -132,11 +151,33 @@ export function SettingsView() {
       </div>
 
       <div class="setting-block">
+        <h2>Trecho na tela inicial</h2>
+        <p>Um por dia. Enquanto o seu caderno estiver vazio, vale o Wikiquote.</p>
+        <div class="seg" role="group" aria-label="Origem do trecho na tela inicial">
+          ${[['wikiquote', 'Wikiquote'], ['own', 'Meus trechos']].map(([id, label]) => html`<button key=${id} type="button" class=${data.home_quote === id ? 'on' : ''} aria-pressed=${data.home_quote === id} onClick=${() => saveOption({ home_quote: id })}>${label}</button>`)}
+        </div>
+      </div>
+
+      <div class="setting-block">
+        <h2>Cronômetro de leitura</h2>
+        <p>Mede quanto tempo você lê e calcula as páginas por hora. Aparece nos livros que você está lendo.</p>
+        <${Toggle} label="Mostrar cronômetro" checked=${data.reading_timer} onChange=${setTimer} />
+      </div>
+
+      <div class="setting-block">
+        <h2>Capas da Apple Books</h2>
+        <p>Procura na Apple as capas que a Open Library não tem, enviando título, autor e ISBN desses livros. A Apple libera essas imagens para divulgar a loja, então use só no seu Orelha particular.</p>
+        <${Toggle} label="Buscar capas na Apple Books" checked=${data.apple_covers} onChange=${(on) => saveOption({ apple_covers: on })} />
+      </div>
+
+      <div class="setting-block">
         <h2>Importar leituras</h2>
-        <p>Traga seu histórico em CSV do Skoob, Goodreads ou StoryGraph, ou restaure um backup do Orelha (JSON ou CSV).</p>
+        <p>Traga seu histórico em CSV do Skoob, Goodreads ou StoryGraph, os destaques do Kindle, ou restaure um backup do Orelha (JSON ou CSV).</p>
         <button class="btn" disabled=${importing} onClick=${() => fileRef.current.click()}>${importing ? 'Importando…' : 'Escolher arquivo'}</button>
-        <input ref=${fileRef} type="file" accept=".csv,.json,text/csv,application/json" hidden onChange=${importFile} />
+        <input ref=${fileRef} type="file" accept=".csv,.json,.txt,text/csv,application/json,text/plain" hidden onChange=${importFile} />
+        ${ambiguous.length > 0 && html`<p role="status" style="margin-top:12px">Ficaram de fora os destaques de ${ambiguous.join('; ')}, porque há mais de um livro parecido na estante. Ajuste o título do que não é e envie o arquivo de novo.</p>`}
         <p class="muted" style="font-size:13px;margin:10px 0 0">No Skoob, exporte sua estante em CSV por uma extensão de navegador (como Skoob para Goodreads) e envie o arquivo aqui.</p>
+        <p class="muted" style="font-size:13px;margin:6px 0 0">No Kindle, ligue o aparelho ao computador e envie o arquivo <code>My Clippings.txt</code>, da pasta <code>documents</code>. Pode reenviar quando quiser: só entram os destaques novos.</p>
       </div>
 
       <div class="setting-block">
@@ -147,8 +188,16 @@ export function SettingsView() {
           <a class="btn small" href="/api/export.json" download>Baixar JSON</a>
         </div>
       </div>
+
+      <div class="desktop-only">
+        <div class="setting-block">
+          <h2>Teclado</h2>
+          <button type="button" class="btn small" onClick=${() => setShortcutsOpen(true)}>Ver atalhos de teclado</button>
+        </div>
+      </div>
     </div>
 
-    <p class="muted" style="font-size:13px;margin-top:24px;max-width:540px">Dados de livros e capas: <a href="https://openlibrary.org" style="text-decoration:underline" target="_blank" rel="noreferrer">Open Library</a> e BrasilAPI.</p>
+    ${shortcutsOpen && html`<${ShortcutsSheet} onClose=${() => setShortcutsOpen(false)} />`}
+    <p class="muted" style="font-size:13px;margin-top:24px;max-width:540px">Dados de livros e capas: <a href="https://openlibrary.org" style="text-decoration:underline" target="_blank" rel="noreferrer">Open Library</a>, BrasilAPI e <a href="https://www.apple.com/br/apple-books/" style="text-decoration:underline" target="_blank" rel="noreferrer">Apple Books</a>.</p>
   </main>`;
 }

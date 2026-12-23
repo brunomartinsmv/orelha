@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { db, transaction } from '../db.js';
 import * as ol from '../openlibrary.js';
 import * as rec from '../recommend.js';
+import { authorsMatch, sameTitle } from '../text.js';
 import {
   BOOK_SELECT,
   HttpError,
@@ -25,11 +26,12 @@ export function upsertFromOl(doc) {
   if (!doc.ol_key) {
     const existing = doc.isbn && db.prepare('SELECT id FROM books WHERE isbn = ?').get(doc.isbn);
     if (existing) return existing.id;
-    const id = `b_${randomUUID().slice(0, 12)}`;
-    db.prepare(`INSERT INTO books (id, title, title_is_pt, subtitle, authors, year, pages, isbn, cover_isbn, description, subjects, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    // Sem ISBN, o identificador da loja evita um cadastro novo a cada busca.
+    const id = doc.apple_id ? `ap_${doc.apple_id}` : `b_${randomUUID().slice(0, 12)}`;
+    db.prepare(`INSERT INTO books (id, title, title_is_pt, subtitle, authors, year, pages, isbn, cover_id, cover_isbn, description, subjects, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`)
       .run(id, doc.title, doc.title_is_pt || 0, doc.subtitle ?? null, JSON.stringify(doc.authors || []), doc.year ?? null,
-        doc.pages ?? null, doc.isbn ?? null, doc.cover_isbn ?? null, doc.description ?? null,
+        doc.pages ?? null, doc.isbn ?? null, doc.cover_id ?? null, doc.cover_isbn ?? null, doc.description ?? null,
         JSON.stringify(doc.subjects || []), doc.source || 'brasilapi');
     return id;
   }
@@ -70,7 +72,7 @@ export function presentDocs(docs, { excludeId } = {}) {
 export function searchLocal(q) {
   if (!q?.trim()) return [];
   return db.prepare(`${BOOK_SELECT} WHERE b.source != 'openlibrary' AND b.title LIKE ?
-    AND ((b.source NOT IN ('wikidata', 'series') AND substr(b.id, 1, 2) != 's_')
+    AND ((b.source NOT IN ('wikidata', 'series', 'applebooks') AND substr(b.id, 1, 2) != 's_')
       OR s.status IS NOT NULL OR s.owned_formats != '[]'
       OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
       OR EXISTS (SELECT 1 FROM list_items li WHERE li.book_id = b.id)
@@ -86,9 +88,10 @@ export async function search(q) {
   if (!q?.trim()) return [];
   maybePruneExpiredApiCache();
   const docs = await ol.searchBooks(q);
-  const results = transaction(() => presentDocs(docs));
   // O que já está na sua estante também aparece mesmo sem cadastro na Open Library.
   const local = searchLocal(q);
+  const isLocal = (doc) => local.some((b) => sameTitle(b.title, doc.title) && authorsMatch(b.authors, doc.authors));
+  const results = transaction(() => presentDocs(docs.filter((d) => d.source !== 'applebooks' || !isLocal(d))));
   const seen = new Set(results.map((b) => b.id));
   return [...local.filter((r) => !seen.has(r.id)), ...results];
 }

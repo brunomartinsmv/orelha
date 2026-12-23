@@ -4,6 +4,8 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { COVERS_DIR, db, transaction } from './db.js';
 import { HttpError, OWNED_FORMATS, parseOwnedFormats } from './library.js';
+import { importSettings } from './library/settings.js';
+import { importKindle, isKindleClippings } from './kindle.js';
 import * as ol from './openlibrary.js';
 import {
   authorsMatch,
@@ -592,6 +594,8 @@ function safeInt(v, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
   return Number.isInteger(n) && n >= min && n <= max ? n : null;
 }
 
+const safeSourceKey = (v) => (typeof v === 'string' && /^kindle:[0-9a-f]{40}$/.test(v) ? v : null);
+
 function safeRating(v) {
   return safeInt(v, { min: 1, max: 10 });
 }
@@ -945,11 +949,15 @@ export function importOrelhaJson(data) {
       if (!bookId || page === null || !onDay) { result.skipped++; continue; }
       const demo = p.demo ? 1 : 0;
       const bookProgress = preexistingProgressByBook.get(bookId) || [];
-      const match = bookProgress.find((c) => !usedProgressIds.has(c.id) && c.page === page && c.on_day === onDay);
+      const seconds = safeInt(p.duration_seconds, { min: 1, max: 86_400 });
+      const startPage = seconds === null ? null : safeInt(p.start_page);
+      const match = bookProgress.find((c) => !usedProgressIds.has(c.id) && c.page === page && c.on_day === onDay
+        && (c.duration_seconds ?? null) === seconds);
       if (match) {
         usedProgressIds.add(match.id);
       } else {
-        db.prepare('INSERT INTO progress (book_id, page, on_day, demo) VALUES (?, ?, ?, ?)').run(bookId, page, onDay, demo);
+        db.prepare('INSERT INTO progress (book_id, page, on_day, start_page, duration_seconds, demo) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(bookId, page, onDay, startPage, seconds, demo);
       }
     }
 
@@ -960,15 +968,23 @@ export function importOrelhaJson(data) {
       if (!bookId || !text) { result.skipped++; continue; }
       const demo = q.demo ? 1 : 0;
       const createdAt = safeTimestamp(q.created_at);
+      const sourceKey = safeSourceKey(q.source_key);
+      const sameSource = sourceKey && db.prepare('SELECT id FROM quotes WHERE source_key = ?').get(sourceKey);
       const bookQuotes = preexistingQuotesByBook.get(bookId) || [];
-      const match = bookQuotes.find((c) => !usedQuoteIds.has(c.id) && c.text === text && (c.page ?? null) === page);
+      const match = sameSource || bookQuotes.find((c) => !usedQuoteIds.has(c.id) && c.text === text && (c.page ?? null) === page);
       if (match) {
         usedQuoteIds.add(match.id);
+        if (sourceKey && !sameSource) db.prepare('UPDATE quotes SET source_key = COALESCE(source_key, ?) WHERE id = ?').run(sourceKey, match.id);
       } else {
-        db.prepare(`INSERT INTO quotes (book_id, text, page, demo, created_at)
-          VALUES (?, ?, ?, ?, COALESCE(?, datetime('now')))`).run(bookId, text, page, demo, createdAt);
+        db.prepare(`INSERT INTO quotes (book_id, text, page, source_key, demo, created_at)
+          VALUES (?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`).run(bookId, text, page, sourceKey, demo, createdAt);
         result.quotes_added++;
       }
+    }
+
+    for (const d of Array.isArray(data.dismissed_quotes) ? data.dismissed_quotes : []) {
+      const key = safeSourceKey(d?.source_key);
+      if (key) db.prepare('INSERT INTO dismissed_quotes (source_key) VALUES (?) ON CONFLICT DO NOTHING').run(key);
     }
 
     const listIdMap = new Map();
@@ -1189,6 +1205,8 @@ export function importOrelhaJson(data) {
         .run(colId, bookId, pos, volLabel, volKey);
     }
 
+    importSettings(data.settings);
+
     const incomingLoans = [];
     for (const ln of Array.isArray(data.loans) ? data.loans : []) {
       const bookId = bookIdMap.get(safeBookId(ln?.book_id));
@@ -1274,6 +1292,11 @@ export function importData(text) {
     }
     return importOrelhaJson(parsed);
   }
+  if (isKindleClippings(clean)) {
+    const result = importKindle(clean);
+    if (result.books_added) enrichImported().catch((err) => console.warn(`Enriquecimento falhou: ${err.message}`));
+    return result;
+  }
   return importCsv(clean);
 }
 
@@ -1320,7 +1343,7 @@ export async function enrichImported({ delayMs = 1200 } = {}) {
       try {
         const authors = parseJsonArray(book.authors);
         const query = book.isbn || `${book.title.split(/[:(]/)[0]} ${authors[0] || ''}`.trim();
-        const docs = query ? await ol.searchBooks(query) : [];
+        const docs = query ? await ol.searchBooks(query, { appleBooks: false }) : [];
         if (book.source === 'catalogue') {
           const doc = catalogueCover(book, docs);
           db.prepare(`UPDATE books SET cover_id = ?, details_at = datetime('now') WHERE id = ?

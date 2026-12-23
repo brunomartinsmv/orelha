@@ -10,6 +10,7 @@ import {
   presentBook,
   requireBook,
 } from './shared.js';
+import { appleCoversEnabled, exportSettings, homeQuoteSource, readingTimerEnabled } from './settings.js';
 
 export function setFavorite(slot, bookId) {
   if (![1, 2, 3, 4].includes(slot)) throw new HttpError(400, 'Espaço inválido.');
@@ -64,11 +65,32 @@ export function profile() {
     favorites: favorites(),
     goal: goal(),
     reading_pace: readingPace(),
+    home_quote: homeQuoteSource(),
+    reading_timer: readingTimerEnabled(),
+    apple_covers: appleCoversEnabled(),
     demo: hasDemoData(),
   };
 }
 
 // ---- Números ----
+
+// Tempo e ritmo medidos pelo cronômetro. Registros manuais de página não têm duração e ficam de fora.
+export function readingTime({ bookId = null, year = null } = {}) {
+  if (!readingTimerEnabled()) return null;
+  const row = db.prepare(`SELECT COUNT(*) AS sessions, SUM(duration_seconds) AS seconds,
+      SUM(CASE WHEN start_page IS NOT NULL THEN MAX(page - start_page, 0) END) AS pages,
+      SUM(CASE WHEN start_page IS NOT NULL THEN duration_seconds END) AS paced_seconds
+    FROM progress
+    WHERE duration_seconds IS NOT NULL AND (?1 IS NULL OR book_id = ?1) AND (?2 IS NULL OR substr(on_day, 1, 4) = ?2)`)
+    .get(bookId, year);
+  if (!row.sessions) return null;
+  return {
+    sessions: row.sessions,
+    seconds: row.seconds,
+    pages: row.pages || 0,
+    pages_per_hour: row.pages ? (row.pages * 3600) / row.paced_seconds : null,
+  };
+}
 
 const FORMAT_LABELS = { paper: 'Papel', ebook: 'E-book', audio: 'Áudio' };
 const FORMAT_ORDER = ['paper', 'ebook', 'audio'];
@@ -84,6 +106,7 @@ export function stats({ year }) {
       SELECT substr(finished_on, 1, 4) AS y FROM logs WHERE finished_on IS NOT NULL
       UNION
       SELECT substr(dropped_on, 1, 4) AS y FROM drops WHERE dropped_on IS NOT NULL
+      ${readingTimerEnabled() ? 'UNION SELECT substr(on_day, 1, 4) AS y FROM progress WHERE duration_seconds IS NOT NULL' : ''}
     ) ORDER BY y DESC`).all().map((r) => Number(r.y));
 
   // Em "Sempre", soma todos os eventos em `drops` (datados e sem data) mais eventuais legados ainda não materializados.
@@ -174,6 +197,7 @@ export function stats({ year }) {
     rereads,
     dropped,
     average_days: daysCount ? daysSum / daysCount : null,
+    reading_time: readingTime({ year: yearStr }),
     ratings,
     months,
     by_year: [...byYear.values()].sort((a, b) => a.year - b.year),
@@ -202,6 +226,7 @@ export function exportAll() {
   return {
     exported_at: new Date().toISOString(),
     app: 'orelha',
+    settings: exportSettings(),
     books: q(`SELECT b.* FROM books b WHERE
       EXISTS (SELECT 1 FROM shelf s WHERE s.book_id = b.id) OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
       OR EXISTS (SELECT 1 FROM list_items i WHERE i.book_id = b.id) OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.book_id = b.id)
@@ -214,6 +239,7 @@ export function exportAll() {
     drops: q('SELECT * FROM drops'),
     progress: q('SELECT * FROM progress'),
     quotes: q('SELECT * FROM quotes'),
+    dismissed_quotes: q('SELECT * FROM dismissed_quotes'),
     lists: q('SELECT * FROM lists'),
     list_items: q('SELECT * FROM list_items'),
     collections: q('SELECT * FROM collections'),

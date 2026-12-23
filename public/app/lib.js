@@ -57,7 +57,7 @@ async function apiDetailed(path, { method = 'GET', body, raw, signal } = {}) {
   const data = await res.json().catch(() => null);
   if (!res.ok) throw new Error(data?.error || 'Algo deu errado.');
   if (method !== 'GET' && method !== 'HEAD') {
-    invalidateDataCacheForMutation(path).catch(() => {});
+    invalidateDataCacheForMutation(path, body).catch(() => {});
   }
   return { data, fromCache };
 }
@@ -165,7 +165,7 @@ async function clearOfflineDataCache() {
   } catch { /* limpeza em segundo plano */ }
 }
 
-async function invalidateDataCacheForMutation(path) {
+async function invalidateDataCacheForMutation(path, body) {
   if (!path) return;
   const pathname = path.split('?')[0];
   if (pathname === '/import' || pathname === '/demo/clear') {
@@ -199,6 +199,13 @@ async function invalidateDataCacheForMutation(path) {
     includeBooks = true;
   } else if (pathname === '/settings' || pathname.startsWith('/favorites/')) {
     includeDiaryOrStats = true;
+    // Estas opções mudam o que as telas de livros mostram.
+    if (body?.reading_timer !== undefined || body?.apple_covers !== undefined) {
+      includeBooks = true;
+      includeShelf = true;
+      includeCollections = true;
+      includeLists = true;
+    }
   } else if (pathname.startsWith('/loans/')) {
     includeShelf = true;
     includeCollections = true;
@@ -281,7 +288,7 @@ async function revalidateCachePaths(basePaths, {
 async function revalidateAffectedCaches(confirmedOps) {
   if (!confirmedOps?.length) return;
   const affectsDiaryOrStats = confirmedOps.some((op) => (
-    op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log' || op.kind === 'shelf'
+    op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log' || op.kind === 'shelf' || op.payload?.duration_seconds
   ));
   return revalidateCachePaths(confirmedOps.flatMap(affectedPathsForOp), {
     includeCollections: true,
@@ -437,12 +444,12 @@ async function safeEnqueue(opts) {
   }
 }
 
-export function queueProgress(book, { page, on_day }) {
+export function queueProgress(book, { page, on_day, start_page, duration_seconds }) {
   backoffStep = 0;
   return safeEnqueue({
     kind: 'progress',
     book,
-    payload: { page, on_day },
+    payload: { page, on_day, ...(duration_seconds ? { start_page, duration_seconds } : {}) },
     expected: { status: book.status ?? null, current_page: book.current_page ?? null },
     waitMs: fastWait(),
   });
@@ -455,6 +462,18 @@ export function queueQuote(book, { text, page }) {
     book,
     payload: { text, page },
     expected: null,
+    waitMs: fastWait(),
+  });
+}
+
+export function queueUpdateQuote(book, quote, { text, page }) {
+  backoffStep = 0;
+  return safeEnqueue({
+    kind: 'update_quote',
+    book,
+    targetId: quote.id,
+    payload: { text, page },
+    expected: { text: quote.text, page: quote.page ?? null },
     waitMs: fastWait(),
   });
 }
@@ -651,6 +670,16 @@ export function useFetch(path) {
 
 const scrollByPath = new Map();
 
+// Quantas telas do app existem antes desta no histórico. Fica no `history.state` para sobreviver
+// a uma recarga; `history.length` não serve porque conta também páginas de fora do Orelha.
+const historyDepth = () => history.state?.depth || 0;
+
+// Quem abriu um link direto não tem para onde voltar dentro do app: vai para a tela de cima.
+export function goBack(fallback = '/') {
+  if (historyDepth() > 0) history.back();
+  else navigate(fallback, { replace: true });
+}
+
 // Uma camada por cima da página (o livro aberto da estante) ganha uma entrada no histórico:
 // o gesto de voltar fecha a camada em vez de sair da página.
 let closeOverlay = null;
@@ -664,7 +693,7 @@ export function pushOverlay(onBack) {
     return;
   }
   closeOverlay = onBack;
-  history.pushState({ overlay: true }, '', location.href);
+  history.pushState({ overlay: true, depth: historyDepth() + 1 }, '', location.href);
 }
 
 // Fechou pela interface: tira a entrada que a camada pôs no histórico.
@@ -690,7 +719,7 @@ export function navigate(path, { replace = false } = {}) {
   // Saindo da camada para outra página: a nova página toma o lugar da entrada da camada.
   if (closeOverlay) { closeOverlay = null; replace = true; }
   scrollByPath.set(location.pathname + location.search, window.scrollY);
-  history[replace ? 'replaceState' : 'pushState'](null, '', path);
+  history[replace ? 'replaceState' : 'pushState']({ depth: historyDepth() + (replace ? 0 : 1) }, '', path);
   emit('route');
   window.scrollTo(0, 0);
 }
@@ -733,6 +762,29 @@ export function useRoute() {
   const [route, setRoute] = useState(read);
   useEffect(() => subscribe('route', () => setRoute(read())), []);
   return route;
+}
+
+export function setPageTitle(title) {
+  document.title = title ? `${title} · Orelha` : 'Orelha';
+}
+
+// Telas cujo título só é conhecido depois de carregar (livro, lista, coleção).
+export function usePageTitle(title) {
+  useEffect(() => { if (title) setPageTitle(title); }, [title]);
+}
+
+// ---------- Texto ----------
+
+// Compara sem acento nem maiúsculas.
+export const fold = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+export function filterQuotes(quotes, query) {
+  const words = fold(query).split(/\s+/).filter(Boolean);
+  if (!words.length) return quotes;
+  return quotes.filter((q) => {
+    const haystack = fold([q.text, q.book.title, ...(q.book.authors || [])].join(' '));
+    return words.every((word) => haystack.includes(word));
+  });
 }
 
 // ---------- Toast ----------

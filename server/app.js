@@ -3,10 +3,12 @@ import { createServer } from 'node:http';
 import { createReadStream, existsSync, readFileSync, statSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { extname, join, normalize, sep } from 'node:path';
-import { COVERS_DIR, db, setSetting, transaction } from './db.js';
+import { COVERS_DIR, db } from './db.js';
 import * as lib from './library.js';
 import { HttpError } from './library.js';
 import { importData } from './importers.js';
+import { fetchAppleCover } from './apple-covers.js';
+import { appleCoversEnabled } from './library/settings.js';
 import { USER_AGENT, VERSION } from './version.js';
 
 const PUBLIC_DIR = join(import.meta.dirname, '..', 'public');
@@ -113,6 +115,7 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
   route('PATCH', '/api/loans/:id', ({ params, body }) => lib.updateLoan(id(params.id), body));
   route('POST', '/api/loans/:id/return', ({ params, body }) => lib.returnLoan(id(params.id), body));
   route('DELETE', '/api/loans/:id', ({ params }) => lib.deleteLoan(id(params.id)));
+  route('PATCH', '/api/quotes/:id', ({ params, body }) => lib.updateQuote(id(params.id), body));
   route('DELETE', '/api/quotes/:id', ({ params, query }) => lib.deleteQuote(id(params.id), query.get('op_id')));
 
   route('GET', '/api/lists', () => lib.allLists());
@@ -135,39 +138,7 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
 
   route('PUT', '/api/favorites/:slot', ({ params, body }) => lib.setFavorite(id(params.slot), body.book_id ?? null));
   route('PUT', '/api/settings', ({ body }) => {
-    const updates = [];
-    if (body.name !== undefined) {
-      updates.push(['name', String(body.name).trim().slice(0, 60) || null]);
-    }
-    if (body.goal !== undefined) {
-      const goal = Number(body.goal);
-      if (body.goal !== null && (!Number.isInteger(goal) || goal < 1 || goal > 1000)) throw new HttpError(400, 'Meta inválida.');
-      updates.push(['goal', body.goal === null ? null : goal]);
-      updates.push(['goal_is_demo', null]);
-    }
-    if (body.minutes_per_page !== undefined) {
-      if (body.minutes_per_page === null || body.minutes_per_page === '') {
-        updates.push(['reading_min_per_page', null]);
-      } else {
-        const mpp = Number(String(body.minutes_per_page).replace(',', '.'));
-        if (!Number.isFinite(mpp) || mpp < 0.2 || mpp > 30) throw new HttpError(400, 'Minutos por página inválidos (use entre 0,2 e 30).');
-        updates.push(['reading_min_per_page', Math.round(mpp * 10) / 10]);
-      }
-    }
-    if (body.daily_minutes !== undefined) {
-      if (body.daily_minutes === null || body.daily_minutes === '') {
-        updates.push(['reading_daily_minutes', null]);
-      } else {
-        const daily = Number(body.daily_minutes);
-        if (!Number.isInteger(daily) || daily < 5 || daily > 720) throw new HttpError(400, 'Tempo diário inválido (use entre 5 e 720 minutos).');
-        updates.push(['reading_daily_minutes', daily]);
-      }
-    }
-    if (updates.length) {
-      transaction(() => {
-        for (const [key, val] of updates) setSetting(key, val);
-      });
-    }
+    lib.updateSettings(body);
     return lib.profile();
   });
   route('POST', '/api/import', ({ raw }) => importData(raw.toString('utf8')), { raw: MAX_CSV });
@@ -339,7 +310,7 @@ function sniffImage(buf) {
   return null;
 }
 
-// ---- Capas: baixa da Open Library uma vez e serve do disco para sempre ----
+// ---- Capas: baixa uma vez (Open Library e, se ligada em Ajustes, Apple Books) e serve do disco para sempre ----
 
 const inFlight = new Map();
 const misses = new Map();
@@ -399,8 +370,7 @@ async function readUpstreamWithLimit(upstream, limit) {
   return Buffer.concat(chunks, total);
 }
 
-async function downloadCover(kind, value, size, target, fetchImpl = fetch) {
-  const url = `https://covers.openlibrary.org/b/${kind}/${value}-${size}.jpg?default=false`;
+async function downloadCover(url, target, fetchImpl = fetch) {
   let upstream;
   try {
     upstream = await fetchImpl(url, {
@@ -440,25 +410,47 @@ async function serveCover(req, res, url, fetchImpl = fetch) {
   }
 
   const size = url.searchParams.get('s') === 'L' ? 'L' : 'M';
-  const valid = (kind === 'id' && /^\d{1,12}$/.test(value)) || (kind === 'isbn' && /^[\dXx]{10,13}$/.test(value));
+  const valid = (kind === 'id' && /^\d{1,12}$/.test(value)) || (kind === 'isbn' && /^[\dXx]{10,13}$/.test(value))
+    || (kind === 'book' && /^[\w.:-]{1,80}$/.test(value));
   if (!valid) throw new HttpError(404, 'Capa não encontrada.');
 
   const key = `${kind}-${value}-${size}`;
   const target = join(COVERS_DIR, `${key}.jpg`);
   if (existsSync(target)) return sendImage(req, res, target);
 
-  const now = Date.now();
-  if (misses.get(key) > now) throw new HttpError(404, 'Sem capa.');
-  if (!inFlight.has(key)) {
-    inFlight.set(key, downloadCover(kind, value, size, target, fetchImpl).finally(() => inFlight.delete(key)));
+  let ok = false;
+  let failure = null;
+  if (kind !== 'book') {
+    const source = `https://covers.openlibrary.org/b/${kind}/${value}-${size}.jpg?default=false`;
+    ok = await once(key, () => downloadCover(source, target, fetchImpl)).catch((err) => { failure = err; return false; });
   }
+  if (!ok && appleCoversEnabled()) {
+    const book = db.prepare(`SELECT id, title, authors, isbn FROM books WHERE ${COVER_OWNER[kind]} = ? LIMIT 1`).get(value);
+    if (book) {
+      // `null`: a busca continua em segundo plano e a capa aparece na próxima visita.
+      ok = await once(`apple:${key}`, () => fetchAppleCover(book, size, (source) => downloadCover(source, target, fetchImpl), () => rememberMiss(`apple:${key}`)));
+    }
+  }
+  if (ok) return sendImage(req, res, target);
+  if (failure) throw failure;
+  throw new HttpError(404, 'Sem capa.');
+}
+
+const COVER_OWNER = { id: 'cover_id', isbn: 'COALESCE(cover_isbn, isbn)', book: 'id' };
+
+// Junta pedidos simultâneos da mesma capa e lembra por algumas horas das que não existem.
+async function once(key, load) {
+  if (misses.get(key) > Date.now()) return false;
+  if (!inFlight.has(key)) inFlight.set(key, load().finally(() => inFlight.delete(key)));
   const ok = await inFlight.get(key);
-  if (!ok) {
-    pruneMisses(now);
-    misses.set(key, now + MISS_TTL);
-    throw new HttpError(404, 'Sem capa.');
-  }
-  return sendImage(req, res, target);
+  if (ok === false) rememberMiss(key);
+  return ok;
+}
+
+function rememberMiss(key) {
+  const now = Date.now();
+  pruneMisses(now);
+  misses.set(key, now + MISS_TTL);
 }
 
 // ---- Estáticos, com fallback para o index.html (rotas do app) ----

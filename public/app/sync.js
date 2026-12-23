@@ -74,6 +74,21 @@ function applyUpdateLogRow(existing, op) {
   };
 }
 
+function applyUpdateQuoteRow(existing, op) {
+  return { ...existing, text: String(op.payload.text || '').trim().slice(0, 5000), page: op.payload.page ?? null };
+}
+
+function patchQuoteList(quotes, op, patch) {
+  return Array.isArray(quotes) ? quotes.map((q) => (q.id === op.target_id ? patch(q) : q)) : quotes;
+}
+
+// A tela inicial pode estar mostrando justamente o trecho editado ou apagado.
+function applyQuoteOpToHome(data, op) {
+  if (!data?.quote || data.quote.quote_id !== op.target_id) return data;
+  if (op.kind === 'delete_quote') return { ...data, quote: null };
+  return { ...data, quote: applyUpdateQuoteRow(data.quote, op) };
+}
+
 export function bookSnapshot(book) {
   if (!book) return null;
   return {
@@ -115,6 +130,7 @@ function withoutStaleEstimate(previous, next, kind) {
 export function applyBookOp(book, op) {
   if (!book || !op || op.book_id !== book.id) return book;
   if (op.kind === 'progress') {
+    if (op.payload.duration_seconds && book.status === 'read') return book;
     return withoutStaleEstimate(book, {
       ...book,
       status: 'reading',
@@ -723,6 +739,8 @@ export function applyPendingToPath(path, data, items) {
         next = applyUpdateLogToHome(next, op, applyUpdateLogRow({ id: op.target_id }, op));
       } else if (op.kind === 'delete_log') {
         next = applyDeleteLogToHome(next, op);
+      } else if (op.kind === 'update_quote' || op.kind === 'delete_quote') {
+        next = applyQuoteOpToHome(next, op);
       }
     } else if (parsed.route === 'diary') {
       if (op.kind === 'log') {
@@ -746,7 +764,7 @@ export function applyPendingToPath(path, data, items) {
         const book = applyBookOp(next.book, op);
         const day = op.payload.on_day;
         const entry = op.kind === 'progress' && day && day >= (book.started_on || '') && day > (book.last_finished || '') ? {
-          id: `pending:${op.op_id}`, op_id: op.op_id, page: op.payload.page, on_day: day, pending: true,
+          id: `pending:${op.op_id}`, op_id: op.op_id, page: op.payload.page, on_day: day, duration_seconds: op.payload.duration_seconds ?? null, pending: true,
         } : null;
         next = patchBookPage(next, book, entry);
       } else if (op.kind === 'log' && next.book && Array.isArray(next.logs)) {
@@ -763,6 +781,8 @@ export function applyPendingToPath(path, data, items) {
         next = { ...next, book, logs, collections };
       } else if (op.kind === 'quote' && Array.isArray(next.quotes)) {
         next = { ...next, quotes: appendSortedQuote(next.quotes, pendingQuoteRow(op)) };
+      } else if (op.kind === 'update_quote' && Array.isArray(next.quotes)) {
+        next = { ...next, quotes: sortQuotes(patchQuoteList(next.quotes, op, (q) => applyUpdateQuoteRow(q, op))) };
       } else if (op.kind === 'delete_quote' && Array.isArray(next.quotes)) {
         next = { ...next, quotes: next.quotes.filter((q) => q.id !== op.target_id) };
       }
@@ -784,6 +804,8 @@ export function applyPendingToPath(path, data, items) {
     } else if (parsed.route === 'quotes') {
       if (op.kind === 'quote') {
         next = prependQuote(next, { ...pendingQuoteRow(op), book: op.book_snapshot });
+      } else if (op.kind === 'update_quote') {
+        next = patchQuoteList(next, op, (q) => applyUpdateQuoteRow(q, op));
       } else if (op.kind === 'delete_quote' && Array.isArray(next)) {
         next = next.filter((q) => q.id !== op.target_id);
       }
@@ -805,6 +827,7 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
     if (op.kind === 'log') return applyLogToHome(data, op, { ...serverResult, confirmed_op_id: op.op_id });
     if (op.kind === 'update_log') return applyUpdateLogToHome(data, op, serverResult);
     if (op.kind === 'delete_log') return applyDeleteLogToHome(data, op);
+    if (op.kind === 'update_quote' || op.kind === 'delete_quote') return applyQuoteOpToHome(data, op);
   }
   if (parsed.route === 'diary') {
     if (op.kind === 'log') return applyLogToDiary(data, parsed.year, op, { ...serverResult, confirmed_op_id: op.op_id });
@@ -849,6 +872,9 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
     if (op.kind === 'quote' && Array.isArray(data.quotes)) {
       return { ...data, quotes: appendSortedQuote(data.quotes, { ...serverResult, confirmed_op_id: op.op_id }) };
     }
+    if (op.kind === 'update_quote' && Array.isArray(data.quotes)) {
+      return { ...data, quotes: sortQuotes(patchQuoteList(data.quotes, op, (q) => ({ ...q, ...serverResult }))) };
+    }
     if (op.kind === 'delete_quote' && Array.isArray(data.quotes)) {
       return { ...data, quotes: data.quotes.filter((q) => q.id !== op.target_id) };
     }
@@ -881,6 +907,7 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
     if (op.kind === 'quote') {
       return prependQuote(data, { ...serverResult, confirmed_op_id: op.op_id, book: op.book_snapshot || serverResult.book });
     }
+    if (op.kind === 'update_quote') return patchQuoteList(data, op, (q) => ({ ...q, ...serverResult }));
     if (op.kind === 'delete_quote' && Array.isArray(data)) {
       return data.filter((q) => q.id !== op.target_id);
     }
@@ -893,8 +920,8 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
 }
 
 export function affectedPathsForOp(op) {
-  if (op.kind === 'delete_quote') {
-    return ['/quotes', '/profile', `/books/${encodeURIComponent(op.book_id)}`];
+  if (op.kind === 'delete_quote' || op.kind === 'update_quote') {
+    return ['/home', '/quotes', '/profile', `/books/${encodeURIComponent(op.book_id)}`];
   }
   const paths = [
     '/home',
@@ -907,6 +934,7 @@ export function affectedPathsForOp(op) {
   if (op.kind === 'quote') paths.push('/quotes');
   if (op.kind === 'progress' && op.payload.on_day) {
     paths.push(`/diary/calendar?month=${op.payload.on_day.slice(0, 7)}`);
+    if (op.payload.duration_seconds) paths.push('/stats?year=all', `/stats?year=${op.payload.on_day.slice(0, 4)}`);
   }
   if (op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {
     paths.push('/diary', '/stats');
@@ -1283,6 +1311,15 @@ function recalibrateExpectedFromSource(target, source, isServerState) {
     }
   }
 
+  if (target.kind === 'update_quote') {
+    for (const k of ['text', 'page']) {
+      if (k in nextExpected && k in source && nextExpected[k] !== (source[k] ?? null)) {
+        nextExpected[k] = source[k] ?? null;
+        changed = true;
+      }
+    }
+  }
+
   if (!changed) return null;
   return {
     ...target,
@@ -1301,7 +1338,7 @@ function findNextDependent(baseItem, remainingItems) {
     if (entityKey(candidate) !== key) continue;
     if (candidate.state !== 'pending' || !candidate.expected) continue;
     if (isShelfExpectedKind(baseItem.kind) && isShelfExpectedKind(candidate.kind)) return candidate;
-    if (baseItem.kind === 'update_log' && candidate.kind === 'update_log' && candidate.target_id === baseItem.target_id) return candidate;
+    if (['update_log', 'update_quote'].includes(baseItem.kind) && candidate.kind === baseItem.kind && candidate.target_id === baseItem.target_id) return candidate;
   }
   return null;
 }
@@ -1419,7 +1456,7 @@ export function createSyncEngine({
 
   function buildMethod(kind) {
     if (kind === 'shelf') return 'PUT';
-    if (kind === 'update_log') return 'PATCH';
+    if (kind === 'update_log' || kind === 'update_quote') return 'PATCH';
     if (kind === 'delete_log' || kind === 'delete_quote') return 'DELETE';
     return 'POST';
   }
@@ -1430,7 +1467,7 @@ export function createSyncEngine({
     if (kind === 'quote') return `/books/${encoded}/quotes`;
     if (kind === 'log') return `/books/${encoded}/logs`;
     if (kind === 'update_log' || kind === 'delete_log') return `/logs/${encodeURIComponent(targetId)}`;
-    if (kind === 'delete_quote') return `/quotes/${encodeURIComponent(targetId)}`;
+    if (kind === 'update_quote' || kind === 'delete_quote') return `/quotes/${encodeURIComponent(targetId)}`;
     return `/books/${encoded}/shelf`;
   }
 

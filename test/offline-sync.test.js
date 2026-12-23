@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { freePort } from './free-port.js';
 
 const dataDir = mkdtempSync(join(tmpdir(), 'orelha-sync-test-'));
 process.env.ORELHA_DATA_DIR = dataDir;
@@ -27,7 +28,7 @@ const {
 let server, base, port;
 
 before(async () => {
-  port = 40000 + Math.floor(Math.random() * 20000);
+  port = await freePort();
   server = createApp({
     port,
     publicPort: 8443,

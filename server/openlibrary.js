@@ -1,13 +1,9 @@
-// Acesso à Open Library (e BrasilAPI para ISBNs brasileiros), com cache em SQLite.
-import { db } from './db.js';
-import { cleanIsbn, compactKey, isValidOlWorkKey } from './text.js';
-import { USER_AGENT } from './version.js';
+// Busca de livros: Open Library, com BrasilAPI (ISBN) e Apple Books (título e autor) cobrindo o que falta nela.
+import { findByIsbn, searchAppleBooks } from './applebooks.js';
+import { fetchJson } from './fetch-json.js';
+import { authorsMatch, cleanIsbn, compactKey, foldText, isValidOlWorkKey, sameTitle } from './text.js';
 
-const UA = USER_AGENT;
 const HOUR = 3600_000;
-const RETRY_STATUSES = new Set([429, 503]);
-const RETRY_DELAYS_MS = [250, 600];
-const inFlight = new Map();
 
 const DOC_FIELDS = [
   'key', 'title', 'subtitle', 'author_name', 'first_publish_year', 'cover_i',
@@ -17,59 +13,6 @@ const DOC_FIELDS = [
 ].join(',');
 
 const NOISE_SUBJECT = /^(fiction$|ficção$|novel$|novels$|literature$|general$|large type|accessible|protected|in library|overdrive|open_syllabus|nyt:|new york times|reading level|internet archive|lending library|spanish language|translations|english |american |long now|ficción$|roman$|fiction,? general|award|staff picks|thesis|textbooks)/i;
-
-const sleep = (ms) => new Promise((resolve) => {
-  const timer = setTimeout(resolve, ms);
-  timer.unref?.();
-});
-
-function retryDelayMs(res, attempt) {
-  const header = res.headers?.get?.('retry-after');
-  if (header) {
-    const secs = Number(header);
-    if (Number.isFinite(secs) && secs >= 0) return Math.min(2000, Math.max(50, Math.round(secs * 1000)));
-  }
-  return RETRY_DELAYS_MS[attempt] ?? 600;
-}
-
-async function fetchJson(url, ttlMs) {
-  const cached = db.prepare('SELECT value, expires_at FROM api_cache WHERE key = ?').get(url);
-  if (cached && cached.expires_at > Date.now()) return JSON.parse(cached.value);
-  if (inFlight.has(url)) return inFlight.get(url);
-
-  const task = (async () => {
-    try {
-      let res;
-      for (let attempt = 0; ; attempt++) {
-        res = await globalThis.fetch(url, {
-          headers: { 'User-Agent': UA, Accept: 'application/json' },
-          signal: AbortSignal.timeout(12_000),
-        });
-        if (RETRY_STATUSES.has(res.status) && attempt < RETRY_DELAYS_MS.length) {
-          await sleep(retryDelayMs(res, attempt));
-          continue;
-        }
-        break;
-      }
-      if (res.status === 404) return null;
-      if (!res.ok) throw new Error(`${res.status} em ${new URL(url).pathname}`);
-      const data = await res.json();
-      db.prepare(`INSERT INTO api_cache (key, value, expires_at) VALUES (?, ?, ?)
-                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`)
-        .run(url, JSON.stringify(data), Date.now() + ttlMs);
-      return data;
-    } catch (err) {
-      if (cached) return JSON.parse(cached.value); // antes velho do que nada
-      err.upstream = true;
-      throw err;
-    } finally {
-      inFlight.delete(url);
-    }
-  })();
-
-  inFlight.set(url, task);
-  return task;
-}
 
 export function cleanSubjects(subjects = []) {
   const seen = new Set();
@@ -171,22 +114,32 @@ async function searchDocs(query, { limit = 20, sort, ttl = 24 * HOUR } = {}) {
 
 const ISBN_RE = /^(97[89])?\d{9}[\dX]$/;
 
+const isSameBook = (a, b) => (sameTitle(a.title, b.title) || (a.original_title && sameTitle(a.original_title, b.title)))
+  && authorsMatch(a.authors, b.authors);
+
+function matchesQuery(doc, query) {
+  const text = ` ${foldText([doc.title, doc.original_title, ...(doc.authors || [])].join(' '))} `;
+  return foldText(query).split(' ').every((word) => text.includes(` ${word} `));
+}
+
 // Duas consultas em paralelo: a geral e a restrita a edições em português.
 // Obras com edição em pt sobem para o topo e aparecem com o título brasileiro.
-export async function searchBooks(rawQuery) {
+export async function searchBooks(rawQuery, { appleBooks = true } = {}) {
   const query = String(rawQuery || '').trim();
   if (!query) return [];
   const compact = query.replace(/[-\s]/g, '').toUpperCase();
-  if (ISBN_RE.test(compact)) return searchIsbn(compact);
+  if (ISBN_RE.test(compact)) return searchIsbn(compact, { appleBooks });
 
   const safeQuery = sanitizeSearchQuery(query);
   if (!safeQuery) return [];
 
-  const [general, pt] = await Promise.allSettled([
+  const [general, pt, apple] = await Promise.allSettled([
     searchDocs(safeQuery, { limit: 20 }),
     searchDocs(`${safeQuery} language:por`, { limit: 15 }),
+    appleBooks ? searchAppleBooks(safeQuery) : [],
   ]);
-  if (general.status === 'rejected' && pt.status === 'rejected') throw general.reason;
+  const appleDocs = apple.status === 'fulfilled' ? apple.value : [];
+  if (general.status === 'rejected' && pt.status === 'rejected' && !appleDocs.length) throw general.reason;
 
   const generalDocs = general.status === 'fulfilled' ? general.value : [];
   const ptDocs = pt.status === 'fulfilled' ? pt.value : [];
@@ -198,7 +151,11 @@ export async function searchBooks(rawQuery) {
   });
   const extra = ptDocs.filter((d) => !generalKeys.has(d.ol_key));
   // Mantém a relevância da busca geral, mas com as obras exclusivas em pt logo depois do 1º resultado.
-  return [...merged.slice(0, 1), ...extra.slice(0, 5), ...merged.slice(1)].slice(0, 24);
+  const catalogue = [...merged.slice(0, 1), ...extra.slice(0, 5), ...merged.slice(1)];
+  const missing = appleDocs.filter((a) => !catalogue.some((d) => isSameBook(d, a))).slice(0, 6);
+  // Se o primeiro resultado do catálogo nem contém o que foi digitado, o achado brasileiro vem antes.
+  const lead = catalogue.length && matchesQuery(catalogue[0], safeQuery) ? 1 : 0;
+  return [...catalogue.slice(0, lead), ...missing, ...catalogue.slice(lead)].slice(0, 24);
 }
 
 const positiveInt = (v) => {
@@ -206,8 +163,12 @@ const positiveInt = (v) => {
   return Number.isInteger(n) && n > 0 ? n : null;
 };
 
-async function searchIsbn(rawIsbn) {
-  const isbn = String(rawIsbn || '').toUpperCase();
+const brasilApi = (isbn) => fetchJson(`https://brasilapi.com.br/api/isbn/v1/${isbn}`, 7 * 24 * HOUR);
+
+// A BrasilAPI às vezes aponta para uma capa da própria Open Library.
+const olCoverId = (url) => Number(String(url || '').match(/^https:\/\/covers\.openlibrary\.org\/b\/id\/(\d+)-/)?.[1]) || null;
+
+async function searchIsbn(isbn, { appleBooks }) {
   let olErr = null;
   let docs = [];
   try {
@@ -215,12 +176,16 @@ async function searchIsbn(rawIsbn) {
   } catch (err) {
     olErr = err;
   }
-  if (docs.length) return docs.map((d) => ({ ...d, isbn }));
+  if (docs.length) {
+    // Mesmo ISBN, mesma edição: a BrasilAPI pode completar o que a Open Library não tem.
+    const br = docs.some((d) => !d.pages) ? await brasilApi(isbn).catch(() => null) : null;
+    return docs.map((d) => ({ ...d, isbn, pages: d.pages || positiveInt(br?.page_count) }));
+  }
 
   let br = null;
   let brErr = null;
   try {
-    br = await fetchJson(`https://brasilapi.com.br/api/isbn/v1/${isbn}`, 7 * 24 * HOUR);
+    br = await brasilApi(isbn);
   } catch (err) {
     brErr = err;
   }
@@ -235,13 +200,15 @@ async function searchIsbn(rawIsbn) {
       year: positiveInt(br.year),
       pages: positiveInt(br.page_count),
       isbn,
-      cover_id: null,
+      cover_id: olCoverId(br.cover_url),
       cover_isbn: isbn,
       subjects: cleanSubjects(br.subjects || []),
       description: cleanDescription(br.synopsis),
       source: 'brasilapi',
     }];
   }
+  const apple = appleBooks ? await findByIsbn(isbn).catch(() => null) : null;
+  if (apple) return [{ ...apple, isbn, cover_isbn: isbn }];
   if (olErr || brErr) throw olErr || brErr;
   return [];
 }

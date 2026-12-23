@@ -7,6 +7,32 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
+### Adicionado
+
+- Edição de trechos (`PATCH /api/quotes/:id`) na página do livro e em Trechos, com suporte na fila offline, idempotência por `op_id` e detecção de conflito (`409`).
+- Busca em Trechos por texto, livro ou autor, sem distinguir acentos, e exclusão direto da lista.
+- Opção em Ajustes para mostrar na tela inicial um trecho por dia do próprio caderno, no lugar do Wikiquote.
+- Atalhos de teclado no computador: `/` e `Ctrl+K`/`⌘K` para buscar, `g` seguido de uma letra para navegar e `?` para ver a lista. Os de uma tecla só podem ser desligados.
+- Edição de nome, descrição e numeração de uma lista já criada.
+- Título de cada tela na aba do navegador e no histórico.
+- Busca por título e autor complementada pelo catálogo brasileiro da Apple Books, sem chave, para livros nacionais que a Open Library não tem.
+- Opção em Ajustes, desligada por padrão, para buscar na Apple Books as capas que faltam. As imagens ficam guardadas em `data/covers/`.
+- Importação dos destaques do Kindle (`My Clippings.txt`, em português e inglês), que liga cada um ao livro da estante ou cria o que falta. Reenviar o arquivo não repete trechos, nem os editados ou apagados.
+- Cronômetro de leitura opcional, desligado por padrão, na tela inicial e na página do livro. Grava página e duração juntas, funciona offline e mostra tempo total e páginas por hora no livro e em Números.
+- Licença MIT para o código e `THIRD_PARTY_LICENSES.md` com as licenças das fontes e do bundle do Preact.
+- Testes automáticos no GitHub Actions a cada PR e push no `main`.
+
+### Modificado
+
+- O banco passa para a versão 2 do esquema, com colunas novas em `progress` e `quotes`. A migração é automática e a 1.3.0 continua abrindo o banco migrado.
+- A busca por ISBN usa a BrasilAPI para completar páginas ausentes na Open Library.
+
+### Corrigido
+
+- O backup JSON passa a incluir nome, meta, ritmo de leitura e origem do trecho inicial. A restauração só preenche o que ainda não foi definido no banco de destino.
+- O botão de voltar leva à tela de cima quando o app foi aberto por um link direto, em vez de não fazer nada ou sair do Orelha.
+- Falha intermitente dos testes quando a porta sorteada já estava em uso.
+
 ## [1.3.0] - 2026-12-19
 
 ### Adicionado

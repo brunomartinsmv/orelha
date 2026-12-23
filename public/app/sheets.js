@@ -14,10 +14,12 @@ import {
   plural,
   queueCreateLog,
   queueDeleteLog,
+  queueDeleteQuote,
   queueProgress,
   queueQuote,
   queueShelfUpdate,
   queueUpdateLog,
+  queueUpdateQuote,
   ratingText,
   refreshLoanCaches,
   retrySyncItem,
@@ -28,6 +30,8 @@ import {
   useSyncState,
 } from './lib.js';
 import { formatDailyPace, formatMinutesPerPage } from './forecast.js';
+import { GO_TO, setSingleKeysEnabled, singleKeysEnabled } from './shortcuts.js';
+import { clockText, createTimer, durationText, elapsedMs } from './timer.js';
 import { Cover, ErrorBox, Icon, Sheet, StarInput, Toggle } from './ui.js';
 
 const FORMATS = [['paper', 'Papel'], ['ebook', 'E-book'], ['audio', 'Áudio']];
@@ -231,6 +235,105 @@ export function ProgressSheet({ book, onClose, onFinish }) {
   <//>`;
 }
 
+const readingTimer = createTimer();
+
+export function useReadingSession() {
+  const [session, setSession] = useState(readingTimer.get);
+  useEffect(() => readingTimer.subscribe(setSession), []);
+  return session;
+}
+
+export const discardReadingSession = () => readingTimer.clear();
+
+// Encerra a sessão: a página e a duração vão juntas, pela mesma fila offline do progresso.
+function SessionSheet({ book, session, onClose, onFinish }) {
+  const seconds = Math.max(1, Math.round(elapsedMs(session) / 1000));
+  const initialMinutes = String(Math.max(1, Math.round(seconds / 60)));
+  const [page, setPage] = useState(book.current_page ?? '');
+  const [minutes, setMinutes] = useState(initialMinutes);
+  const [saving, setSaving] = useState(false);
+
+  const save = async (numPage) => {
+    if (saving) return;
+    const numMinutes = Number(minutes);
+    if (!Number.isInteger(numPage) || numPage < 0) { toast('Página inválida.', 'err'); return; }
+    if (book.pages && numPage > book.pages) { toast(`Este livro tem ${book.pages} páginas.`, 'err'); return; }
+    if (!Number.isInteger(numMinutes) || numMinutes < 1 || numMinutes > 1440) { toast('Informe de 1 a 1440 minutos.', 'err'); return; }
+    setSaving(true);
+    const res = await queueProgress(book, {
+      page: numPage,
+      on_day: localDate(),
+      start_page: session.start_page,
+      duration_seconds: minutes === initialMinutes ? Math.min(seconds, 86_400) : numMinutes * 60,
+    });
+    setSaving(false);
+    if (res.status === 'error') { toast(res.error?.message || 'Não foi possível salvar a sessão.', 'err'); return; }
+    // Em conflito, a sessão também já está na fila, à espera de uma decisão.
+    readingTimer.clear();
+    onClose();
+    if (res.status === 'conflict') {
+      toast(res.error?.message || 'A sessão ficou na fila com um conflito.', 'err');
+      return;
+    }
+    toast(res.status === 'queued' ? 'Sessão salva na fila de sincronização.' : 'Sessão de leitura salva.');
+    if (book.pages && numPage === book.pages && book.status !== 'read') onFinish();
+  };
+  const discard = () => {
+    if (!confirm('Descartar esta sessão? O tempo não será salvo.')) return;
+    readingTimer.clear();
+    onClose();
+  };
+
+  return html`<${Sheet} title="Encerrar sessão" onClose=${onClose}>
+    <form onSubmit=${(e) => { e.preventDefault(); if (page !== '') save(Number(page)); }}>
+      <p class="muted" style="font-size:14px">${book.title}, a partir da página ${num(session.start_page)}</p>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <label class="field"><span>Parou na página</span>
+          <input class="input" type="number" inputmode="numeric" min="0" max=${book.pages || undefined} autofocus value=${page} onInput=${(e) => setPage(e.target.value)} />
+        </label>
+        <label class="field"><span>Minutos lidos</span>
+          <input class="input" type="number" inputmode="numeric" min="1" max="1440" value=${minutes} onInput=${(e) => setMinutes(e.target.value)} />
+        </label>
+      </div>
+      <button class="btn primary block" style="margin-top:16px" disabled=${saving || page === ''}>${saving ? 'Salvando…' : 'Salvar sessão'}</button>
+      ${book.pages && html`<button type="button" class="btn block" style="margin-top:8px" disabled=${saving} onClick=${() => save(book.pages)}><${Icon.check} /> Terminei este livro</button>`}
+      <button type="button" class="link-btn" style="display:block;margin:10px auto 0" onClick=${discard}>Descartar sessão</button>
+    </form>
+  <//>`;
+}
+
+export function TimerControl({ book, onFinish }) {
+  const session = useReadingSession();
+  const [ending, setEnding] = useState(false);
+  const [, tick] = useState(0);
+  const mine = session?.book_id === book.id;
+  const running = mine && !!session.running_since;
+  useEffect(() => {
+    if (!running) return undefined;
+    const interval = setInterval(() => tick((n) => n + 1), 1000);
+    return () => clearInterval(interval);
+  }, [running]);
+
+  if (session && !mine) {
+    return html`<p class="timer-row timer-other">Sessão aberta em <a href=${`/livro/${encodeURIComponent(session.book_id)}`}>${session.title}</a></p>`;
+  }
+  if (!session) {
+    return html`<div class="timer-row"><button type="button" class="timer-btn" onClick=${() => readingTimer.start(book)}><${Icon.timer} /> Cronometrar leitura</button></div>`;
+  }
+  return html`<div class="timer-row">
+    <span class="timer-clock" role="timer" aria-label="Tempo de leitura"><${Icon.timer} /> ${clockText(elapsedMs(session))}</span>
+    <button type="button" class="timer-btn" onClick=${running ? readingTimer.pause : readingTimer.resume}>${running ? 'Pausar' : 'Retomar'}</button>
+    <button type="button" class="timer-btn" onClick=${() => { readingTimer.pause(); setEnding(true); }}>Encerrar</button>
+    ${ending && html`<${SessionSheet} book=${book} session=${session} onClose=${() => setEnding(false)} onFinish=${onFinish} />`}
+  </div>`;
+}
+
+export function ReadingTime({ time }) {
+  if (!time) return null;
+  const pace = time.pages_per_hour && time.pages_per_hour.toLocaleString('pt-BR', { maximumFractionDigits: time.pages_per_hour < 10 ? 1 : 0 });
+  return html`<p class="reading-time"><b>${durationText(time.seconds)}</b> em ${plural(time.sessions, 'sessão cronometrada', 'sessões cronometradas')}${pace ? ` · ${pace} páginas por hora` : ''}</p>`;
+}
+
 function GoalSheet({ goal, onClose }) {
   const [target, setTarget] = useState(goal.target ?? '');
   const [saving, setSaving] = useState(false);
@@ -274,27 +377,30 @@ export function GoalLine({ goal, statsLink = false }) {
   </div>`;
 }
 
-export function QuoteSheet({ book, onClose }) {
-  const [text, setText] = useState('');
-  const [page, setPage] = useState(book.current_page ?? '');
+export function QuoteSheet({ book, quote = null, onClose }) {
+  const [text, setText] = useState(quote?.text ?? '');
+  const [page, setPage] = useState((quote ? quote.page : book.current_page) ?? '');
   const [saving, setSaving] = useState(false);
   const save = async (e) => {
     e.preventDefault();
     if (!text.trim() || saving) return;
+    const fields = { text: text.trim(), page: page === '' ? null : Number(page) };
+    if (quote && fields.text === quote.text && fields.page === (quote.page ?? null)) { onClose(); return; }
     setSaving(true);
-    const res = await queueQuote(book, { text, page: page === '' ? null : Number(page) });
+    const res = await (quote ? queueUpdateQuote(book, quote, fields) : queueQuote(book, fields));
     setSaving(false);
     if (res.status === 'synced') {
-      toast('Trecho guardado.');
+      toast(quote ? 'Trecho atualizado.' : 'Trecho guardado.');
       onClose();
     } else if (res.status === 'queued') {
       toast('Trecho salvo na fila de sincronização.');
       onClose();
     } else {
       toast(res.error?.message || 'Não foi possível guardar o trecho.', 'err');
+      if (res.status === 'conflict') onClose();
     }
   };
-  return html`<${Sheet} title="Guardar um trecho" onClose=${onClose}>
+  return html`<${Sheet} title=${quote ? 'Editar trecho' : 'Guardar um trecho'} onClose=${onClose}>
     <form onSubmit=${save}>
       <label class="field"><span>Trecho de ${book.title}</span>
         <textarea class="input" rows="5" autofocus required value=${text} onInput=${(e) => setText(e.target.value)}></textarea>
@@ -302,9 +408,48 @@ export function QuoteSheet({ book, onClose }) {
       <label class="field"><span>Página (opcional)</span>
         <input class="input" type="number" inputmode="numeric" min="0" value=${page} onInput=${(e) => setPage(e.target.value)} />
       </label>
-      <button class="btn primary block" style="margin-top:16px" disabled=${saving || !text.trim()}>${saving ? 'Guardando…' : 'Guardar'}</button>
+      <button class="btn primary block" style="margin-top:16px" disabled=${saving || !text.trim()}>${saving ? 'Guardando…' : quote ? 'Salvar' : 'Guardar'}</button>
     </form>
   <//>`;
+}
+
+export function QuoteActions({ book, quote }) {
+  const [editing, setEditing] = useState(false);
+  const remove = async () => {
+    if (!confirm('Apagar este trecho?')) return;
+    const res = await queueDeleteQuote(book, quote);
+    if (res.status === 'synced') toast('Trecho apagado.');
+    else if (res.status === 'queued') toast('Exclusão salva na fila de sincronização.');
+    else toast(res.error?.message || 'Não foi possível apagar o trecho.', 'err');
+  };
+  return html`<span class="quote-actions">
+    <button type="button" class="link-btn" onClick=${() => setEditing(true)}>Editar</button>
+    <button type="button" class="link-btn" onClick=${remove}>Apagar</button>
+    ${editing && html`<${QuoteSheet} book=${book} quote=${quote} onClose=${() => setEditing(false)} />`}
+  </span>`;
+}
+
+export function ShortcutsSheet({ onClose }) {
+  const [singleKeys, setSingleKeys] = useState(singleKeysEnabled);
+  const change = (enabled) => { setSingleKeysEnabled(enabled); setSingleKeys(enabled); };
+  const row = (keys, label) => html`<div key=${label}><dt>${keys.map((k) => html`<kbd key=${k}>${k}</kbd>`)}</dt><dd>${label}</dd></div>`;
+  return html`<${Sheet} title="Atalhos de teclado" onClose=${onClose}>
+    <dl class="shortcuts">
+      ${row(['Ctrl K', '⌘ K'], 'Buscar um livro')}
+      ${row(['Esc'], 'Fechar o que está aberto')}
+      ${singleKeys && [
+        row(['/'], 'Buscar um livro'),
+        row(['?'], 'Mostrar esta lista'),
+        ...Object.entries(GO_TO).map(([key, [, label]]) => row(['g', key], label)),
+      ]}
+    </dl>
+    <${Toggle} label="Atalhos de uma tecla só" checked=${singleKeys} onChange=${change} />
+  <//>`;
+}
+
+function shorten(text) {
+  const clean = String(text || '').trim();
+  return clean.length > 72 ? `${clean.slice(0, 69)}…` : clean;
 }
 
 function describeOp(item) {
@@ -315,11 +460,10 @@ function describeOp(item) {
     const prefix = item.payload.page != null ? `Trecho (p. ${num(item.payload.page)}): ` : 'Trecho: ';
     return `${prefix}“${preview}”`;
   }
+  if (item.kind === 'update_quote') return `Editar trecho: “${shorten(item.payload.text)}”`;
   if (item.kind === 'delete_quote') {
     const clean = String(item.meta?.text || '').trim();
-    if (!clean) return 'Apagar trecho';
-    const preview = clean.length > 72 ? `${clean.slice(0, 69)}…` : clean;
-    return `Apagar trecho: “${preview}”`;
+    return clean ? `Apagar trecho: “${shorten(clean)}”` : 'Apagar trecho';
   }
   if (item.kind === 'log') {
     return [
@@ -358,6 +502,7 @@ function describeOp(item) {
 
 function describeServerState(current, item = null) {
   if (!current) return 'Alterado em outro aparelho';
+  if (item?.kind === 'update_quote') return `“${shorten(current.text)}”${current.page != null ? `, p. ${num(current.page)}` : ''}`;
   if (item?.kind === 'update_log') {
     return [
       current.finished_on ? formatDate(current.finished_on) : 'sem data',
@@ -398,7 +543,7 @@ export function SyncSheet({ onClose }) {
   const activeSeq = firstRunnableSeq(items);
   const canSync = typeof runnableCount === 'number' ? runnableCount > 0 : (!blockedItem && items.length > 0);
   const discard = (item) => {
-    const hasText = item.kind === 'log' || item.kind === 'update_log' || item.kind === 'quote';
+    const hasText = item.kind === 'log' || item.kind === 'update_log' || item.kind === 'quote' || item.kind === 'update_quote';
     const msg = hasText
       ? `Descartar "${item.book_title}" da fila? Os dados registrados offline serão perdidos.`
       : `Descartar a alteração pendente de "${item.book_title}"?`;

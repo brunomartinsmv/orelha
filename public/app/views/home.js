@@ -1,7 +1,7 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
 import { act, api, authorLine, invalidate, num, useBookTone, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, ReadingEstimate, ThemeToggle } from '../ui.js';
-import { GoalLine, LogSheet, ProgressSheet } from '../sheets.js';
+import { GoalLine, LogSheet, ProgressSheet, TimerControl } from '../sheets.js';
 
 export function DemoNotice() {
   const clear = async () => {
@@ -24,7 +24,7 @@ function BookObject({ book }) {
   </span>`;
 }
 
-export function ReadingCard({ book, single = false }) {
+export function ReadingCard({ book, single = false, timer = false }) {
   const [sheet, setSheet] = useState(null);
   const pct = book.pages && book.current_page ? Math.min(100, Math.round((book.current_page / book.pages) * 100)) : 0;
   const where = book.current_page ? `pág. ${num(book.current_page)}${book.pages ? ` de ${num(book.pages)}` : ''}` : 'Ainda no começo';
@@ -45,6 +45,7 @@ export function ReadingCard({ book, single = false }) {
         </span>
       </button>
       <${ReadingEstimate} estimate=${book.reading_estimate} />
+      ${timer && html`<${TimerControl} book=${book} onFinish=${() => setSheet('log')} />`}
     </div>
     ${sheet === 'progress' && html`<${ProgressSheet} book=${book} onClose=${() => setSheet(null)} onFinish=${() => setSheet('log')} />`}
     ${sheet === 'log' && html`<${LogSheet} book=${book} onClose=${() => setSheet(null)} />`}
@@ -82,6 +83,7 @@ function HomeQuote({ quote }) {
       onKeyDown=${interactive ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setFull(!full); } } : undefined}>${quote.text}</blockquote>
     ${interactive && html`<button type="button" class="quote-toggle" onClick=${() => setFull(!full)}>${full ? 'Recolher trecho' : 'Ler trecho completo'}</button>`}
     <figcaption><a class="quote-book" href=${`/livro/${encodeURIComponent(quote.book.id)}`}>— ${quote.book.title}${author ? `, ${author}` : ''}</a>
+      ${quote.quote_id && html`<a class="quote-source" href="/trechos">Do seu caderno${quote.page ? `, p. ${num(quote.page)}` : ''}</a>`}
       ${quote.source && html`<a class="quote-source" href=${quote.source.url} target="_blank" rel="noopener noreferrer">${quote.source.name}</a>`}
     </figcaption>
   </figure>`;
@@ -137,7 +139,7 @@ export function HomeView() {
 
     ${data.reading.length > 0 && html`<section>
       ${data.reading.length > 1 && html`<div class="section-head"><h2 class="section-title">Lendo agora</h2></div>`}
-      <div class=${`reading-list ${data.reading.length > 1 ? 'many' : ''}`}>${data.reading.map((b) => html`<${ReadingCard} key=${b.id} book=${b} single=${data.reading.length === 1} />`)}</div>
+      <div class=${`reading-list ${data.reading.length > 1 ? 'many' : ''}`}>${data.reading.map((b) => html`<${ReadingCard} key=${b.id} book=${b} single=${data.reading.length === 1} timer=${data.reading_timer} />`)}</div>
     </section>`}
 
     ${!isEmpty && !data.reading.length && html`<${NextReadCard} />`}

@@ -1,0 +1,99 @@
+// Preferências do leitor: validação, gravação e cópia no backup JSON.
+import { getSetting, setSetting, transaction } from '../db.js';
+import { HttpError } from './shared.js';
+
+export const HOME_QUOTE_SOURCES = ['wikiquote', 'own'];
+
+// Chaves desligadas por padrão. O backup guarda '1'.
+const parseFlag = (v) => {
+  if (v === null || v === false) return null;
+  if (v !== true && v !== '1') throw new HttpError(400, 'Opção inválida.');
+  return '1';
+};
+
+// Campo da API -> chave em `settings` e validação. `null` volta ao padrão.
+const FIELDS = {
+  name: {
+    key: 'name',
+    parse: (v) => String(v ?? '').trim().slice(0, 60) || null,
+  },
+  goal: {
+    key: 'goal',
+    parse: (v) => {
+      if (v === null) return null;
+      const goal = Number(v);
+      if (!Number.isInteger(goal) || goal < 1 || goal > 1000) throw new HttpError(400, 'Meta inválida.');
+      return goal;
+    },
+  },
+  minutes_per_page: {
+    key: 'reading_min_per_page',
+    parse: (v) => {
+      if (v === null || v === '') return null;
+      const minutes = Number(String(v).replace(',', '.'));
+      if (!Number.isFinite(minutes) || minutes < 0.2 || minutes > 30) throw new HttpError(400, 'Minutos por página inválidos (use entre 0,2 e 30).');
+      return Math.round(minutes * 10) / 10;
+    },
+  },
+  daily_minutes: {
+    key: 'reading_daily_minutes',
+    parse: (v) => {
+      if (v === null || v === '') return null;
+      const daily = Number(v);
+      if (!Number.isInteger(daily) || daily < 5 || daily > 720) throw new HttpError(400, 'Tempo diário inválido (use entre 5 e 720 minutos).');
+      return daily;
+    },
+  },
+  home_quote: {
+    key: 'home_quote',
+    parse: (v) => {
+      if (v === null) return null;
+      if (!HOME_QUOTE_SOURCES.includes(v)) throw new HttpError(400, 'Origem do trecho inválida.');
+      return v;
+    },
+  },
+  reading_timer: { key: 'reading_timer', parse: parseFlag },
+  apple_covers: { key: 'apple_covers', parse: parseFlag },
+};
+
+export const readingTimerEnabled = () => getSetting('reading_timer') === '1';
+export const appleCoversEnabled = () => getSetting('apple_covers') === '1';
+
+export function updateSettings(body) {
+  const updates = Object.entries(FIELDS)
+    .filter(([field]) => body[field] !== undefined)
+    .map(([field, { key, parse }]) => [key, parse(body[field])]);
+  if (!updates.length) return;
+  transaction(() => {
+    for (const [key, value] of updates) setSetting(key, value);
+    if (body.goal !== undefined) setSetting('goal_is_demo', null);
+  });
+}
+
+export const homeQuoteSource = () => {
+  const source = getSetting('home_quote');
+  return HOME_QUOTE_SOURCES.includes(source) ? source : HOME_QUOTE_SOURCES[0];
+};
+
+const isDemoGoal = (field) => field === 'goal' && !!getSetting('goal_is_demo');
+
+export function exportSettings() {
+  return Object.fromEntries(Object.entries(FIELDS)
+    .filter(([field]) => !isDemoGoal(field))
+    .map(([field, { key }]) => [field, getSetting(key)])
+    .filter(([, value]) => value !== null));
+}
+
+// Restaurar um backup só preenche o que ainda não foi escolhido neste banco.
+export function importSettings(settings) {
+  if (!settings || typeof settings !== 'object') return;
+  const missing = {};
+  for (const [field, { key, parse }] of Object.entries(FIELDS)) {
+    if (settings[field] === undefined || settings[field] === null) continue;
+    if (getSetting(key) !== null && !isDemoGoal(field)) continue;
+    try {
+      missing[field] = parse(settings[field]);
+    } catch { /* valor inválido no backup: mantém o padrão */ }
+  }
+  updateSettings(missing);
+}

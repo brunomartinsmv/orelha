@@ -28,7 +28,9 @@ import {
 import { ensureDetails, presentDocs } from './library/books.js';
 import { presentLoan } from './library/loans.js';
 import { bookCollections } from './library/collections.js';
-import { goal, hasDemoData } from './library/stats.js';
+import { goal, hasDemoData, readingTime } from './library/stats.js';
+import { ownDailyQuote } from './library/diary.js';
+import { homeQuoteSource, readingTimerEnabled } from './library/settings.js';
 
 export {
   OWNED_FORMATS,
@@ -65,6 +67,7 @@ export {
   diary,
   diaryCalendar,
   addQuote,
+  updateQuote,
   deleteQuote,
   allQuotes,
 } from './library/diary.js';
@@ -88,6 +91,8 @@ export {
   addMissingCollectionBooksToWant,
   refreshCollection,
 } from './library/collections.js';
+
+export { updateSettings } from './library/settings.js';
 
 export {
   setFavorite,
@@ -119,6 +124,8 @@ export async function bookPage(id) {
       other_subjects: rec.otherSubjectsOf(subjects),
     },
     progress,
+    reading_timer: readingTimerEnabled(),
+    reading_time: readingTime({ bookId: id }),
     logs: db.prepare('SELECT * FROM logs WHERE book_id = ? ORDER BY COALESCE(finished_on, created_at) DESC, id DESC').all(id).map(presentLog),
     loans: db.prepare('SELECT * FROM loans WHERE book_id = ? ORDER BY (returned_on IS NOT NULL), lent_on DESC, id DESC').all(id).map(presentLoan),
     quotes: db.prepare('SELECT * FROM quotes WHERE book_id = ? ORDER BY COALESCE(page, 999999), id').all(id),
@@ -221,6 +228,10 @@ export function addProgress(bookId, body) {
   const page = asInt(body.page, { min: 0, message: 'Página inválida.' });
   if (page === null) throw new HttpError(400, 'Página inválida.');
   const day = asDate(body.on_day) || today();
+  // Campos do cronômetro: a duração e a página entram na mesma linha, na mesma transação.
+  const seconds = asInt(body.duration_seconds, { min: 1, message: 'Duração inválida.' });
+  if (seconds > 86_400) throw new HttpError(400, 'Uma sessão pode ter no máximo 24 horas.');
+  const startPage = seconds === null ? null : asInt(body.start_page, { min: 0, message: 'Página inicial inválida.' });
   return transaction(() => {
     const replayed = findSyncOp(opId, 'progress', bookId);
     if (replayed) return replayed;
@@ -230,13 +241,17 @@ export function addProgress(bookId, body) {
     ensureShelf(bookId);
     const prev = db.prepare('SELECT status FROM shelf WHERE book_id = ?').get(bookId);
     preserveLegacyDrop(bookId, prev?.status);
-    db.prepare(`UPDATE shelf SET status = 'reading', current_page = ?,
-      started_on = COALESCE(CASE WHEN status IS NOT 'read' THEN started_on END, ?), updated_at = datetime('now') WHERE book_id = ?`)
-      .run(page, day, bookId);
-    const { lastInsertRowid: id } = db.prepare('INSERT INTO progress (book_id, page, on_day) VALUES (?, ?, ?)').run(bookId, page, day);
+    // Encerrar o cronômetro depois de já ter registrado a leitura não reabre o livro.
+    if (seconds === null || prev?.status !== 'read') {
+      db.prepare(`UPDATE shelf SET status = 'reading', current_page = ?,
+        started_on = COALESCE(CASE WHEN status IS NOT 'read' THEN started_on END, ?), updated_at = datetime('now') WHERE book_id = ?`)
+        .run(page, day, bookId);
+    }
+    const { lastInsertRowid: id } = db.prepare('INSERT INTO progress (book_id, page, on_day, start_page, duration_seconds) VALUES (?, ?, ?, ?, ?)')
+      .run(bookId, page, day, startPage, seconds);
     const result = presentBook(getBookRow(bookId));
     const { start, after } = progressBounds(result);
-    result.progress_entry = day >= start && day > after ? { id, page, on_day: day } : null;
+    result.progress_entry = day >= start && day > after ? { id, page, on_day: day, duration_seconds: seconds } : null;
     saveSyncOp(opId, 'progress', bookId, result);
     return result;
   });
@@ -252,7 +267,7 @@ function progressBounds(book) {
 }
 
 function currentProgress(bookId, { start, after }) {
-  return db.prepare(`SELECT id, page, on_day FROM progress
+  return db.prepare(`SELECT id, page, on_day, duration_seconds FROM progress
     WHERE book_id = ? AND on_day >= ? AND on_day > ?
     ORDER BY on_day DESC, id DESC`).all(bookId, start, after);
 }
@@ -370,7 +385,14 @@ export async function home() {
   const recentBooks = getBookRowsMap(recentLogs.map((l) => l.book_id));
   const recent = recentLogs.map((l) => ({ ...presentLog(l), book: presentBook(recentBooks.get(l.book_id)) }));
 
-  const quoteCandidates = db.prepare(`SELECT b.id, b.title, b.original_title, b.authors, s.status
+  const quote = (homeQuoteSource() === 'own' ? ownDailyQuote(day) : null) ?? await wikiquoteOfTheDay();
+
+  const hasBooks = !!db.prepare(`SELECT 1 FROM shelf WHERE status IS NOT NULL UNION SELECT 1 FROM logs LIMIT 1`).get();
+  return { name: getSetting('name', 'Leitor'), reading, recent, quote, has_books: hasBooks, goal: goal(), reading_timer: readingTimerEnabled(), demo: hasDemoData() };
+}
+
+async function wikiquoteOfTheDay() {
+  const candidates = db.prepare(`SELECT b.id, b.title, b.original_title, b.authors, s.status
     FROM books b
     LEFT JOIN shelf s ON s.book_id = b.id
     WHERE s.status IN ('reading', 'read')
@@ -382,11 +404,8 @@ export async function home() {
       authors: JSON.parse(r.authors || '[]'),
       status: r.status,
     }));
-  const rawQuote = await dailyQuote(quoteCandidates);
-  const quote = rawQuote ? { ...rawQuote, book: presentBook(getBookRow(rawQuote.book.id)) } : null;
-
-  const hasBooks = !!db.prepare(`SELECT 1 FROM shelf WHERE status IS NOT NULL UNION SELECT 1 FROM logs LIMIT 1`).get();
-  return { name: getSetting('name', 'Leitor'), reading, recent, quote, has_books: hasBooks, goal: goal(), demo: hasDemoData() };
+  const rawQuote = await dailyQuote(candidates);
+  return rawQuote ? { ...rawQuote, book: presentBook(getBookRow(rawQuote.book.id)) } : null;
 }
 
 function shelfBooks() {

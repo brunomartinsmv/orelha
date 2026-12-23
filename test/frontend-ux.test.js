@@ -208,7 +208,7 @@ test('invariantes de sheets.js, peek.js e views corrigidas', () => {
 
   for (const rel of ['collections.js', 'lists.js', 'settings.js', 'stats.js']) {
     const src = read('public', 'app', 'views', rel);
-    assert.match(src, /if \(error && ![a-zA-Z]+\)[\s\S]*?<\$\{PageHeader\}[^>]*back=\$\{true\}/, `${rel}: estado de erro mantém PageHeader com voltar`);
+    assert.match(src, /if \(error && ![a-zA-Z]+\)[\s\S]*?<\$\{PageHeader\}[^>]*back="\/[a-z]+"/, `${rel}: estado de erro mantém PageHeader com voltar`);
   }
 
   for (const rel of ['collections.js', 'lists.js']) {
