@@ -2,7 +2,9 @@
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0E1A16" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>Orelha — Um lugar quieto para os seus livros</title>
   <meta name="description" content="Estante particular e diário de leitura no seu próprio computador. Guarde notas, resenhas e trechos sem rede social nem anúncios, com acesso no celular mesmo offline." />
   <meta property="og:title" content="Orelha — Um lugar quieto para os seus livros" />
@@ -182,7 +184,11 @@
       <div class="shelf-rail">
         <div class="wrap shelf-rail-inner">
           <span id="shelf-readout" role="status" aria-live="polite"><strong>15 livros</strong> na estante de exemplo</span>
-          <span class="shelf-hint">Clique numa lombada para puxar</span>
+          <span class="shelf-hint">
+            <span class="shelf-hint-pointer">Clique numa lombada para puxar</span>
+            <span class="shelf-hint-touch">Toque numa lombada para puxar</span>
+            <span class="shelf-hint-scroll">Deslize a estante e toque numa lombada</span>
+          </span>
         </div>
       </div>
     </section>
@@ -641,12 +647,15 @@
       };
 
       const readout = document.getElementById('shelf-readout');
+      const shelfStage = document.querySelector('.hero-shelf-stage');
+      const shelfWrap = document.querySelector('.shelf-wrap');
       const spines = [...document.querySelectorAll('.spine-group')];
       const ORDER = spines.map((el) => el.dataset.book);
       const spineByKey = new Map(spines.map((el) => [el.dataset.book, el]));
 
       const peek = document.getElementById('shelf-peek');
       const peekScrim = document.getElementById('peek-scrim');
+      const peekStage = document.querySelector('.peek-stage');
       const peekBook = document.getElementById('peek-book');
       const peekCover = document.getElementById('peek-cover');
       const peekCoverAuthor = document.getElementById('peek-cover-author');
@@ -799,6 +808,43 @@
         return r.width > 0 && r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth;
       };
 
+      const syncShelfFades = () => {
+        if (!shelfStage || !shelfWrap) return;
+        const maxScroll = shelfWrap.scrollWidth - shelfWrap.clientWidth;
+        const canScroll = maxScroll > 4;
+        shelfStage.dataset.fadeLeft = String(canScroll && shelfWrap.scrollLeft > 4);
+        shelfStage.dataset.fadeRight = String(canScroll && shelfWrap.scrollLeft < maxScroll - 4);
+      };
+
+      let fadeRaf = 0;
+      const scheduleShelfFades = () => {
+        if (fadeRaf) return;
+        fadeRaf = requestAnimationFrame(() => {
+          fadeRaf = 0;
+          syncShelfFades();
+        });
+      };
+
+      if (shelfWrap) {
+        syncShelfFades();
+        shelfWrap.addEventListener('scroll', scheduleShelfFades, { passive: true });
+        window.addEventListener('resize', scheduleShelfFades, { passive: true });
+      }
+
+      const scrollSpineIntoShelf = (origin, instant = false) => {
+        if (!origin || !shelfWrap) return;
+        const maxScroll = shelfWrap.scrollWidth - shelfWrap.clientWidth;
+        if (maxScroll <= 0) return;
+        const w = shelfWrap.getBoundingClientRect();
+        const r = origin.getBoundingClientRect();
+        if (r.left >= w.left + 12 && r.right <= w.right - 12) return;
+        const target = shelfWrap.scrollLeft + (r.left + r.width / 2) - (w.left + w.width / 2);
+        shelfWrap.scrollTo({
+          left: Math.max(0, Math.min(maxScroll, target)),
+          behavior: instant || isReduced() ? 'auto' : 'smooth'
+        });
+      };
+
       const pullSpine = (key, byKeyboard = false) => {
         const b = BOOKS[key];
         const origin = spineByKey.get(key);
@@ -817,6 +863,8 @@
         const rh = rect ? Number(rect.getAttribute('height')) : 170;
 
         peek.hidden = false;
+        peek.scrollTop = 0;
+        document.documentElement.classList.add('peek-locked');
         document.body.classList.add('peek-locked');
         setSpineState(key, key);
 
@@ -844,7 +892,8 @@
         setReadout(nextKey);
         renderBook(nextKey);
         setSpineState(nextKey, nextKey);
-        nextOrigin?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        peek.scrollTop = 0;
+        scrollSpineIntoShelf(nextOrigin, true);
 
         const rect = nextOrigin?.querySelector('rect');
         if (rect) {
@@ -893,6 +942,7 @@
 
         finishAnimations();
         peek.hidden = true;
+        document.documentElement.classList.remove('peek-locked');
         document.body.classList.remove('peek-locked');
         setSpineState(null, null);
         activeKey = null;
@@ -904,16 +954,15 @@
       };
 
       spines.forEach((s) => {
-        s.addEventListener('pointerenter', () => {
-          if (!activeKey) setReadout(s.dataset.book);
+        s.addEventListener('pointerenter', (e) => {
+          if (e.pointerType === 'mouse' && !activeKey) setReadout(s.dataset.book);
         });
         s.addEventListener('click', () => {
-          s.scrollIntoView({ block: 'nearest', inline: 'nearest' });
           pullSpine(s.dataset.book, false);
         });
         s.addEventListener('focus', () => {
           if (!activeKey) setReadout(s.dataset.book);
-          s.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          scrollSpineIntoShelf(s, false);
         });
         s.addEventListener('keydown', (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
@@ -922,6 +971,28 @@
           }
         });
       });
+
+      let swipeStart = null;
+      peekStage?.addEventListener('touchstart', (e) => {
+        if (e.touches.length !== 1) {
+          swipeStart = null;
+          return;
+        }
+        const t = e.touches[0];
+        swipeStart = { x: t.clientX, y: t.clientY, time: Date.now() };
+      }, { passive: true });
+      peekStage?.addEventListener('touchend', (e) => {
+        if (!swipeStart || !activeKey || closing || e.changedTouches.length !== 1) return;
+        const t = e.changedTouches[0];
+        const dx = t.clientX - swipeStart.x;
+        const dy = t.clientY - swipeStart.y;
+        const dt = Date.now() - swipeStart.time;
+        swipeStart = null;
+        if (dt < 600 && Math.abs(dx) >= 56 && Math.abs(dx) > Math.abs(dy) * 1.6) {
+          stepBook(dx < 0 ? 1 : -1);
+        }
+      }, { passive: true });
+      peekStage?.addEventListener('touchcancel', () => { swipeStart = null; }, { passive: true });
 
       peek.addEventListener('click', (e) => {
         if (e.target === peek || e.target.hasAttribute('data-peek-close')) closePeek(false);
