@@ -170,6 +170,26 @@ test('site/index.html e site/styles.css corrigem ARIA da estante, rotação de S
   assert.doesNotMatch(html, /class="margin-note"/, 'nota de retrospectiva removida do site');
 });
 
+test('site/index.html e site/styles.css otimizam layout, toque e BookPeek para celular', () => {
+  const html = read('site', 'index.html');
+  const css = read('site', 'styles.css');
+
+  assert.match(html, /<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/, 'viewport usa viewport-fit=cover');
+  assert.match(html, /<meta name="theme-color" content="#0E1A16"/, 'theme-color alinha a barra do sistema ao topo escuro');
+  assert.match(html, /class="shelf-hint-scroll"/, 'dica dedicada para estante rolável no celular');
+  assert.match(html, /e\.pointerType === 'mouse' && !activeKey/, 'pointerenter de toque não trava a legenda da estante');
+  assert.match(html, /peek\.scrollTop = 0;/, 'reabrir ou trocar livro no BookPeek volta ao topo');
+  assert.match(html, /peekStage\?\.addEventListener\('touchstart'/, 'BookPeek aceita gesto horizontal para trocar de livro');
+  assert.match(html, /shelfStage\.dataset\.fadeRight =/, 'estante sinaliza rolagem horizontal com degradê dinâmico');
+
+  assert.match(css, /@media \(max-width: 759\.98px\)[\s\S]*?\.hero-shell\s*\{[^}]*min-height:\s*100svh;/, 'abertura preenche a primeira tela no celular');
+  assert.match(css, /@media \(max-width: 759\.98px\)[\s\S]*?\.nav a\s*\{[^}]*white-space:\s*nowrap;[^}]*min-height:\s*44px;/, 'navegação mobile não quebra linha e tem alvo de 44px');
+  assert.match(css, /@media \(max-width: 759\.98px\)[\s\S]*?\.ledger-row\s*\{[^}]*gap:\s*6px;/, 'ledger-row mobile mantém rótulo colado à descrição');
+  assert.match(css, /\.peek-foot\s*\{[^}]*grid-template-columns:\s*1fr 1fr;/, 'ações do BookPeek mobile ficam em grade tocável');
+  assert.match(css, /env\(safe-area-inset-top\)/, 'respeita safe-area superior');
+  assert.match(css, /env\(safe-area-inset-bottom\)/, 'respeita safe-area inferior');
+});
+
 test('invariantes de sheets.js, peek.js e views corrigidas', () => {
   const sheets = read('public', 'app', 'sheets.js');
   assert.match(sheets, /function DateChoiceField\(/, 'DateChoiceField mantém mode em useState próprio');
