@@ -1,6 +1,7 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
 import { act, api, invalidate, onTheme, plural, savedTheme, setTheme, toast, useFetch } from '../lib.js';
 import { ErrorBox, PageHeader } from '../ui.js';
+import { ShortcutsSheet } from '../sheets.js';
 
 export function SettingsView() {
   const { data, error } = useFetch('/profile');
@@ -11,6 +12,7 @@ export function SettingsView() {
   const [importing, setImporting] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPace, setSavingPace] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const fileRef = useRef(null);
   const [theme, setThemeState] = useState(savedTheme);
   useEffect(() => onTheme(setThemeState), []);
@@ -31,13 +33,13 @@ export function SettingsView() {
 
   if (error && !data) {
     return html`<main class="page">
-      <${PageHeader} title="Ajustes" back=${true} />
+      <${PageHeader} title="Ajustes" back="/voce" />
       <div style="margin-top:16px"><${ErrorBox} error=${error} onRetry=${invalidate} /></div>
     </main>`;
   }
   if (!data) {
     return html`<main class="page">
-      <${PageHeader} title="Ajustes" back=${true} />
+      <${PageHeader} title="Ajustes" back="/voce" />
       <div class="settings-list" aria-hidden="true">
         <div class="skel" style="height:180px;margin-top:16px"></div>
         <div class="skel" style="height:140px;margin-top:16px"></div>
@@ -65,6 +67,8 @@ export function SettingsView() {
     }), 'Ritmo de leitura salvo.');
     setSavingPace(false);
   };
+
+  const setHomeQuote = (source) => act(() => api('/settings', { method: 'PUT', body: { home_quote: source } }), 'Salvo.');
 
   const importFile = async (e) => {
     const file = e.target.files?.[0];
@@ -96,7 +100,7 @@ export function SettingsView() {
   };
 
   return html`<main class="page">
-    <${PageHeader} title="Ajustes" back=${true} />
+    <${PageHeader} title="Ajustes" back="/voce" />
 
     <div class="settings-list">
       <form class="setting-block" onSubmit=${save}>
@@ -132,6 +136,14 @@ export function SettingsView() {
       </div>
 
       <div class="setting-block">
+        <h2>Trecho na tela inicial</h2>
+        <p>Um por dia. Enquanto o seu caderno estiver vazio, vale o Wikiquote.</p>
+        <div class="seg" role="group" aria-label="Origem do trecho na tela inicial">
+          ${[['wikiquote', 'Wikiquote'], ['own', 'Meus trechos']].map(([id, label]) => html`<button key=${id} type="button" class=${data.home_quote === id ? 'on' : ''} aria-pressed=${data.home_quote === id} onClick=${() => setHomeQuote(id)}>${label}</button>`)}
+        </div>
+      </div>
+
+      <div class="setting-block">
         <h2>Importar leituras</h2>
         <p>Traga seu histórico em CSV do Skoob, Goodreads ou StoryGraph, ou restaure um backup do Orelha (JSON ou CSV).</p>
         <button class="btn" disabled=${importing} onClick=${() => fileRef.current.click()}>${importing ? 'Importando…' : 'Escolher arquivo'}</button>
@@ -147,8 +159,16 @@ export function SettingsView() {
           <a class="btn small" href="/api/export.json" download>Baixar JSON</a>
         </div>
       </div>
+
+      <div class="desktop-only">
+        <div class="setting-block">
+          <h2>Teclado</h2>
+          <button type="button" class="btn small" onClick=${() => setShortcutsOpen(true)}>Ver atalhos de teclado</button>
+        </div>
+      </div>
     </div>
 
+    ${shortcutsOpen && html`<${ShortcutsSheet} onClose=${() => setShortcutsOpen(false)} />`}
     <p class="muted" style="font-size:13px;margin-top:24px;max-width:540px">Dados de livros e capas: <a href="https://openlibrary.org" style="text-decoration:underline" target="_blank" rel="noreferrer">Open Library</a> e BrasilAPI.</p>
   </main>`;
 }

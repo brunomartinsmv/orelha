@@ -1,5 +1,5 @@
 import { html, useMemo, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, invalidate, navigate, num, ownedSummary, plural, queueShelfStatus, STATUS, toast, useFetch } from '../lib.js';
+import { act, api, authorLine, fold, invalidate, navigate, num, ownedSummary, plural, queueShelfStatus, STATUS, toast, useFetch, usePageTitle } from '../lib.js';
 import { computeForecast, formatCalendarSpan, formatFinishDate, formatReadingTime } from '../forecast.js';
 import { Cover, ErrorBox, Icon, PageHeader, Sheet } from '../ui.js';
 import { BookPickerSheet, MissingPagesSheet } from '../sheets.js';
@@ -111,11 +111,10 @@ export function CollectionsPanel({ query = '', pace = null }) {
 
   const filtered = useMemo(() => {
     const list = collections || [];
-    const needle = String(query || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+    const needle = fold(query).trim();
     if (!needle) return list;
     return list.filter((c) => {
-      const hay = `${c.title} ${c.author || ''} ${(c.books || []).map((b) => b.title).join(' ')}`
-        .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+      const hay = fold(`${c.title} ${c.author || ''} ${(c.books || []).map((b) => b.title).join(' ')}`);
       return hay.includes(needle);
     });
   }, [collections, query]);
@@ -155,7 +154,7 @@ export function CollectionsPanel({ query = '', pace = null }) {
 export function CollectionsView() {
   const { data: profile } = useFetch('/profile');
   return html`<main class="page">
-    <${PageHeader} title="Coleções" sub="Séries e sagas acompanhadas na sua estante" back=${true} />
+    <${PageHeader} title="Coleções" sub="Séries e sagas acompanhadas na sua estante" back="/estante" />
     <div style="margin-top:14px">
       <${CollectionsPanel} pace=${profile?.reading_pace} />
     </div>
@@ -164,6 +163,7 @@ export function CollectionsView() {
 
 export function CollectionView({ id }) {
   const { data: collection, error } = useFetch(`/collections/${id}`);
+  usePageTitle(collection?.title);
   const { data: profile } = useFetch('/profile');
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -182,11 +182,11 @@ export function CollectionView({ id }) {
 
   if (error && !collection) {
     return html`<main class="page">
-      <${PageHeader} title="Coleção" back=${true} />
+      <${PageHeader} title="Coleção" back="/colecoes" />
       <div style="margin-top:16px"><${ErrorBox} error=${error} onRetry=${invalidate} /></div>
     </main>`;
   }
-  if (!collection) return html`<main class="page"><${PageHeader} title="Coleção" back=${true} /><div class="skel" style="height:80px;margin-top:20px"></div></main>`;
+  if (!collection) return html`<main class="page"><${PageHeader} title="Coleção" back="/colecoes" /><div class="skel" style="height:80px;margin-top:20px"></div></main>`;
 
   const missingFromShelf = collection.books.filter((b) => !b.status && !b.has_log).length;
   const pct = collection.total > 0 ? Math.round((collection.read / collection.total) * 100) : 0;
@@ -270,7 +270,7 @@ export function CollectionView({ id }) {
   };
 
   return html`<main class="page">
-    <${PageHeader} title=${collection.title} sub=${[collection.author, collection.description].filter(Boolean).join(' · ') || null} back=${true}
+    <${PageHeader} title=${collection.title} sub=${[collection.author, collection.description].filter(Boolean).join(' · ') || null} back="/colecoes"
       right=${html`<div class="topbar-actions">
         <button class="icon-btn" onClick=${() => setEditing(true)} aria-label="Editar coleção" title="Editar coleção"><${Icon.edit} /></button>
         <button class="icon-btn" onClick=${destroy} aria-label="Apagar coleção" title="Apagar coleção"><${Icon.trash} /></button>

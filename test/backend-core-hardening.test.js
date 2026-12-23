@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { freePort } from './free-port.js';
 import { DatabaseSync } from 'node:sqlite';
 
 const dataDir = mkdtempSync(join(tmpdir(), 'orelha-hardening-'));
@@ -24,7 +25,7 @@ let server, base, port;
 let mockCoverFetch = null;
 
 before(async () => {
-  port = 40000 + Math.floor(Math.random() * 20000);
+  port = await freePort();
   server = createApp(
     { port, publicPort: 8443, tailnetHost: HOST, allowedDevices: { mac: [MAC] } },
     {
@@ -498,7 +499,7 @@ test('scripts/backup.js: cria backup íntegro com capas up-*, recupera trava vaz
 
 test('server/index.js encerra graciosamente em SIGTERM', async () => {
   const srvData = mkdtempSync(join(tmpdir(), 'orelha-sigterm-'));
-  const srvPort = 40000 + Math.floor(Math.random() * 20000);
+  const srvPort = await freePort();
   const child = spawn(process.execPath, [join(import.meta.dirname, '..', 'server', 'index.js')], {
     env: {
       ...process.env,

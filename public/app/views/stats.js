@@ -275,11 +275,11 @@ export function StatsView({ search }) {
   const { data, error } = useFetch(`/stats?year=${year}`);
   if (error && !data) {
     return html`<main class="page">
-      <${PageHeader} title="Números" back=${true} />
+      <${PageHeader} title="Números" back="/voce" />
       <div style="margin-top:16px"><${ErrorBox} error=${error} onRetry=${invalidate} /></div>
     </main>`;
   }
-  if (!data) return html`<main class="page"><${PageHeader} title="Números" back=${true} /><div class="skel" style="height:200px;margin-top:20px"></div></main>`;
+  if (!data) return html`<main class="page"><${PageHeader} title="Números" back="/voce" /><div class="skel" style="height:200px;margin-top:20px"></div></main>`;
 
   const allTime = data.year === 'all';
   const canRecap = !allTime && data.books > 0;
@@ -288,7 +288,7 @@ export function StatsView({ search }) {
     const allowRecap = nextYear !== 'all' && !!nextRecap;
     setYear(nextYear);
     setRecap(allowRecap);
-    history.replaceState(null, '', statsUrl(nextYear, allowRecap));
+    history.replaceState(history.state, '', statsUrl(nextYear, allowRecap));
   };
   const selectYear = (next) => updateView(next, next === 'all' ? false : recap);
 
@@ -327,7 +327,7 @@ export function StatsView({ search }) {
   const maxAuthor = Math.max(1, ...data.authors.map((a) => a.books));
 
   return html`<main class="page">
-    <${PageHeader} title="Números" back=${true} right=${canRecap && html`<button type="button" class=${`btn small ${inRecap ? '' : 'recap-btn'}`} onClick=${() => updateView(data.year, !inRecap)}>
+    <${PageHeader} title="Números" back="/voce" right=${canRecap && html`<button type="button" class=${`btn small ${inRecap ? '' : 'recap-btn'}`} onClick=${() => updateView(data.year, !inRecap)}>
       ${inRecap ? 'Ver números' : 'Retrospectiva'}
     </button>`} />
     <div class="chips" style="margin-top:12px" role="group" aria-label="Período">

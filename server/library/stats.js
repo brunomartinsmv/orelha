@@ -10,6 +10,7 @@ import {
   presentBook,
   requireBook,
 } from './shared.js';
+import { exportSettings, homeQuoteSource } from './settings.js';
 
 export function setFavorite(slot, bookId) {
   if (![1, 2, 3, 4].includes(slot)) throw new HttpError(400, 'Espaço inválido.');
@@ -64,6 +65,7 @@ export function profile() {
     favorites: favorites(),
     goal: goal(),
     reading_pace: readingPace(),
+    home_quote: homeQuoteSource(),
     demo: hasDemoData(),
   };
 }
@@ -202,6 +204,7 @@ export function exportAll() {
   return {
     exported_at: new Date().toISOString(),
     app: 'orelha',
+    settings: exportSettings(),
     books: q(`SELECT b.* FROM books b WHERE
       EXISTS (SELECT 1 FROM shelf s WHERE s.book_id = b.id) OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
       OR EXISTS (SELECT 1 FROM list_items i WHERE i.book_id = b.id) OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.book_id = b.id)

@@ -1,7 +1,7 @@
 import { html, useState } from '/vendor/htm-preact.js';
-import { act, api, invalidate, num, useFetch } from '../lib.js';
+import { act, api, filterQuotes, invalidate, num, plural, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, PageHeader, ThemeToggle } from '../ui.js';
-import { BookPickerSheet } from '../sheets.js';
+import { BookPickerSheet, QuoteActions } from '../sheets.js';
 import { DemoNotice } from './home.js';
 
 function Favorites({ slots }) {
@@ -58,19 +58,24 @@ export function YouView() {
 
 export function QuotesView() {
   const { data, error } = useFetch('/quotes');
+  const [q, setQ] = useState('');
+  const shown = filterQuotes(data || [], q);
   return html`<main class="page">
-    <${PageHeader} title="Trechos" back=${true} />
+    <${PageHeader} title="Trechos" back="/voce" />
     ${error && !data && html`<${ErrorBox} error=${error} onRetry=${invalidate} />`}
     ${data && !data.length && html`<div class="empty" style="margin-top:18px">
       <h3>Nada sublinhado ainda</h3>
       <p>Na página de qualquer livro, toque em “Guardar trecho”.</p>
     </div>`}
-    <div style="margin-top:10px">
-      ${(data || []).map((q) => html`<div key=${q.id} class=${`quote-item ${q.pending ? 'pending' : ''}`}>
+    ${data?.length > 0 && html`<input class="input quote-search" type="search" placeholder="Palavra do trecho, livro ou autor" aria-label="Buscar nos trechos"
+      autocapitalize="off" autocomplete="off" value=${q} onInput=${(e) => setQ(e.target.value)} />`}
+    <p class="muted quote-count" role="status">${q.trim() ? (shown.length ? plural(shown.length, 'trecho encontrado', 'trechos encontrados') : `Nada com “${q.trim()}”.`) : ''}</p>
+    <div>
+      ${shown.map((q) => html`<div key=${q.id} class=${`quote-item ${q.pending ? 'pending' : ''}`}>
         <blockquote>${q.text}</blockquote>
         <div class="quote-foot">
           <a href=${`/livro/${encodeURIComponent(q.book.id)}`}>${q.book.title}${q.page ? `, p. ${q.page}` : ''}</a>
-          ${q.pending && html`<span>aguardando sincronização</span>`}
+          ${q.pending ? html`<span>aguardando sincronização</span>` : html`<${QuoteActions} book=${q.book} quote=${q} />`}
         </div>
       </div>`)}
     </div>

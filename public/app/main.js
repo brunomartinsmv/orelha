@@ -1,4 +1,4 @@
-import { Component, html, render, useEffect, useState } from '/vendor/htm-preact.js';
+import { Component, html, render, useEffect, useLayoutEffect, useState } from '/vendor/htm-preact.js';
 import {
   initRouter,
   initSync,
@@ -8,11 +8,13 @@ import {
   onOffline,
   onStorageFallback,
   plural,
+  setPageTitle,
   syncNow,
   useRoute,
   useSyncState,
 } from './lib.js';
-import { SyncSheet } from './sheets.js';
+import { ShortcutsSheet, SyncSheet } from './sheets.js';
+import { createShortcuts, singleKeysEnabled } from './shortcuts.js';
 import { Icon, ThemeToggle, Toaster } from './ui.js';
 import { HomeView } from './views/home.js';
 import { SearchView } from './views/search.js';
@@ -36,21 +38,21 @@ function safeDecode(value) {
 function match(path) {
   const m = (re) => path.match(re);
   let r;
-  if (path === '/') return { view: HomeView, tab: 'home' };
-  if (path === '/buscar') return { view: SearchView, tab: 'search' };
-  if ((r = m(/^\/livro\/([^/]+)$/))) return { view: BookView, props: { id: safeDecode(r[1]) }, key: r[1] };
-  if (path === '/estante') return { view: ShelfView, tab: 'shelf' };
-  if (path === '/diario') return { view: ShelfView, props: { focus: 'diary' }, tab: 'shelf' };
-  if (path === '/descobrir') return { view: DiscoverView, tab: 'discover' };
-  if (path === '/voce') return { view: YouView, tab: 'you' };
-  if (path === '/numeros') return { view: StatsView, tab: 'you' };
-  if (path === '/trechos') return { view: QuotesView, tab: 'you' };
-  if (path === '/listas') return { view: ListsView, tab: 'you' };
-  if ((r = m(/^\/listas\/(\d+)$/))) return { view: ListView, props: { id: r[1] }, tab: 'you', key: r[1] };
-  if (path === '/colecoes') return { view: CollectionsView, tab: 'shelf' };
-  if ((r = m(/^\/colecoes\/(\d+)$/))) return { view: CollectionView, props: { id: r[1] }, tab: 'shelf', key: `col:${r[1]}` };
-  if (path === '/ajustes') return { view: SettingsView, tab: 'you' };
-  return { view: NotFound };
+  if (path === '/') return { view: HomeView, title: '', tab: 'home' };
+  if (path === '/buscar') return { view: SearchView, title: 'Buscar', tab: 'search' };
+  if ((r = m(/^\/livro\/([^/]+)$/))) return { view: BookView, title: 'Livro', props: { id: safeDecode(r[1]) }, key: r[1] };
+  if (path === '/estante') return { view: ShelfView, title: 'Estante', tab: 'shelf' };
+  if (path === '/diario') return { view: ShelfView, title: 'Diário', props: { focus: 'diary' }, tab: 'shelf' };
+  if (path === '/descobrir') return { view: DiscoverView, title: 'Descobrir', tab: 'discover' };
+  if (path === '/voce') return { view: YouView, title: 'Você', tab: 'you' };
+  if (path === '/numeros') return { view: StatsView, title: 'Números', tab: 'you' };
+  if (path === '/trechos') return { view: QuotesView, title: 'Trechos', tab: 'you' };
+  if (path === '/listas') return { view: ListsView, title: 'Listas', tab: 'you' };
+  if ((r = m(/^\/listas\/(\d+)$/))) return { view: ListView, title: 'Lista', props: { id: r[1] }, tab: 'you', key: r[1] };
+  if (path === '/colecoes') return { view: CollectionsView, title: 'Coleções', tab: 'shelf' };
+  if ((r = m(/^\/colecoes\/(\d+)$/))) return { view: CollectionView, title: 'Coleção', props: { id: r[1] }, tab: 'shelf', key: `col:${r[1]}` };
+  if (path === '/ajustes') return { view: SettingsView, title: 'Ajustes', tab: 'you' };
+  return { view: NotFound, title: 'Página não encontrada' };
 }
 
 function NotFound() {
@@ -161,11 +163,19 @@ function SyncStatusPill({ offline, memoryFallback, onOpen }) {
   </div>`;
 }
 
+// Com a busca já aberta, só devolve o foco: a consulta digitada continua lá.
+function openSearch() {
+  const input = location.pathname === '/buscar' && document.querySelector('.search-box input');
+  if (input) input.focus();
+  else navigate('/buscar');
+}
+
 function App() {
   const { path, search } = useRoute();
   const [offline, setOffline] = useState(() => isOffline);
   const [memoryFallback, setMemoryFallback] = useState(() => isMemoryFallback);
   const [syncOpen, setSyncOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   useEffect(() => {
     setOffline(isOffline);
     return onOffline(setOffline);
@@ -191,12 +201,31 @@ function App() {
       window.visualViewport?.removeEventListener('resize', kick);
     };
   }, []);
-  const { view: View, props, tab, key } = match(path);
+  useEffect(() => {
+    const resolve = createShortcuts({
+      singleKeys: singleKeysEnabled,
+      blocked: () => document.body.classList.contains('locked'),
+    });
+    const onKey = (event) => {
+      const action = resolve(event);
+      if (!action) return;
+      event.preventDefault();
+      if (action.type === 'help') setHelpOpen(true);
+      else if (action.type === 'search') openSearch();
+      else if (action.path !== location.pathname) navigate(action.path);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+  const { view: View, title, props, tab, key } = match(path);
+  // Antes dos efeitos da tela, que podem trocar pelo nome do livro, da lista ou da coleção.
+  useLayoutEffect(() => setPageTitle(title), [path]);
   return html`<div class="app">
     <${SyncStatusPill} offline=${offline} memoryFallback=${memoryFallback} onOpen=${() => setSyncOpen(true)} />
     <${View} key=${key || path} search=${search} ...${props} />
     <${TabBar} tab=${tab} />
     ${syncOpen && html`<${SyncSheet} onClose=${() => setSyncOpen(false)} />`}
+    ${helpOpen && html`<${ShortcutsSheet} onClose=${() => setHelpOpen(false)} />`}
     <${Toaster} />
   </div>`;
 }

@@ -1,7 +1,7 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, formatDate, invalidate, localDate, navigate, num, OWNED_FORMATS, plural, queueDeleteQuote, queueShelfStatus, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch } from '../lib.js';
+import { act, api, authorLine, formatDate, goBack, invalidate, localDate, num, OWNED_FORMATS, plural, queueShelfStatus, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch, usePageTitle } from '../lib.js';
 import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, Stars } from '../ui.js';
-import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteSheet, GenrePicker } from '../sheets.js';
+import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteActions, QuoteSheet, GenrePicker } from '../sheets.js';
 
 const FORMAT_LABEL = { paper: 'papel', ebook: 'e-book', audio: 'áudio' };
 
@@ -172,7 +172,7 @@ function Related({ id }) {
 
 function BookNav({ onEdit }) {
   return html`<div class="book-nav">
-    <button class="icon-btn" onClick=${() => { if (history.length > 1) history.back(); else navigate('/'); }} aria-label="Voltar"><${Icon.back} /></button>
+    <button class="icon-btn" onClick=${() => goBack()} aria-label="Voltar"><${Icon.back} /></button>
     ${onEdit && html`<button class="icon-btn" onClick=${onEdit} aria-label="Ajustar livro"><${Icon.edit} /></button>`}
   </div>`;
 }
@@ -187,6 +187,7 @@ const STATUS_BUTTONS = [
 export function BookView({ id }) {
   const { data, error } = useFetch(`/books/${encodeURIComponent(id)}`);
   const [sheet, setSheet] = useState(null);
+  usePageTitle(data?.book.title);
 
   if (error && !data) {
     return html`<main class="page flush-top"><${BookNav} /><${ErrorBox} error=${error} onRetry=${invalidate} /></main>`;
@@ -294,13 +295,6 @@ function BookLoaded({ data, sheet, setSheet }) {
     if (ok) refreshLoanCaches(book.id);
   };
   const removeFavorite = () => act(() => api(`/favorites/${favoriteSlot}`, { method: 'PUT', body: { book_id: null } }), 'Saiu dos 4 favoritos.');
-  const removeQuote = async (q) => {
-    if (!confirm('Apagar este trecho?')) return;
-    const res = await queueDeleteQuote(book, q);
-    if (res.status === 'synced') toast('Trecho apagado.');
-    else if (res.status === 'queued') toast('Exclusão salva na fila de sincronização.');
-    else toast(res.error?.message || 'Não foi possível apagar o trecho.', 'err');
-  };
 
   const pct = book.pages && book.current_page ? Math.round((book.current_page / book.pages) * 100) : 0;
   const ownedSet = new Set(ownedLocal);
@@ -428,7 +422,7 @@ function BookLoaded({ data, sheet, setSheet }) {
             <blockquote>${q.text}</blockquote>
             <div class="quote-foot">
               <span>${[q.page ? `p. ${q.page}` : null, q.pending ? 'aguardando sincronização' : null].filter(Boolean).join(' · ')}</span>
-              ${!q.pending && html`<button class="link-btn" onClick=${() => removeQuote(q)}>Apagar</button>`}
+              ${!q.pending && html`<${QuoteActions} book=${book} quote=${q} />`}
             </div>
           </div>`)}
         </section>

@@ -1,5 +1,5 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { authorLine, coverUrl, effectiveTheme, fallbackTone, onColor, onTheme, onToast, plural, ratingText, setTheme } from './lib.js';
+import { authorLine, coverUrl, effectiveTheme, fallbackTone, goBack, onColor, onTheme, onToast, plural, ratingText, setTheme } from './lib.js';
 
 // ---------- Ícones ----------
 
@@ -304,10 +304,11 @@ export function Toggle({ checked, onChange, label }) {
   </div>`;
 }
 
+// `back` é a tela de cima, usada quando não há histórico do app para voltar.
 export function PageHeader({ title, sub, back, right }) {
   return html`<div>
     ${back && html`<div class="topbar" style="margin-bottom:6px">
-      <button class="icon-btn back-btn" onClick=${() => history.back()} aria-label="Voltar"><${Icon.back} /></button>
+      <button class="icon-btn back-btn" onClick=${() => goBack(back)} aria-label="Voltar"><${Icon.back} /></button>
       ${right || null}
     </div>`}
     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">

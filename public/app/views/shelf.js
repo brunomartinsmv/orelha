@@ -1,5 +1,5 @@
 import { html, useEffect, useMemo, useRef, useState } from '/vendor/htm-preact.js';
-import { authorLine, formatDate, hash, hexToHsl, invalidate, num, onColor, OWNED_FORMATS, ownedSummary, plural, prefetchCover, prefetchCovers, toneOf, useBookTone, useFetch } from '../lib.js';
+import { authorLine, fold, formatDate, hash, hexToHsl, invalidate, num, onColor, OWNED_FORMATS, ownedSummary, plural, prefetchCover, prefetchCovers, toneOf, useBookTone, useFetch } from '../lib.js';
 import { computeForecast, formatCalendarSpan, formatDailyPace, formatFinishDate, formatMinutesPerPage, formatReadingTime } from '../forecast.js';
 import { spineLayout, surname, useSpineFonts } from '../spine.js';
 import { Cover, ErrorBox, Icon, PageHeader, Stars } from '../ui.js';
@@ -19,7 +19,6 @@ const OWNERSHIP_FILTERS = [
   ['unowned', 'Ainda não tenho'],
 ];
 const OWNERSHIP_LABEL = Object.fromEntries(OWNERSHIP_FILTERS);
-const fold = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
 function matchesOwnership(book, filterId) {
   const owned = book.owned_formats || [];

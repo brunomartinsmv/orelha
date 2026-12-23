@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { COVERS_DIR, db, transaction } from './db.js';
 import { HttpError, OWNED_FORMATS, parseOwnedFormats } from './library.js';
+import { importSettings } from './library/settings.js';
 import * as ol from './openlibrary.js';
 import {
   authorsMatch,
@@ -1188,6 +1189,8 @@ export function importOrelhaJson(data) {
       db.prepare('INSERT INTO collection_items (collection_id, book_id, position, volume_label, volume_key) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING')
         .run(colId, bookId, pos, volLabel, volKey);
     }
+
+    importSettings(data.settings);
 
     const incomingLoans = [];
     for (const ln of Array.isArray(data.loans) ? data.loans : []) {

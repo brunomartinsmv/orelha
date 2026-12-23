@@ -82,6 +82,7 @@ function HomeQuote({ quote }) {
       onKeyDown=${interactive ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setFull(!full); } } : undefined}>${quote.text}</blockquote>
     ${interactive && html`<button type="button" class="quote-toggle" onClick=${() => setFull(!full)}>${full ? 'Recolher trecho' : 'Ler trecho completo'}</button>`}
     <figcaption><a class="quote-book" href=${`/livro/${encodeURIComponent(quote.book.id)}`}>— ${quote.book.title}${author ? `, ${author}` : ''}</a>
+      ${quote.quote_id && html`<a class="quote-source" href="/trechos">Do seu caderno${quote.page ? `, p. ${num(quote.page)}` : ''}</a>`}
       ${quote.source && html`<a class="quote-source" href=${quote.source.url} target="_blank" rel="noopener noreferrer">${quote.source.name}</a>`}
     </figcaption>
   </figure>`;

@@ -334,3 +334,15 @@ export function checkLogConflict(logRow, expected) {
     if (expected[k] !== undefined && !!logRow[k] !== !!expected[k]) fail();
   }
 }
+
+export function checkQuoteConflict(quoteRow, expected) {
+  if (!expected || typeof expected !== 'object') return;
+  const textChanged = expected.text !== undefined && quoteRow.text !== clampText(expected.text, 5000);
+  const pageChanged = expected.page !== undefined && (quoteRow.page ?? null) !== (expected.page ?? null);
+  if (textChanged || pageChanged) {
+    throw new HttpError(409, 'Este trecho foi alterado em outro aparelho antes da sincronização.', {
+      code: 'conflict',
+      current: quoteRow,
+    });
+  }
+}

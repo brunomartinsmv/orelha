@@ -1,25 +1,30 @@
 import { html, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, invalidate, navigate, plural, useFetch } from '../lib.js';
+import { act, api, authorLine, invalidate, navigate, plural, useFetch, usePageTitle } from '../lib.js';
 import { Cover, ErrorBox, Icon, PageHeader, Sheet, Toggle } from '../ui.js';
 import { BookPickerSheet } from '../sheets.js';
 
-function NewListSheet({ onClose }) {
-  const [form, setForm] = useState({ title: '', description: '', ranked: false });
+function ListSheet({ list = null, onClose }) {
+  const [form, setForm] = useState({ title: list?.title ?? '', description: list?.description ?? '', ranked: !!list?.ranked });
   const [saving, setSaving] = useState(false);
   const save = async (e) => {
     e.preventDefault();
     if (!form.title.trim() || saving) return;
     setSaving(true);
-    const list = await act(() => api('/lists', { method: 'POST', body: { ...form, title: form.title.trim() } }));
+    const body = { ...form, title: form.title.trim() };
+    const saved = await (list
+      ? act(() => api(`/lists/${list.id}`, { method: 'PATCH', body }), 'Lista atualizada.')
+      : act(() => api('/lists', { method: 'POST', body })));
     setSaving(false);
-    if (list) { onClose(); navigate(`/listas/${list.id}`); }
+    if (!saved) return;
+    onClose();
+    if (!list) navigate(`/listas/${saved.id}`);
   };
-  return html`<${Sheet} title="Nova lista" onClose=${onClose}>
+  return html`<${Sheet} title=${list ? 'Editar lista' : 'Nova lista'} onClose=${onClose}>
     <form onSubmit=${save}>
       <label class="field"><span>Nome</span><input class="input" required autofocus placeholder="Livros para ler na praia" value=${form.title} onInput=${(e) => setForm({ ...form, title: e.target.value })} /></label>
       <label class="field"><span>Descrição (opcional)</span><textarea class="input" rows="2" style="min-height:70px" value=${form.description} onInput=${(e) => setForm({ ...form, description: e.target.value })}></textarea></label>
       <div style="margin-top:8px"><${Toggle} label="Numerada, como um ranking" checked=${form.ranked} onChange=${(ranked) => setForm({ ...form, ranked })} /></div>
-      <button class="btn primary block" style="margin-top:14px" disabled=${saving || !form.title.trim()}>${saving ? 'Criando…' : 'Criar lista'}</button>
+      <button class="btn primary block" style="margin-top:14px" disabled=${saving || !form.title.trim()}>${saving ? 'Salvando…' : list ? 'Salvar' : 'Criar lista'}</button>
     </form>
   <//>`;
 }
@@ -28,7 +33,7 @@ export function ListsView() {
   const { data, error } = useFetch('/lists');
   const [creating, setCreating] = useState(false);
   return html`<main class="page">
-    <${PageHeader} title="Listas" back=${true} right=${html`<button class="btn small" onClick=${() => setCreating(true)}><${Icon.plus} /> Nova</button>`} />
+    <${PageHeader} title="Listas" back="/voce" right=${html`<button class="btn small" onClick=${() => setCreating(true)}><${Icon.plus} /> Nova</button>`} />
     ${error && !data && html`<${ErrorBox} error=${error} onRetry=${invalidate} />`}
     ${data && !data.length && html`<div class="empty" style="margin-top:18px">
       <h3>Toda boa estante tem suas obsessões</h3>
@@ -42,22 +47,24 @@ export function ListsView() {
         <div class="list-desc">${plural(list.count, 'livro', 'livros')}${list.description ? ` · ${list.description}` : ''}</div>
       </a>`)}
     </div>
-    ${creating && html`<${NewListSheet} onClose=${() => setCreating(false)} />`}
+    ${creating && html`<${ListSheet} onClose=${() => setCreating(false)} />`}
   </main>`;
 }
 
 export function ListView({ id }) {
   const { data: list, error } = useFetch(`/lists/${id}`);
   const [adding, setAdding] = useState(false);
+  const [editing, setEditing] = useState(false);
+  usePageTitle(list?.title);
   const [reordering, setReordering] = useState(false);
   const [removingIds, setRemovingIds] = useState(() => new Set());
   if (error && !list) {
     return html`<main class="page">
-      <${PageHeader} title="Lista" back=${true} />
+      <${PageHeader} title="Lista" back="/listas" />
       <div style="margin-top:16px"><${ErrorBox} error=${error} onRetry=${invalidate} /></div>
     </main>`;
   }
-  if (!list) return html`<main class="page"><${PageHeader} title="Lista" back=${true} /><div class="skel" style="height:60px;margin-top:20px"></div></main>`;
+  if (!list) return html`<main class="page"><${PageHeader} title="Lista" back="/listas" /><div class="skel" style="height:60px;margin-top:20px"></div></main>`;
 
   const add = async (book) => {
     setAdding(false);
@@ -97,8 +104,11 @@ export function ListView({ id }) {
   };
 
   return html`<main class="page">
-    <${PageHeader} title=${list.title} sub=${list.description} back=${true}
-      right=${html`<button class="icon-btn" onClick=${destroy} aria-label="Apagar lista"><${Icon.trash} /></button>`} />
+    <${PageHeader} title=${list.title} sub=${list.description} back="/listas"
+      right=${html`<div class="topbar-actions">
+        <button class="icon-btn" onClick=${() => setEditing(true)} aria-label="Editar lista" title="Editar lista"><${Icon.edit} /></button>
+        <button class="icon-btn" onClick=${destroy} aria-label="Apagar lista" title="Apagar lista"><${Icon.trash} /></button>
+      </div>`} />
     <button class="btn block" style="margin:14px 0 6px" onClick=${() => setAdding(true)}><${Icon.plus} /> Adicionar livro</button>
     ${!list.books.length && html`<div class="empty" style="margin-top:12px"><h3>Lista vazia</h3><p>Que livro abre esta lista?</p></div>`}
     ${list.books.map((book, i) => html`<div key=${book.id} class=${`list-row ${list.ranked ? '' : 'unranked'}`}>
@@ -114,6 +124,7 @@ export function ListView({ id }) {
         <button type="button" class="icon-btn" disabled=${removingIds.has(book.id)} onClick=${() => remove(book)} aria-label=${`Tirar ${book.title} da lista`}><${Icon.close} /></button>
       </div>
     </div>`)}
+    ${editing && html`<${ListSheet} list=${list} onClose=${() => setEditing(false)} />`}
     ${adding && html`<${BookPickerSheet} title="Adicionar à lista" onPick=${add} onClose=${() => setAdding(false)} />`}
   </main>`;
 }

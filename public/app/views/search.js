@@ -85,7 +85,7 @@ export function SearchView({ search }) {
 
   useEffect(() => {
     const query = q.trim();
-    history.replaceState(null, '', query ? `/buscar?q=${encodeURIComponent(query)}` : '/buscar');
+    history.replaceState(history.state, '', query ? `/buscar?q=${encodeURIComponent(query)}` : '/buscar');
     if (query.length < 2) { setState({ results: null, loading: false, error: null, query: '' }); return undefined; }
     const controller = new AbortController();
     const timer = setTimeout(async () => {

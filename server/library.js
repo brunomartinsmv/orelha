@@ -29,6 +29,8 @@ import { ensureDetails, presentDocs } from './library/books.js';
 import { presentLoan } from './library/loans.js';
 import { bookCollections } from './library/collections.js';
 import { goal, hasDemoData } from './library/stats.js';
+import { ownDailyQuote } from './library/diary.js';
+import { homeQuoteSource } from './library/settings.js';
 
 export {
   OWNED_FORMATS,
@@ -65,6 +67,7 @@ export {
   diary,
   diaryCalendar,
   addQuote,
+  updateQuote,
   deleteQuote,
   allQuotes,
 } from './library/diary.js';
@@ -88,6 +91,8 @@ export {
   addMissingCollectionBooksToWant,
   refreshCollection,
 } from './library/collections.js';
+
+export { updateSettings } from './library/settings.js';
 
 export {
   setFavorite,
@@ -370,7 +375,14 @@ export async function home() {
   const recentBooks = getBookRowsMap(recentLogs.map((l) => l.book_id));
   const recent = recentLogs.map((l) => ({ ...presentLog(l), book: presentBook(recentBooks.get(l.book_id)) }));
 
-  const quoteCandidates = db.prepare(`SELECT b.id, b.title, b.original_title, b.authors, s.status
+  const quote = (homeQuoteSource() === 'own' ? ownDailyQuote(day) : null) ?? await wikiquoteOfTheDay();
+
+  const hasBooks = !!db.prepare(`SELECT 1 FROM shelf WHERE status IS NOT NULL UNION SELECT 1 FROM logs LIMIT 1`).get();
+  return { name: getSetting('name', 'Leitor'), reading, recent, quote, has_books: hasBooks, goal: goal(), demo: hasDemoData() };
+}
+
+async function wikiquoteOfTheDay() {
+  const candidates = db.prepare(`SELECT b.id, b.title, b.original_title, b.authors, s.status
     FROM books b
     LEFT JOIN shelf s ON s.book_id = b.id
     WHERE s.status IN ('reading', 'read')
@@ -382,11 +394,8 @@ export async function home() {
       authors: JSON.parse(r.authors || '[]'),
       status: r.status,
     }));
-  const rawQuote = await dailyQuote(quoteCandidates);
-  const quote = rawQuote ? { ...rawQuote, book: presentBook(getBookRow(rawQuote.book.id)) } : null;
-
-  const hasBooks = !!db.prepare(`SELECT 1 FROM shelf WHERE status IS NOT NULL UNION SELECT 1 FROM logs LIMIT 1`).get();
-  return { name: getSetting('name', 'Leitor'), reading, recent, quote, has_books: hasBooks, goal: goal(), demo: hasDemoData() };
+  const rawQuote = await dailyQuote(candidates);
+  return rawQuote ? { ...rawQuote, book: presentBook(getBookRow(rawQuote.book.id)) } : null;
 }
 
 function shelfBooks() {

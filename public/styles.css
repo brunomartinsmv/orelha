@@ -492,6 +492,14 @@ a.goal-label:hover .goal-count { color: var(--ink); }
 .quote-item.pending blockquote { opacity: .88; }
 .quote-item blockquote { margin: 0; font: italic 400 17px/1.5 var(--read); }
 .quote-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; font-size: 13px; color: var(--ink-3); }
+.quote-actions { flex: none; margin-left: auto; }
+.quote-search { margin-top: 14px; }
+.quote-count { min-height: 20px; margin-top: 8px; font-size: 13px; }
+.shortcuts { margin: 0 0 8px; }
+.shortcuts > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.shortcuts dt { order: 1; display: flex; gap: 5px; }
+.shortcuts dd { margin: 0; }
+.shortcuts kbd { min-width: 26px; padding: 2px 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font: 500 13px/1.5 var(--ui); text-align: center; }
 .link-btn { color: var(--ink-3); font-size: 13px; padding: 6px 0 6px 8px; }
 .link-btn:hover { color: var(--ink); }
 

@@ -459,6 +459,18 @@ export function queueQuote(book, { text, page }) {
   });
 }
 
+export function queueUpdateQuote(book, quote, { text, page }) {
+  backoffStep = 0;
+  return safeEnqueue({
+    kind: 'update_quote',
+    book,
+    targetId: quote.id,
+    payload: { text, page },
+    expected: { text: quote.text, page: quote.page ?? null },
+    waitMs: fastWait(),
+  });
+}
+
 export function queueShelfStatus(book, status) {
   backoffStep = 0;
   return safeEnqueue({
@@ -651,6 +663,16 @@ export function useFetch(path) {
 
 const scrollByPath = new Map();
 
+// Quantas telas do app existem antes desta no histórico. Fica no `history.state` para sobreviver
+// a uma recarga; `history.length` não serve porque conta também páginas de fora do Orelha.
+const historyDepth = () => history.state?.depth || 0;
+
+// Quem abriu um link direto não tem para onde voltar dentro do app: vai para a tela de cima.
+export function goBack(fallback = '/') {
+  if (historyDepth() > 0) history.back();
+  else navigate(fallback, { replace: true });
+}
+
 // Uma camada por cima da página (o livro aberto da estante) ganha uma entrada no histórico:
 // o gesto de voltar fecha a camada em vez de sair da página.
 let closeOverlay = null;
@@ -664,7 +686,7 @@ export function pushOverlay(onBack) {
     return;
   }
   closeOverlay = onBack;
-  history.pushState({ overlay: true }, '', location.href);
+  history.pushState({ overlay: true, depth: historyDepth() + 1 }, '', location.href);
 }
 
 // Fechou pela interface: tira a entrada que a camada pôs no histórico.
@@ -690,7 +712,7 @@ export function navigate(path, { replace = false } = {}) {
   // Saindo da camada para outra página: a nova página toma o lugar da entrada da camada.
   if (closeOverlay) { closeOverlay = null; replace = true; }
   scrollByPath.set(location.pathname + location.search, window.scrollY);
-  history[replace ? 'replaceState' : 'pushState'](null, '', path);
+  history[replace ? 'replaceState' : 'pushState']({ depth: historyDepth() + (replace ? 0 : 1) }, '', path);
   emit('route');
   window.scrollTo(0, 0);
 }
@@ -733,6 +755,29 @@ export function useRoute() {
   const [route, setRoute] = useState(read);
   useEffect(() => subscribe('route', () => setRoute(read())), []);
   return route;
+}
+
+export function setPageTitle(title) {
+  document.title = title ? `${title} · Orelha` : 'Orelha';
+}
+
+// Telas cujo título só é conhecido depois de carregar (livro, lista, coleção).
+export function usePageTitle(title) {
+  useEffect(() => { if (title) setPageTitle(title); }, [title]);
+}
+
+// ---------- Texto ----------
+
+// Compara sem acento nem maiúsculas.
+export const fold = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+export function filterQuotes(quotes, query) {
+  const words = fold(query).split(/\s+/).filter(Boolean);
+  if (!words.length) return quotes;
+  return quotes.filter((q) => {
+    const haystack = fold([q.text, q.book.title, ...(q.book.authors || [])].join(' '));
+    return words.every((word) => haystack.includes(word));
+  });
 }
 
 // ---------- Toast ----------

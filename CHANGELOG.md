@@ -7,6 +7,22 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
+### Adicionado
+
+- Edição de trechos (`PATCH /api/quotes/:id`) na página do livro e em Trechos, com suporte na fila offline, idempotência por `op_id` e detecção de conflito (`409`).
+- Busca em Trechos por texto, livro ou autor, sem distinguir acentos, e exclusão direto da lista.
+- Opção em Ajustes para mostrar na tela inicial um trecho por dia do próprio caderno, no lugar do Wikiquote.
+- Atalhos de teclado no computador: `/` e `Ctrl+K`/`⌘K` para buscar, `g` seguido de uma letra para navegar e `?` para ver a lista. Os de uma tecla só podem ser desligados.
+- Edição de nome, descrição e numeração de uma lista já criada.
+- Título de cada tela na aba do navegador e no histórico.
+- Testes automáticos no GitHub Actions a cada PR e push no `main`.
+
+### Corrigido
+
+- O backup JSON passa a incluir nome, meta, ritmo de leitura e origem do trecho inicial. A restauração só preenche o que ainda não foi definido no banco de destino.
+- O botão de voltar leva à tela de cima quando o app foi aberto por um link direto, em vez de não fazer nada ou sair do Orelha.
+- Falha intermitente dos testes quando a porta sorteada já estava em uso.
+
 ## [1.3.0] - 2026-12-19
 
 ### Adicionado

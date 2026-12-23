@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { createReadStream, existsSync, readFileSync, statSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { extname, join, normalize, sep } from 'node:path';
-import { COVERS_DIR, db, setSetting, transaction } from './db.js';
+import { COVERS_DIR, db } from './db.js';
 import * as lib from './library.js';
 import { HttpError } from './library.js';
 import { importData } from './importers.js';
@@ -113,6 +113,7 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
   route('PATCH', '/api/loans/:id', ({ params, body }) => lib.updateLoan(id(params.id), body));
   route('POST', '/api/loans/:id/return', ({ params, body }) => lib.returnLoan(id(params.id), body));
   route('DELETE', '/api/loans/:id', ({ params }) => lib.deleteLoan(id(params.id)));
+  route('PATCH', '/api/quotes/:id', ({ params, body }) => lib.updateQuote(id(params.id), body));
   route('DELETE', '/api/quotes/:id', ({ params, query }) => lib.deleteQuote(id(params.id), query.get('op_id')));
 
   route('GET', '/api/lists', () => lib.allLists());
@@ -135,39 +136,7 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
 
   route('PUT', '/api/favorites/:slot', ({ params, body }) => lib.setFavorite(id(params.slot), body.book_id ?? null));
   route('PUT', '/api/settings', ({ body }) => {
-    const updates = [];
-    if (body.name !== undefined) {
-      updates.push(['name', String(body.name).trim().slice(0, 60) || null]);
-    }
-    if (body.goal !== undefined) {
-      const goal = Number(body.goal);
-      if (body.goal !== null && (!Number.isInteger(goal) || goal < 1 || goal > 1000)) throw new HttpError(400, 'Meta inválida.');
-      updates.push(['goal', body.goal === null ? null : goal]);
-      updates.push(['goal_is_demo', null]);
-    }
-    if (body.minutes_per_page !== undefined) {
-      if (body.minutes_per_page === null || body.minutes_per_page === '') {
-        updates.push(['reading_min_per_page', null]);
-      } else {
-        const mpp = Number(String(body.minutes_per_page).replace(',', '.'));
-        if (!Number.isFinite(mpp) || mpp < 0.2 || mpp > 30) throw new HttpError(400, 'Minutos por página inválidos (use entre 0,2 e 30).');
-        updates.push(['reading_min_per_page', Math.round(mpp * 10) / 10]);
-      }
-    }
-    if (body.daily_minutes !== undefined) {
-      if (body.daily_minutes === null || body.daily_minutes === '') {
-        updates.push(['reading_daily_minutes', null]);
-      } else {
-        const daily = Number(body.daily_minutes);
-        if (!Number.isInteger(daily) || daily < 5 || daily > 720) throw new HttpError(400, 'Tempo diário inválido (use entre 5 e 720 minutos).');
-        updates.push(['reading_daily_minutes', daily]);
-      }
-    }
-    if (updates.length) {
-      transaction(() => {
-        for (const [key, val] of updates) setSetting(key, val);
-      });
-    }
+    lib.updateSettings(body);
     return lib.profile();
   });
   route('POST', '/api/import', ({ raw }) => importData(raw.toString('utf8')), { raw: MAX_CSV });

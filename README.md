@@ -22,7 +22,7 @@ A maioria dos apps de leitura disputa sua atenção com feed, ranking social e a
 - **Estante física de lombadas:** cada livro ganha uma lombada proporcional ao número de páginas, cor extraída automaticamente da capa e tipografia escolhida pelo gênero literário. Ordene por nota, recentes, autor, título, páginas ou **por cor** — e clique na lombada para puxar o livro da prateleira em 3D e abrir suas anotações ao lado.
 - **Diário completo e calendário mensal:** notas de meia em meia estrela (½ a 5), datas de início e término, formato (`papel`, `e-book`, `áudio`), marcação de releituras e abandonos, resenhas com ocultação opcional de spoilers, edição livre de ISBN, sinopse e gêneros (preservada contra sobrescritas externas) e **calendário mensal** mostrando os dias com leitura registrada e as capas dos livros concluídos.
 - **Posse por formato e empréstimos físicos:** indique em quais formatos você possui cada livro (`físico`, `e-book`, `PDF`, `áudio`) e registre **empréstimos de exemplares físicos** com destinatário, data, observações, histórico de devoluções e filtro de livros emprestados na estante.
-- **Listas, coleções/séries e sublinhados:** destaque seus **4 livros favoritos**, organize listas comuns ou ranqueadas, monte **coleções e séries** (manuais ou descobertas automaticamente via Wikidata e Open Library, com acompanhamento de leitura e verificação de novos volumes) e mantenha um caderno de trechos com o número da página.
+- **Listas, coleções/séries e sublinhados:** destaque seus **4 livros favoritos**, organize listas comuns ou ranqueadas, monte **coleções e séries** (manuais ou descobertas automaticamente via Wikidata e Open Library, com acompanhamento de leitura e verificação de novos volumes) e mantenha um caderno de trechos com o número da página, com busca, edição e a opção de revisitar um deles por dia na tela inicial.
 
 ### Leitura viva, números e descoberta
 
@@ -33,7 +33,8 @@ A maioria dos apps de leitura disputa sua atenção com feed, ranking social e a
 ### Seu, portátil e pronto para ficar offline
 
 - **Traga sua estante de onde estiver:** importação idempotente de CSV do **Skoob**, **Goodreads**, **StoryGraph** e do próprio Orelha (com busca gradual de capas em segundo plano), além de exportação completa em CSV ou JSON e restauração de backups JSON pela interface.
-- **PWA com fila offline real:** instalável na Tela de Início do iOS e Android, com tema claro/escuro automático ou manual, cache via Service Worker e fila local em IndexedDB. Atualize a página atual, guarde ou apague trechos, mude o status ou registre, edite e apague leituras no diário mesmo com o servidor desligado — tudo sincroniza em ordem quando ele voltar.
+- **Atalhos no computador:** `/` ou `Ctrl+K` (`⌘K` no Mac) abre a busca, `g` seguido de uma letra troca de tela e `?` mostra a lista completa.
+- **PWA com fila offline real:** instalável na Tela de Início do iOS e Android, com tema claro/escuro automático ou manual, cache via Service Worker e fila local em IndexedDB. Atualize a página atual, guarde, edite ou apague trechos, mude o status ou registre, edite e apague leituras no diário mesmo com o servidor desligado — tudo sincroniza em ordem quando ele voltar.
 
 ---
 
@@ -168,7 +169,7 @@ Para lançar uma versão:
 │   ├── app.js                   # Roteador HTTP, controle de acesso, upload e cache de capas
 │   ├── db.js                    # Esquema SQLite nativo (node:sqlite), migrações versionadas e transações
 │   ├── library.js               # Fachada de domínio: estante, progresso, tela inicial e descoberta
-│   ├── library/                 # Submódulos de domínio (books, diary, loans, collections, stats, shared)
+│   ├── library/                 # Submódulos de domínio (books, diary, loans, collections, stats, settings, shared)
 │   ├── text.js                  # Normalização Unicode-safe de títulos/autores, ISBN-10/13 e chaves OL
 │   ├── openlibrary.js           # Busca e normalização de catálogo (Open Library + BrasilAPI)
 │   ├── series.js                # Descoberta e resolução de séries/coleções (Wikidata + Open Library)
@@ -180,6 +181,7 @@ Para lançar uma versão:
 │   ├── styles.css               # Sistema visual, temas claro/escuro, livros 3D e estante
 │   ├── sw.js                    # Service Worker para cache e uso offline
 │   └── app/                     # Interface em Preact + htm (ES Modules nativos, sem bundler)
+│       ├── shortcuts.js        # Atalhos de teclado do computador
 │       └── sync.js              # Fila local em IndexedDB e sincronização offline idempotente
 ├── scripts/
 │   ├── seed-demo.js             # Popula dados de demonstração

@@ -14,10 +14,12 @@ import {
   plural,
   queueCreateLog,
   queueDeleteLog,
+  queueDeleteQuote,
   queueProgress,
   queueQuote,
   queueShelfUpdate,
   queueUpdateLog,
+  queueUpdateQuote,
   ratingText,
   refreshLoanCaches,
   retrySyncItem,
@@ -28,6 +30,7 @@ import {
   useSyncState,
 } from './lib.js';
 import { formatDailyPace, formatMinutesPerPage } from './forecast.js';
+import { GO_TO, setSingleKeysEnabled, singleKeysEnabled } from './shortcuts.js';
 import { Cover, ErrorBox, Icon, Sheet, StarInput, Toggle } from './ui.js';
 
 const FORMATS = [['paper', 'Papel'], ['ebook', 'E-book'], ['audio', 'Áudio']];
@@ -274,18 +277,20 @@ export function GoalLine({ goal, statsLink = false }) {
   </div>`;
 }
 
-export function QuoteSheet({ book, onClose }) {
-  const [text, setText] = useState('');
-  const [page, setPage] = useState(book.current_page ?? '');
+export function QuoteSheet({ book, quote = null, onClose }) {
+  const [text, setText] = useState(quote?.text ?? '');
+  const [page, setPage] = useState((quote ? quote.page : book.current_page) ?? '');
   const [saving, setSaving] = useState(false);
   const save = async (e) => {
     e.preventDefault();
     if (!text.trim() || saving) return;
+    const fields = { text: text.trim(), page: page === '' ? null : Number(page) };
+    if (quote && fields.text === quote.text && fields.page === (quote.page ?? null)) { onClose(); return; }
     setSaving(true);
-    const res = await queueQuote(book, { text, page: page === '' ? null : Number(page) });
+    const res = await (quote ? queueUpdateQuote(book, quote, fields) : queueQuote(book, fields));
     setSaving(false);
     if (res.status === 'synced') {
-      toast('Trecho guardado.');
+      toast(quote ? 'Trecho atualizado.' : 'Trecho guardado.');
       onClose();
     } else if (res.status === 'queued') {
       toast('Trecho salvo na fila de sincronização.');
@@ -294,7 +299,7 @@ export function QuoteSheet({ book, onClose }) {
       toast(res.error?.message || 'Não foi possível guardar o trecho.', 'err');
     }
   };
-  return html`<${Sheet} title="Guardar um trecho" onClose=${onClose}>
+  return html`<${Sheet} title=${quote ? 'Editar trecho' : 'Guardar um trecho'} onClose=${onClose}>
     <form onSubmit=${save}>
       <label class="field"><span>Trecho de ${book.title}</span>
         <textarea class="input" rows="5" autofocus required value=${text} onInput=${(e) => setText(e.target.value)}></textarea>
@@ -302,9 +307,48 @@ export function QuoteSheet({ book, onClose }) {
       <label class="field"><span>Página (opcional)</span>
         <input class="input" type="number" inputmode="numeric" min="0" value=${page} onInput=${(e) => setPage(e.target.value)} />
       </label>
-      <button class="btn primary block" style="margin-top:16px" disabled=${saving || !text.trim()}>${saving ? 'Guardando…' : 'Guardar'}</button>
+      <button class="btn primary block" style="margin-top:16px" disabled=${saving || !text.trim()}>${saving ? 'Guardando…' : quote ? 'Salvar' : 'Guardar'}</button>
     </form>
   <//>`;
+}
+
+export function QuoteActions({ book, quote }) {
+  const [editing, setEditing] = useState(false);
+  const remove = async () => {
+    if (!confirm('Apagar este trecho?')) return;
+    const res = await queueDeleteQuote(book, quote);
+    if (res.status === 'synced') toast('Trecho apagado.');
+    else if (res.status === 'queued') toast('Exclusão salva na fila de sincronização.');
+    else toast(res.error?.message || 'Não foi possível apagar o trecho.', 'err');
+  };
+  return html`<span class="quote-actions">
+    <button type="button" class="link-btn" onClick=${() => setEditing(true)}>Editar</button>
+    <button type="button" class="link-btn" onClick=${remove}>Apagar</button>
+    ${editing && html`<${QuoteSheet} book=${book} quote=${quote} onClose=${() => setEditing(false)} />`}
+  </span>`;
+}
+
+export function ShortcutsSheet({ onClose }) {
+  const [singleKeys, setSingleKeys] = useState(singleKeysEnabled);
+  const change = (enabled) => { setSingleKeysEnabled(enabled); setSingleKeys(enabled); };
+  const row = (keys, label) => html`<div key=${label}><dt>${keys.map((k) => html`<kbd key=${k}>${k}</kbd>`)}</dt><dd>${label}</dd></div>`;
+  return html`<${Sheet} title="Atalhos de teclado" onClose=${onClose}>
+    <dl class="shortcuts">
+      ${row(['Ctrl K', '⌘ K'], 'Buscar um livro')}
+      ${row(['Esc'], 'Fechar o que está aberto')}
+      ${singleKeys && [
+        row(['/'], 'Buscar um livro'),
+        row(['?'], 'Mostrar esta lista'),
+        ...Object.entries(GO_TO).map(([key, [, label]]) => row(['g', key], label)),
+      ]}
+    </dl>
+    <${Toggle} label="Atalhos de uma tecla só" checked=${singleKeys} onChange=${change} />
+  <//>`;
+}
+
+function shorten(text) {
+  const clean = String(text || '').trim();
+  return clean.length > 72 ? `${clean.slice(0, 69)}…` : clean;
 }
 
 function describeOp(item) {
@@ -315,11 +359,10 @@ function describeOp(item) {
     const prefix = item.payload.page != null ? `Trecho (p. ${num(item.payload.page)}): ` : 'Trecho: ';
     return `${prefix}“${preview}”`;
   }
+  if (item.kind === 'update_quote') return `Editar trecho: “${shorten(item.payload.text)}”`;
   if (item.kind === 'delete_quote') {
     const clean = String(item.meta?.text || '').trim();
-    if (!clean) return 'Apagar trecho';
-    const preview = clean.length > 72 ? `${clean.slice(0, 69)}…` : clean;
-    return `Apagar trecho: “${preview}”`;
+    return clean ? `Apagar trecho: “${shorten(clean)}”` : 'Apagar trecho';
   }
   if (item.kind === 'log') {
     return [
@@ -358,6 +401,7 @@ function describeOp(item) {
 
 function describeServerState(current, item = null) {
   if (!current) return 'Alterado em outro aparelho';
+  if (item?.kind === 'update_quote') return `“${shorten(current.text)}”${current.page != null ? `, p. ${num(current.page)}` : ''}`;
   if (item?.kind === 'update_log') {
     return [
       current.finished_on ? formatDate(current.finished_on) : 'sem data',
@@ -398,7 +442,7 @@ export function SyncSheet({ onClose }) {
   const activeSeq = firstRunnableSeq(items);
   const canSync = typeof runnableCount === 'number' ? runnableCount > 0 : (!blockedItem && items.length > 0);
   const discard = (item) => {
-    const hasText = item.kind === 'log' || item.kind === 'update_log' || item.kind === 'quote';
+    const hasText = item.kind === 'log' || item.kind === 'update_log' || item.kind === 'quote' || item.kind === 'update_quote';
     const msg = hasText
       ? `Descartar "${item.book_title}" da fila? Os dados registrados offline serão perdidos.`
       : `Descartar a alteração pendente de "${item.book_title}"?`;
