@@ -321,6 +321,9 @@ test('números do ano somam leituras, páginas e meias estrelas', async () => {
   assert.equal(s.ratings[9], 1);
   assert.equal(s.average_days, 10);
   assert.equal(s.longest.id, b.id);
+
+  const p = (await call('GET', '/profile')).json;
+  assert.ok(Array.isArray(p.recap_years) && p.recap_years.includes(2019), 'perfil lista anos com leitura concluída para a retrospectiva');
 });
 
 test('favoritos: um livro ocupa só um lugar', async () => {

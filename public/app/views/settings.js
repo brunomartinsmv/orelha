@@ -114,6 +114,8 @@ export function SettingsView() {
     }
   };
 
+  const currentYear = new Date().getFullYear();
+
   return html`<main class="page">
     <${PageHeader} title="Ajustes" back="/voce" />
 
@@ -121,7 +123,7 @@ export function SettingsView() {
       <form class="setting-block" onSubmit=${save}>
         <h2>Você</h2>
         <label class="field"><span>Nome</span><input class="input" value=${name} onInput=${(e) => setName(e.target.value)} /></label>
-        <label class="field"><span>Meta de livros em ${new Date().getFullYear()}</span>
+        <label class="field"><span>Meta de livros em ${currentYear}</span>
           <input class="input" type="number" inputmode="numeric" min="1" max="1000" placeholder="Sem meta" value=${goal} onInput=${(e) => setGoal(e.target.value)} />
         </label>
         <button class="btn primary" style="margin-top:14px" disabled=${savingProfile}>${savingProfile ? 'Salvando…' : 'Salvar'}</button>
@@ -178,6 +180,16 @@ export function SettingsView() {
         ${ambiguous.length > 0 && html`<p role="status" style="margin-top:12px">Ficaram de fora os destaques de ${ambiguous.join('; ')}, porque há mais de um livro parecido na estante. Ajuste o título do que não é e envie o arquivo de novo.</p>`}
         <p class="muted" style="font-size:13px;margin:10px 0 0">No Skoob, exporte sua estante em CSV por uma extensão de navegador (como Skoob para Goodreads) e envie o arquivo aqui.</p>
         <p class="muted" style="font-size:13px;margin:6px 0 0">No Kindle, ligue o aparelho ao computador e envie o arquivo <code>My Clippings.txt</code>, da pasta <code>documents</code>. Pode reenviar quando quiser: só entram os destaques novos.</p>
+      </div>
+
+      <div class="setting-block">
+        <h2>Retrospectiva anual</h2>
+        <p>Para qualquer ano fechado ou em curso, reveja os favoritos, os extremos de tamanho e o ritmo mês a mês.</p>
+        ${data.recap_years?.length > 0
+          ? html`<div class="btn-row">
+              ${data.recap_years.map((y) => html`<a key=${y} class="btn small" href=${y === currentYear ? '/numeros?modo=retrospectiva' : `/numeros?ano=${y}&modo=retrospectiva`} aria-label=${`Abrir retrospectiva de ${y}`}>${y}</a>`)}
+            </div>`
+          : html`<a class="btn small" href="/numeros?modo=retrospectiva">Abrir retrospectiva</a>`}
       </div>
 
       <div class="setting-block">

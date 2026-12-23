@@ -59,6 +59,10 @@ export function profile() {
       (SELECT COUNT(*) FROM collections) AS collections,
       (SELECT COUNT(*) FROM quotes) AS quotes,
       (SELECT COALESCE(SUM(b.pages), 0) FROM logs l JOIN books b ON b.id = l.book_id) AS pages`).get();
+  const recapYears = db.prepare(`SELECT DISTINCT CAST(substr(finished_on, 1, 4) AS INTEGER) AS y
+    FROM logs WHERE finished_on IS NOT NULL ORDER BY y DESC`).all()
+    .map((r) => r.y)
+    .filter((y) => Number.isInteger(y) && y > 0);
   return {
     name: getSetting('name', 'Leitor'),
     counts,
@@ -68,6 +72,7 @@ export function profile() {
     home_quote: homeQuoteSource(),
     reading_timer: readingTimerEnabled(),
     apple_covers: appleCoversEnabled(),
+    recap_years: recapYears,
     demo: hasDemoData(),
   };
 }
