@@ -188,7 +188,10 @@ export function deleteQuote(id, rawOpId = null) {
     const scope = `quote:${id}`;
     const replayed = findSyncOp(opId, 'delete_quote', scope);
     if (replayed) return replayed;
-    const existing = db.prepare('SELECT id, book_id FROM quotes WHERE id = ?').get(id);
+    const existing = db.prepare('SELECT id, book_id, source_key FROM quotes WHERE id = ?').get(id);
+    if (existing?.source_key) {
+      db.prepare('INSERT INTO dismissed_quotes (source_key) VALUES (?) ON CONFLICT DO NOTHING').run(existing.source_key);
+    }
     db.prepare('DELETE FROM quotes WHERE id = ?').run(id);
     const result = { ok: true, id, book_id: existing?.book_id ?? null };
     saveSyncOp(opId, 'delete_quote', scope, result);

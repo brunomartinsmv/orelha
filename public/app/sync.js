@@ -130,6 +130,7 @@ function withoutStaleEstimate(previous, next, kind) {
 export function applyBookOp(book, op) {
   if (!book || !op || op.book_id !== book.id) return book;
   if (op.kind === 'progress') {
+    if (op.payload.duration_seconds && book.status === 'read') return book;
     return withoutStaleEstimate(book, {
       ...book,
       status: 'reading',
@@ -763,7 +764,7 @@ export function applyPendingToPath(path, data, items) {
         const book = applyBookOp(next.book, op);
         const day = op.payload.on_day;
         const entry = op.kind === 'progress' && day && day >= (book.started_on || '') && day > (book.last_finished || '') ? {
-          id: `pending:${op.op_id}`, op_id: op.op_id, page: op.payload.page, on_day: day, pending: true,
+          id: `pending:${op.op_id}`, op_id: op.op_id, page: op.payload.page, on_day: day, duration_seconds: op.payload.duration_seconds ?? null, pending: true,
         } : null;
         next = patchBookPage(next, book, entry);
       } else if (op.kind === 'log' && next.book && Array.isArray(next.logs)) {
@@ -933,6 +934,7 @@ export function affectedPathsForOp(op) {
   if (op.kind === 'quote') paths.push('/quotes');
   if (op.kind === 'progress' && op.payload.on_day) {
     paths.push(`/diary/calendar?month=${op.payload.on_day.slice(0, 7)}`);
+    if (op.payload.duration_seconds) paths.push('/stats?year=all', `/stats?year=${op.payload.on_day.slice(0, 4)}`);
   }
   if (op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {
     paths.push('/diary', '/stats');

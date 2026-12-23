@@ -1,7 +1,8 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
 import { act, api, authorLine, formatDate, goBack, invalidate, localDate, num, OWNED_FORMATS, plural, queueShelfStatus, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch, usePageTitle } from '../lib.js';
+import { durationText } from '../timer.js';
 import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, Stars } from '../ui.js';
-import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteActions, QuoteSheet, GenrePicker } from '../sheets.js';
+import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteActions, QuoteSheet, GenrePicker, ReadingTime, TimerControl, useReadingSession } from '../sheets.js';
 
 const FORMAT_LABEL = { paper: 'papel', ebook: 'e-book', audio: 'áudio' };
 
@@ -234,6 +235,7 @@ function SeriesBanner({ book, savedCollections, onAddCollection }) {
 function BookLoaded({ data, sheet, setSheet }) {
   const { book, community, logs, loans = [], progress, quotes, lists, collections = [], favorite_slot: favoriteSlot } = data;
   const tone = useBookTone(book);
+  const session = useReadingSession();
   const [editLog, setEditLog] = useState(null);
   const [editLoan, setEditLoan] = useState(null);
   const [savingStatus, setSavingStatus] = useState(false);
@@ -365,6 +367,8 @@ function BookLoaded({ data, sheet, setSheet }) {
               </div>
               <${ReadingEstimate} estimate=${book.reading_estimate} />
             </div>`}
+            ${data.reading_timer && (book.status === 'reading' || session?.book_id === book.id) && html`<${TimerControl} book=${book} onFinish=${() => setSheet('log')} />`}
+            <${ReadingTime} time=${data.reading_time} />
           </div>
         </div>
       </div>
@@ -377,7 +381,7 @@ function BookLoaded({ data, sheet, setSheet }) {
           <ul>
             ${progress.map((entry) => html`<li key=${entry.id}>
               <time datetime=${entry.on_day}>${formatDate(entry.on_day)}</time>
-              <span>Página ${num(entry.page)}${entry.pending ? ' · aguardando sincronização' : ''}</span>
+              <span>Página ${num(entry.page)}${entry.duration_seconds ? ` · ${durationText(entry.duration_seconds)}` : ''}${entry.pending ? ' · aguardando sincronização' : ''}</span>
             </li>`)}
           </ul>
         </details>`}

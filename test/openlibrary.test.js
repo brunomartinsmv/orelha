@@ -115,6 +115,7 @@ test('searchBooks escapa ":" na query, mescla pt e coalesce requisições in-fli
   withFetch(t, async (url) => {
     urls.push(String(url));
     await new Promise((r) => setTimeout(r, 20));
+    if (String(url).startsWith('https://itunes.apple.com/')) return jsonResponse({ results: [] });
     const q = new URL(url).searchParams.get('q');
     assert.ok(!q.includes('Sertão:'), `query não escapou ":" -> ${q}`);
     if (q.includes('language:por')) {
@@ -141,8 +142,8 @@ test('searchBooks escapa ":" na query, mescla pt e coalesce requisições in-fli
     ol.searchBooks('Grande Sertão: Veredas'),
     ol.searchBooks('Grande Sertão: Veredas'),
   ]);
-  // Duas chamadas concorrentes para a mesma busca geram apenas 2 requests (general + pt), não 4.
-  assert.equal(urls.length, 2);
+  // Duas chamadas concorrentes para a mesma busca geram apenas 3 requests (general + pt + Apple Books), não 6.
+  assert.equal(urls.length, 3);
   assert.equal(a[0].title, 'Grande Sertão: Veredas');
   assert.equal(a[0].pages, 600);
   assert.deepEqual(b, a);

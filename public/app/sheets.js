@@ -31,6 +31,7 @@ import {
 } from './lib.js';
 import { formatDailyPace, formatMinutesPerPage } from './forecast.js';
 import { GO_TO, setSingleKeysEnabled, singleKeysEnabled } from './shortcuts.js';
+import { clockText, createTimer, durationText, elapsedMs } from './timer.js';
 import { Cover, ErrorBox, Icon, Sheet, StarInput, Toggle } from './ui.js';
 
 const FORMATS = [['paper', 'Papel'], ['ebook', 'E-book'], ['audio', 'Áudio']];
@@ -232,6 +233,105 @@ export function ProgressSheet({ book, onClose, onFinish }) {
       ${onFinish && html`<button type="button" class="btn block" style="margin-top:8px" onClick=${() => { onClose(); onFinish(); }}><${Icon.check} /> Terminei este livro</button>`}
     </form>
   <//>`;
+}
+
+const readingTimer = createTimer();
+
+export function useReadingSession() {
+  const [session, setSession] = useState(readingTimer.get);
+  useEffect(() => readingTimer.subscribe(setSession), []);
+  return session;
+}
+
+export const discardReadingSession = () => readingTimer.clear();
+
+// Encerra a sessão: a página e a duração vão juntas, pela mesma fila offline do progresso.
+function SessionSheet({ book, session, onClose, onFinish }) {
+  const seconds = Math.max(1, Math.round(elapsedMs(session) / 1000));
+  const initialMinutes = String(Math.max(1, Math.round(seconds / 60)));
+  const [page, setPage] = useState(book.current_page ?? '');
+  const [minutes, setMinutes] = useState(initialMinutes);
+  const [saving, setSaving] = useState(false);
+
+  const save = async (numPage) => {
+    if (saving) return;
+    const numMinutes = Number(minutes);
+    if (!Number.isInteger(numPage) || numPage < 0) { toast('Página inválida.', 'err'); return; }
+    if (book.pages && numPage > book.pages) { toast(`Este livro tem ${book.pages} páginas.`, 'err'); return; }
+    if (!Number.isInteger(numMinutes) || numMinutes < 1 || numMinutes > 1440) { toast('Informe de 1 a 1440 minutos.', 'err'); return; }
+    setSaving(true);
+    const res = await queueProgress(book, {
+      page: numPage,
+      on_day: localDate(),
+      start_page: session.start_page,
+      duration_seconds: minutes === initialMinutes ? seconds : numMinutes * 60,
+    });
+    setSaving(false);
+    if (res.status === 'error') { toast(res.error?.message || 'Não foi possível salvar a sessão.', 'err'); return; }
+    // Em conflito, a sessão também já está na fila, à espera de uma decisão.
+    readingTimer.clear();
+    onClose();
+    if (res.status === 'conflict') {
+      toast(res.error?.message || 'A sessão ficou na fila com um conflito.', 'err');
+      return;
+    }
+    toast(res.status === 'queued' ? 'Sessão salva na fila de sincronização.' : 'Sessão de leitura salva.');
+    if (book.pages && numPage === book.pages && book.status !== 'read') onFinish();
+  };
+  const discard = () => {
+    if (!confirm('Descartar esta sessão? O tempo não será salvo.')) return;
+    readingTimer.clear();
+    onClose();
+  };
+
+  return html`<${Sheet} title="Encerrar sessão" onClose=${onClose}>
+    <form onSubmit=${(e) => { e.preventDefault(); if (page !== '') save(Number(page)); }}>
+      <p class="muted" style="font-size:14px">${book.title}, a partir da página ${num(session.start_page)}</p>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <label class="field"><span>Parou na página</span>
+          <input class="input" type="number" inputmode="numeric" min="0" max=${book.pages || undefined} autofocus value=${page} onInput=${(e) => setPage(e.target.value)} />
+        </label>
+        <label class="field"><span>Minutos lidos</span>
+          <input class="input" type="number" inputmode="numeric" min="1" max="1440" value=${minutes} onInput=${(e) => setMinutes(e.target.value)} />
+        </label>
+      </div>
+      <button class="btn primary block" style="margin-top:16px" disabled=${saving || page === ''}>${saving ? 'Salvando…' : 'Salvar sessão'}</button>
+      ${book.pages && html`<button type="button" class="btn block" style="margin-top:8px" disabled=${saving} onClick=${() => save(book.pages)}><${Icon.check} /> Terminei este livro</button>`}
+      <button type="button" class="link-btn" style="display:block;margin:10px auto 0" onClick=${discard}>Descartar sessão</button>
+    </form>
+  <//>`;
+}
+
+export function TimerControl({ book, onFinish }) {
+  const session = useReadingSession();
+  const [ending, setEnding] = useState(false);
+  const [, tick] = useState(0);
+  const mine = session?.book_id === book.id;
+  const running = mine && !!session.running_since;
+  useEffect(() => {
+    if (!running) return undefined;
+    const interval = setInterval(() => tick((n) => n + 1), 1000);
+    return () => clearInterval(interval);
+  }, [running]);
+
+  if (session && !mine) {
+    return html`<p class="timer-row timer-other">Sessão aberta em <a href=${`/livro/${encodeURIComponent(session.book_id)}`}>${session.title}</a></p>`;
+  }
+  if (!session) {
+    return html`<div class="timer-row"><button type="button" class="timer-btn" onClick=${() => readingTimer.start(book)}><${Icon.timer} /> Cronometrar leitura</button></div>`;
+  }
+  return html`<div class="timer-row">
+    <span class="timer-clock" role="timer" aria-label="Tempo de leitura"><${Icon.timer} /> ${clockText(elapsedMs(session))}</span>
+    <button type="button" class="timer-btn" onClick=${running ? readingTimer.pause : readingTimer.resume}>${running ? 'Pausar' : 'Retomar'}</button>
+    <button type="button" class="timer-btn" onClick=${() => { readingTimer.pause(); setEnding(true); }}>Encerrar</button>
+    ${ending && html`<${SessionSheet} book=${book} session=${session} onClose=${() => setEnding(false)} onFinish=${onFinish} />`}
+  </div>`;
+}
+
+export function ReadingTime({ time }) {
+  if (!time) return null;
+  const pace = time.pages_per_hour && time.pages_per_hour.toLocaleString('pt-BR', { maximumFractionDigits: time.pages_per_hour < 10 ? 1 : 0 });
+  return html`<p class="reading-time"><b>${durationText(time.seconds)}</b> em ${plural(time.sessions, 'sessão cronometrada', 'sessões cronometradas')}${pace ? ` · ${pace} páginas por hora` : ''}</p>`;
 }
 
 function GoalSheet({ goal, onClose }) {

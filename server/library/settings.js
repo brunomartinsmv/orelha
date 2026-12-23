@@ -4,6 +4,13 @@ import { HttpError } from './shared.js';
 
 export const HOME_QUOTE_SOURCES = ['wikiquote', 'own'];
 
+// Chaves desligadas por padrão. O backup guarda '1'.
+const parseFlag = (v) => {
+  if (v === null || v === false) return null;
+  if (v !== true && v !== '1') throw new HttpError(400, 'Opção inválida.');
+  return '1';
+};
+
 // Campo da API -> chave em `settings` e validação. `null` volta ao padrão.
 const FIELDS = {
   name: {
@@ -45,7 +52,12 @@ const FIELDS = {
       return v;
     },
   },
+  reading_timer: { key: 'reading_timer', parse: parseFlag },
+  apple_covers: { key: 'apple_covers', parse: parseFlag },
 };
+
+export const readingTimerEnabled = () => getSetting('reading_timer') === '1';
+export const appleCoversEnabled = () => getSetting('apple_covers') === '1';
 
 export function updateSettings(body) {
   const updates = Object.entries(FIELDS)

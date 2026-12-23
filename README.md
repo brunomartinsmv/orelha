@@ -27,12 +27,12 @@ A maioria dos apps de leitura disputa sua atenção com feed, ranking social e a
 ### Leitura viva, números e descoberta
 
 - **Uma tela inicial que respira:** o livro em leitura aparece em 3D com barra de progresso por página e **previsão de término** baseada no ritmo recente (além de estimativa de leitura configurável por minutos/página e tempo diário para a fila de *Quero ler*), acompanhado da sua meta anual e de uma epígrafe diária garimpada no [Wikiquote em português](https://pt.wikiquote.org). Sem nenhum livro aberto, sua fila de *Quero ler* assume o lugar.
-- **Números da leitura e Retrospectiva:** acompanhe livros e páginas por mês ou por ano, distribuição de notas, gêneros, formatos, décadas de publicação, autores mais lidos, extremos de tamanho e **A pilha** (a altura física equivalente em papel). Para qualquer ano fechado ou em curso, abra o modo **Retrospectiva** (*"Seu ano em livros"*).
-- **Recomendações locais:** descoberta em português baseada no seu histórico via [Open Library](https://openlibrary.org), com fallback na [BrasilAPI](https://brasilapi.com.br) para ISBNs brasileiros.
+- **Números da leitura e Retrospectiva:** acompanhe livros e páginas por mês ou por ano, distribuição de notas, gêneros, formatos, décadas de publicação, autores mais lidos, extremos de tamanho, tempo de leitura e páginas por hora (com o **cronômetro opcional**, desligado por padrão) e **A pilha** (a altura física equivalente em papel). Para qualquer ano fechado ou em curso, abra o modo **Retrospectiva** (*"Seu ano em livros"*).
+- **Recomendações locais:** descoberta em português baseada no seu histórico via [Open Library](https://openlibrary.org), e busca complementada pela [BrasilAPI](https://brasilapi.com.br) (ISBN) e pelo catálogo brasileiro da Apple Books (título e autor), que cobrem livros nacionais ausentes na Open Library.
 
 ### Seu, portátil e pronto para ficar offline
 
-- **Traga sua estante de onde estiver:** importação idempotente de CSV do **Skoob**, **Goodreads**, **StoryGraph** e do próprio Orelha (com busca gradual de capas em segundo plano), além de exportação completa em CSV ou JSON e restauração de backups JSON pela interface.
+- **Traga sua estante de onde estiver:** importação idempotente de CSV do **Skoob**, **Goodreads**, **StoryGraph** e do próprio Orelha (com busca gradual de capas em segundo plano), dos destaques do **Kindle** (`My Clippings.txt`, em português ou inglês), além de exportação completa em CSV ou JSON e restauração de backups JSON pela interface.
 - **Atalhos no computador:** `/` ou `Ctrl+K` (`⌘K` no Mac) abre a busca, `g` seguido de uma letra troca de tela e `?` mostra a lista completa.
 - **PWA com fila offline real:** instalável na Tela de Início do iOS e Android, com tema claro/escuro automático ou manual, cache via Service Worker e fila local em IndexedDB. Atualize a página atual, guarde, edite ou apague trechos, mude o status ou registre, edite e apague leituras no diário mesmo com o servidor desligado — tudo sincroniza em ordem quando ele voltar.
 
@@ -154,7 +154,7 @@ Para lançar uma versão:
 - **Acesso restrito por aparelho:** requisições vindas do `tailscale serve` trazem o IP real do cliente no final de `X-Forwarded-For`; dispositivos fora de `allowedDevices`, `Host` desconhecidos (proteção contra *DNS rebinding*) ou escritas de outras origens recebem `403 Forbidden`.
 - **Backups automáticos (e espelho na nuvem, se quiser):** ficam em `~/.local/share/orelha/backups` no Linux e em `~/Library/Application Support/Orelha/backups` no macOS (ou em `ORELHA_BACKUP_DIR`). Para manter uma cópia fora do computador, configure um remoto no [rclone](https://rclone.org) (ex.: Google Drive com `scope = drive.file`) e adicione `"backupRemoto": "gdrive:Orelha/backups"` no `config.json`: cada backup diário espelha a pasta lá.
 - **Seus dados ficam com você:** o banco reside em `data/orelha.sqlite` e as capas em `data/covers/` (ambos ignorados pelo Git).
-- **Consultas externas mínimas:** metadados e capas vêm da **Open Library** (e da **BrasilAPI** para ISBNs nacionais ausentes lá), sempre cacheados localmente. A descoberta e atualização de coleções/séries consulta apenas títulos, autores e chaves da Open Library no **Wikidata** (`query.wikidata.org`) e na Open Library (também com cache local). A epígrafe da página inicial consulta apenas títulos e nomes de autores no **Wikiquote em português** (cache de 30 dias). Suas notas, resenhas, datas, empréstimos e trechos pessoais nunca saem da sua máquina.
+- **Consultas externas mínimas:** metadados e capas vêm da **Open Library** (e da **BrasilAPI** para ISBNs nacionais ausentes lá), sempre cacheados localmente. O texto digitado na busca também vai para a **Apple Books** (`itunes.apple.com`). Se você ligar *Capas da Apple Books* em Ajustes, o título, o autor e o ISBN dos livros sem capa também vão para lá; a opção vem desligada porque a Apple libera as imagens só para divulgar a loja. A descoberta e atualização de coleções/séries consulta apenas títulos, autores e chaves da Open Library no **Wikidata** (`query.wikidata.org`) e na Open Library (também com cache local). A epígrafe da página inicial consulta apenas títulos e nomes de autores no **Wikiquote em português** (cache de 30 dias). Suas notas, resenhas, datas, empréstimos e trechos pessoais nunca saem da sua máquina.
 
 ---
 
@@ -171,7 +171,11 @@ Para lançar uma versão:
 │   ├── library.js               # Fachada de domínio: estante, progresso, tela inicial e descoberta
 │   ├── library/                 # Submódulos de domínio (books, diary, loans, collections, stats, settings, shared)
 │   ├── text.js                  # Normalização Unicode-safe de títulos/autores, ISBN-10/13 e chaves OL
-│   ├── openlibrary.js           # Busca e normalização de catálogo (Open Library + BrasilAPI)
+│   ├── openlibrary.js           # Busca e normalização de catálogo (Open Library + BrasilAPI + Apple Books)
+│   ├── applebooks.js            # Catálogo brasileiro da Apple Books, para o que falta na Open Library
+│   ├── apple-covers.js          # Fila das capas da Apple Books (opcional)
+│   ├── fetch-json.js            # GET de JSON com cache em SQLite e nova tentativa
+│   ├── kindle.js                # Importação dos destaques do Kindle
 │   ├── series.js                # Descoberta e resolução de séries/coleções (Wikidata + Open Library)
 │   ├── recommend.js             # Motor local de recomendações por perfil de leitura
 │   ├── quotations.js            # Extração e cache diário de citações do Wikiquote
@@ -182,6 +186,7 @@ Para lançar uma versão:
 │   ├── sw.js                    # Service Worker para cache e uso offline
 │   └── app/                     # Interface em Preact + htm (ES Modules nativos, sem bundler)
 │       ├── shortcuts.js        # Atalhos de teclado do computador
+│       ├── timer.js            # Cronômetro de leitura, guardado em localStorage
 │       └── sync.js              # Fila local em IndexedDB e sincronização offline idempotente
 ├── scripts/
 │   ├── seed-demo.js             # Popula dados de demonstração
@@ -192,3 +197,9 @@ Para lançar uma versão:
 ├── site/                        # Landing page estática publicada no GitHub Pages
 └── test/                        # Testes automatizados com node:test
 ```
+
+---
+
+## Licença
+
+O código do Orelha está sob a licença [MIT](LICENSE). As fontes e o bundle do Preact incluídos no repositório mantêm as próprias licenças, listadas em [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

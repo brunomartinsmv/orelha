@@ -1,7 +1,7 @@
 import { html, useEffect, useState } from '/vendor/htm-preact.js';
 import { invalidate, MONTHS_SHORT, monthName, num, onColor, plural, useBookTone, useFetch } from '../lib.js';
 import { Cover, ErrorBox, PageHeader, Stars } from '../ui.js';
-import { GoalLine } from '../sheets.js';
+import { GoalLine, ReadingTime } from '../sheets.js';
 
 // Escala com marcas inteiras e redondas para o eixo Y (serve tanto para livros quanto para páginas).
 function yScale(rawMax) {
@@ -339,6 +339,7 @@ export function StatsView({ search }) {
       ? html`<div class="empty" style="margin-top:22px">
           <h3>Nenhum livro terminado ${allTime ? 'ainda' : `em ${data.year}`}</h3>
           <p>Os números aparecem assim que o diário tiver registros com data.</p>
+          <${ReadingTime} time=${data.reading_time} />
           ${data.dropped > 0 && html`<p class="stats-empty-dropped"><b>${num(data.dropped)}</b> ${data.dropped === 1 ? 'livro abandonado' : 'livros abandonados'}${allTime ? '' : ` em ${data.year}`}.</p>`}
         </div>
         ${data.year === data.goal.year && html`<div style="margin-top:16px"><${GoalLine} goal=${data.goal} /></div>`}`
@@ -351,6 +352,7 @@ export function StatsView({ search }) {
               <p class="big-label">${data.books === 1 ? 'livro terminado' : 'livros terminados'}${allTime ? '' : ` em ${data.year}`}</p>
               <${StatLedger} pages=${data.pages} averageRating=${data.average_rating} averageDays=${data.average_days} />
               <${StatExtras} rereads=${data.rereads} dropped=${data.dropped} />
+              <${ReadingTime} time=${data.reading_time} />
               ${data.year === data.goal.year && html`<div style="margin-top:16px"><${GoalLine} goal=${data.goal} /></div>`}
             </div>
 

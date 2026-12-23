@@ -281,7 +281,7 @@ async function revalidateCachePaths(basePaths, {
 async function revalidateAffectedCaches(confirmedOps) {
   if (!confirmedOps?.length) return;
   const affectsDiaryOrStats = confirmedOps.some((op) => (
-    op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log' || op.kind === 'shelf'
+    op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log' || op.kind === 'shelf' || op.payload?.duration_seconds
   ));
   return revalidateCachePaths(confirmedOps.flatMap(affectedPathsForOp), {
     includeCollections: true,
@@ -437,12 +437,12 @@ async function safeEnqueue(opts) {
   }
 }
 
-export function queueProgress(book, { page, on_day }) {
+export function queueProgress(book, { page, on_day, start_page, duration_seconds }) {
   backoffStep = 0;
   return safeEnqueue({
     kind: 'progress',
     book,
-    payload: { page, on_day },
+    payload: { page, on_day, ...(duration_seconds ? { start_page, duration_seconds } : {}) },
     expected: { status: book.status ?? null, current_page: book.current_page ?? null },
     waitMs: fastWait(),
   });

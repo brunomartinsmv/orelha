@@ -7,6 +7,8 @@ import { COVERS_DIR, db } from './db.js';
 import * as lib from './library.js';
 import { HttpError } from './library.js';
 import { importData } from './importers.js';
+import { fetchAppleCover } from './apple-covers.js';
+import { appleCoversEnabled } from './library/settings.js';
 import { USER_AGENT, VERSION } from './version.js';
 
 const PUBLIC_DIR = join(import.meta.dirname, '..', 'public');
@@ -308,7 +310,7 @@ function sniffImage(buf) {
   return null;
 }
 
-// ---- Capas: baixa da Open Library uma vez e serve do disco para sempre ----
+// ---- Capas: baixa uma vez (Open Library e, se ligada em Ajustes, Apple Books) e serve do disco para sempre ----
 
 const inFlight = new Map();
 const misses = new Map();
@@ -368,8 +370,7 @@ async function readUpstreamWithLimit(upstream, limit) {
   return Buffer.concat(chunks, total);
 }
 
-async function downloadCover(kind, value, size, target, fetchImpl = fetch) {
-  const url = `https://covers.openlibrary.org/b/${kind}/${value}-${size}.jpg?default=false`;
+async function downloadCover(url, target, fetchImpl = fetch) {
   let upstream;
   try {
     upstream = await fetchImpl(url, {
@@ -409,25 +410,45 @@ async function serveCover(req, res, url, fetchImpl = fetch) {
   }
 
   const size = url.searchParams.get('s') === 'L' ? 'L' : 'M';
-  const valid = (kind === 'id' && /^\d{1,12}$/.test(value)) || (kind === 'isbn' && /^[\dXx]{10,13}$/.test(value));
+  const valid = (kind === 'id' && /^\d{1,12}$/.test(value)) || (kind === 'isbn' && /^[\dXx]{10,13}$/.test(value))
+    || (kind === 'book' && /^[\w.:-]{1,80}$/.test(value));
   if (!valid) throw new HttpError(404, 'Capa não encontrada.');
 
   const key = `${kind}-${value}-${size}`;
   const target = join(COVERS_DIR, `${key}.jpg`);
   if (existsSync(target)) return sendImage(req, res, target);
 
-  const now = Date.now();
-  if (misses.get(key) > now) throw new HttpError(404, 'Sem capa.');
-  if (!inFlight.has(key)) {
-    inFlight.set(key, downloadCover(kind, value, size, target, fetchImpl).finally(() => inFlight.delete(key)));
+  let ok = false;
+  let failure = null;
+  if (kind !== 'book') {
+    const source = `https://covers.openlibrary.org/b/${kind}/${value}-${size}.jpg?default=false`;
+    ok = await once(key, () => downloadCover(source, target, fetchImpl)).catch((err) => { failure = err; return false; });
   }
+  if (!ok && appleCoversEnabled()) {
+    const book = db.prepare(`SELECT id, title, authors, isbn FROM books WHERE ${COVER_OWNER[kind]} = ? LIMIT 1`).get(value);
+    if (book) {
+      // `null`: a busca continua em segundo plano e a capa aparece na próxima visita.
+      ok = await once(`apple:${key}`, () => fetchAppleCover(book, size, (source) => downloadCover(source, target, fetchImpl)));
+    }
+  }
+  if (ok) return sendImage(req, res, target);
+  if (failure) throw failure;
+  throw new HttpError(404, 'Sem capa.');
+}
+
+const COVER_OWNER = { id: 'cover_id', isbn: 'COALESCE(cover_isbn, isbn)', book: 'id' };
+
+// Junta pedidos simultâneos da mesma capa e lembra por algumas horas das que não existem.
+async function once(key, load) {
+  const now = Date.now();
+  if (misses.get(key) > now) return false;
+  if (!inFlight.has(key)) inFlight.set(key, load().finally(() => inFlight.delete(key)));
   const ok = await inFlight.get(key);
-  if (!ok) {
+  if (ok === false) {
     pruneMisses(now);
     misses.set(key, now + MISS_TTL);
-    throw new HttpError(404, 'Sem capa.');
   }
-  return sendImage(req, res, target);
+  return ok;
 }
 
 // ---- Estáticos, com fallback para o index.html (rotas do app) ----

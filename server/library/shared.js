@@ -1,5 +1,6 @@
 // Utilitários de domínio, validação, apresentação de livros, sincronização e limpeza de cache.
-import { db } from '../db.js';
+import { appleIdOf } from '../applebooks.js';
+import { db, getSetting } from '../db.js';
 
 export const OWNED_FORMATS = ['physical', 'ebook', 'pdf', 'audio'];
 const OWNED_SET = new Set(OWNED_FORMATS);
@@ -97,6 +98,7 @@ export function presentBook(row) {
   if (cover_file) cover = `/covers/file/${cover_file}`;
   else if (cover_id) cover = `/covers/id/${cover_id}`;
   else if (cover_isbn || row.isbn) cover = `/covers/isbn/${cover_isbn || row.isbn}`;
+  else if ((appleIdOf(row.id) || (row.authors || '[]') !== '[]') && getSetting('apple_covers') === '1') cover = `/covers/book/${row.id}`;
   return {
     id: row.id,
     ol_key: row.ol_key,

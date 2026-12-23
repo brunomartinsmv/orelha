@@ -8,7 +8,7 @@ mkdirSync(COVERS_DIR, { recursive: true });
 
 export const db = new DatabaseSync(join(DATA_DIR, 'orelha.sqlite'));
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 db.exec(`
 PRAGMA journal_mode = WAL;
@@ -101,6 +101,8 @@ CREATE TABLE IF NOT EXISTS progress (
   book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
   page INTEGER NOT NULL,
   on_day TEXT NOT NULL,
+  start_page INTEGER,       -- só em sessões cronometradas
+  duration_seconds INTEGER, -- idem
   demo INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS progress_day ON progress(on_day);
@@ -111,10 +113,14 @@ CREATE TABLE IF NOT EXISTS quotes (
   book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
   text TEXT NOT NULL,
   page INTEGER,
+  source_key TEXT, -- origem no Kindle; não muda quando o trecho é editado
   demo INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS quotes_book ON quotes(book_id);
+
+-- Destaques importados que o leitor apagou: uma nova importação não os traz de volta.
+CREATE TABLE IF NOT EXISTS dismissed_quotes (source_key TEXT PRIMARY KEY);
 
 CREATE TABLE IF NOT EXISTS lists (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -241,6 +247,13 @@ CREATE INDEX IF NOT EXISTS sync_ops_created ON sync_ops(created_at);
   if (!collectionItemColumns.includes('volume_key')) {
     db.exec(`ALTER TABLE collection_items ADD COLUMN volume_key TEXT`);
   }
+  const progressColumns = db.prepare('PRAGMA table_info(progress)').all().map((c) => c.name);
+  for (const column of ['start_page', 'duration_seconds']) {
+    if (!progressColumns.includes(column)) db.exec(`ALTER TABLE progress ADD COLUMN ${column} INTEGER`);
+  }
+  const quoteColumns = db.prepare('PRAGMA table_info(quotes)').all().map((c) => c.name);
+  if (!quoteColumns.includes('source_key')) db.exec('ALTER TABLE quotes ADD COLUMN source_key TEXT');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS quotes_source_key ON quotes(source_key)');
   if (shelfColumns.includes('dropped_on')) {
     db.exec(`INSERT INTO drops (book_id, dropped_on, demo, created_at)
       SELECT s.book_id, s.dropped_on, s.demo, NULL FROM shelf s
