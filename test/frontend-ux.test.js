@@ -158,7 +158,14 @@ test('site/index.html e site/styles.css corrigem ARIA da estante, rotação de S
   assert.ok(paper && brassDark);
   assert.ok(contrastRatio(brassDark, paper) >= 4.5, 'foco --brass-dark sobre --paper >= 4.5');
   assert.match(css, /:focus-visible\s*\{\s*outline:\s*2px solid var\(--brass-dark\);/, ':focus-visible usa --brass-dark no papel claro');
+  assert.match(css, /:focus:not\(:focus-visible\)\s*\{\s*outline:\s*none;/, 'suprime anel de foco azul ao clicar com mouse/toque');
   assert.match(css, /:is\(\.hero-shell, \.install-band, \.footer\)\s*:focus-visible\s*\{\s*outline-color:\s*var\(--brass-light\);/, 'seções escuras mantêm --brass-light no foco');
+
+  assert.match(html, /id="shelf-peek"[^>]*role="dialog"[^>]*aria-modal="true"/, 'clicar na lombada abre diálogo BookPeek acessível');
+  assert.match(html, /id="peek-shelve"[^>]*>Guardar na estante<\/button>/, 'diálogo permite guardar o livro de volta na estante');
+  const heroLead = html.match(/<p class="hero-lead">([\s\S]*?)<\/p>/)?.[1] || '';
+  assert.ok(heroLead.trim().length > 0, 'hero-lead presente');
+  assert.doesNotMatch(heroLead, /\b(Node\.js|SQLite|Tailscale)\b/, 'copy principal do hero não mistura jargão técnico de stack');
 });
 
 test('invariantes de sheets.js, peek.js e views corrigidas', () => {
