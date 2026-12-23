@@ -7,6 +7,8 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
+## [1.4.0] - 2026-12-23
+
 ### Adicionado
 
 - Edição de trechos (`PATCH /api/quotes/:id`) na página do livro e em Trechos, com suporte na fila offline, idempotência por `op_id` e detecção de conflito (`409`).
@@ -113,7 +115,8 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 - Acesso pela tailnet com `tailscale serve`, lista de aparelhos permitidos e proteção contra DNS rebinding.
 - Serviço em segundo plano no macOS via LaunchAgent (`scripts/servico.sh`).
 
-[Não publicado]: https://github.com/brunomartinsmv/orelha/compare/v1.3.0...HEAD
+[Não publicado]: https://github.com/brunomartinsmv/orelha/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/brunomartinsmv/orelha/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/brunomartinsmv/orelha/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/brunomartinsmv/orelha/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/brunomartinsmv/orelha/compare/v1.0.0...v1.1.0
