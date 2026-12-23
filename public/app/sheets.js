@@ -264,7 +264,7 @@ function SessionSheet({ book, session, onClose, onFinish }) {
       page: numPage,
       on_day: localDate(),
       start_page: session.start_page,
-      duration_seconds: minutes === initialMinutes ? seconds : numMinutes * 60,
+      duration_seconds: minutes === initialMinutes ? Math.min(seconds, 86_400) : numMinutes * 60,
     });
     setSaving(false);
     if (res.status === 'error') { toast(res.error?.message || 'Não foi possível salvar a sessão.', 'err'); return; }
@@ -397,6 +397,7 @@ export function QuoteSheet({ book, quote = null, onClose }) {
       onClose();
     } else {
       toast(res.error?.message || 'Não foi possível guardar o trecho.', 'err');
+      if (res.status === 'conflict') onClose();
     }
   };
   return html`<${Sheet} title=${quote ? 'Editar trecho' : 'Guardar um trecho'} onClose=${onClose}>

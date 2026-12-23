@@ -7,14 +7,18 @@ export function elapsedMs(session, now = Date.now()) {
   return session.accumulated_ms + (session.running_since ? Math.max(0, now - session.running_since) : 0);
 }
 
-export function createTimer({ storage = globalThis.localStorage, target = globalThis, now = Date.now } = {}) {
+export function createTimer({ storage, target = globalThis, now = Date.now } = {}) {
   const listeners = new Set();
+  // Lido só dentro de try: com o armazenamento bloqueado, o próprio acesso lança erro.
+  const store = () => storage ?? globalThis.localStorage;
   // Sem armazenamento (modo privado), a sessão vive só na memória desta aba.
   let memory = null;
+  let memoryOnly = false;
 
   const get = () => {
+    if (memoryOnly) return memory;
     let raw;
-    try { raw = storage.getItem(KEY); } catch { return memory; }
+    try { raw = store().getItem(KEY); } catch { return memory; }
     try {
       const saved = JSON.parse(raw);
       return saved?.book_id && Number.isFinite(saved.accumulated_ms) ? saved : null;
@@ -25,14 +29,18 @@ export function createTimer({ storage = globalThis.localStorage, target = global
   const set = (session) => {
     memory = session;
     try {
-      if (session) storage.setItem(KEY, JSON.stringify(session));
-      else storage.removeItem(KEY);
-    } catch { /* continua na memória */ }
+      if (session) store().setItem(KEY, JSON.stringify(session));
+      else store().removeItem(KEY);
+      memoryOnly = false;
+    } catch { memoryOnly = true; }
     listeners.forEach((fn) => fn(session));
     return session;
   };
   target.addEventListener?.('storage', (e) => {
-    if (e.key === KEY || e.key === null) listeners.forEach((fn) => fn(get()));
+    if (e.key !== KEY && e.key !== null) return;
+    memoryOnly = false; // outra aba gravou depois: vale o que está no armazenamento
+    memory = get();
+    listeners.forEach((fn) => fn(memory));
   });
 
   return {

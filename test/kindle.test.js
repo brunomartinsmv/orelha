@@ -11,7 +11,7 @@ process.env.ORELHA_NO_ENRICH = '1';
 const { db } = await import('../server/db.js');
 const lib = await import('../server/library.js');
 const { importData } = await import('../server/importers.js');
-const { parseClippings } = await import('../server/kindle.js');
+const { isKindleClippings, parseClippings } = await import('../server/kindle.js');
 
 after(() => {
   db.close();
@@ -40,6 +40,24 @@ test('lê destaques em português e inglês e separa página de posição', () =
     ['The Dispossessed', ['Ursula K. Le Guin'], null, { start: 1406, end: 1407 }, 'You cannot buy the revolution.'],
     ['Antigo', ['Autor'], null, { start: 1345, end: 1347 }, 'Linha um\r\nlinha dois'.replace('\r', '')],
   ]);
+});
+
+test('ignora a edição no título e lê a posição em português europeu', () => {
+  const heading = (edition) => `Grande Sertão: Veredas (${edition}) (Rosa, João Guimarães)`;
+  const clip = (edition) => [heading(edition), '- O seu destaque na página 9 | localização 345-347 | Adicionado: domingo', '', 'Nonada.'];
+  for (const edition of ['Nova edição', '51ª edição', 'Edição especial', '2nd Edition, Revised', 'Portuguese Edition']) {
+    const [h] = parseClippings(file(clip(edition))).highlights;
+    assert.deepEqual([h.title, h.location], ['Grande Sertão: Veredas', { start: 345, end: 347 }]);
+  }
+  const kept = parseClippings(file(['Contos (Volume 2) (Autor)', pt[1], '', 'Texto.'])).highlights[0];
+  assert.equal(kept.title, 'Contos (Volume 2)');
+  lib.createManualBook({ title: 'Grande Sertão: Veredas', authors: 'João Guimarães Rosa', status: 'read' });
+  assert.equal(importData(file(clip('Nova edição'))).books_added, 0);
+});
+
+test('CSV com uma linha de sinais de igual não é tomado por arquivo do Kindle', () => {
+  assert.equal(isKindleClippings('Title,My Review\n- item,"texto\n==========\nfim"'), false);
+  assert.equal(isKindleClippings(file(pt)), true);
 });
 
 test('associa ao livro da estante, cria o que falta e não duplica nem após edição ou exclusão', () => {

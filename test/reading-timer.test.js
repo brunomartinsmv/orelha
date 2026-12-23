@@ -153,6 +153,55 @@ test('a sessão sobrevive a recarga, soma pausas e avisa as outras abas', () => 
   assert.equal(timer.get(), null);
 });
 
+test('com o armazenamento cheio, a sessão segue na memória até a próxima gravação', () => {
+  let full = true;
+  const data = new Map();
+  const storage = {
+    getItem: (k) => data.get(k) ?? null,
+    setItem: (k, v) => { if (full) throw new Error('QuotaExceededError'); data.set(k, v); },
+    removeItem: (k) => data.delete(k),
+  };
+  let now = 1_000;
+  const timer = createTimer({ storage, target: new EventTarget(), now: () => now });
+  timer.start({ id: 'a', title: 'A' });
+  now += 60_000;
+  assert.equal(elapsedMs(timer.pause(), now), 60_000);
+  assert.equal(timer.get().running_since, null);
+  full = false;
+  timer.resume();
+  assert.equal(JSON.parse(data.get('orelha.timer')).book_id, 'a');
+  timer.clear();
+  assert.equal(timer.get(), null);
+});
+
+test('sessão presa na memória cede ao que outra aba gravou', () => {
+  let full = false;
+  const data = new Map();
+  const storage = {
+    getItem: (k) => data.get(k) ?? null,
+    setItem: (k, v) => { if (full) throw new Error('QuotaExceededError'); data.set(k, v); },
+    removeItem: (k) => data.delete(k),
+  };
+  const targets = [new EventTarget(), new EventTarget()];
+  const [first, second] = targets.map((target) => createTimer({ storage, target }));
+  first.start({ id: 'a', title: 'A' });
+  full = true;
+  first.pause();
+  second.clear();
+  targets[0].dispatchEvent(Object.assign(new Event('storage'), { key: 'orelha.timer' }));
+  assert.equal(first.get(), null);
+});
+
+test('com o acesso ao armazenamento bloqueado, o cronômetro funciona só na memória', (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('SecurityError'); } });
+  t.after(() => (original ? Object.defineProperty(globalThis, 'localStorage', original) : delete globalThis.localStorage));
+  const timer = createTimer({ target: new EventTarget() });
+  timer.start({ id: 'a', title: 'A' });
+  assert.equal(timer.pause().running_since, null);
+  assert.equal(timer.get().book_id, 'a');
+});
+
 test('formata relógio e duração', () => {
   assert.deepEqual([0, 65_000, 3_725_000].map(clockText), ['00:00', '01:05', '1:02:05']);
   assert.deepEqual([5, 1800, 3600, 5400, 3599].map(durationText), ['1 min', '30 min', '1 h', '1 h 30 min', '1 h']);

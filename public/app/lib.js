@@ -57,7 +57,7 @@ async function apiDetailed(path, { method = 'GET', body, raw, signal } = {}) {
   const data = await res.json().catch(() => null);
   if (!res.ok) throw new Error(data?.error || 'Algo deu errado.');
   if (method !== 'GET' && method !== 'HEAD') {
-    invalidateDataCacheForMutation(path).catch(() => {});
+    invalidateDataCacheForMutation(path, body).catch(() => {});
   }
   return { data, fromCache };
 }
@@ -165,7 +165,7 @@ async function clearOfflineDataCache() {
   } catch { /* limpeza em segundo plano */ }
 }
 
-async function invalidateDataCacheForMutation(path) {
+async function invalidateDataCacheForMutation(path, body) {
   if (!path) return;
   const pathname = path.split('?')[0];
   if (pathname === '/import' || pathname === '/demo/clear') {
@@ -199,6 +199,13 @@ async function invalidateDataCacheForMutation(path) {
     includeBooks = true;
   } else if (pathname === '/settings' || pathname.startsWith('/favorites/')) {
     includeDiaryOrStats = true;
+    // Estas opções mudam o que as telas de livros mostram.
+    if (body?.reading_timer !== undefined || body?.apple_covers !== undefined) {
+      includeBooks = true;
+      includeShelf = true;
+      includeCollections = true;
+      includeLists = true;
+    }
   } else if (pathname.startsWith('/loans/')) {
     includeShelf = true;
     includeCollections = true;

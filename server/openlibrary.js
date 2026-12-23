@@ -128,7 +128,7 @@ export async function searchBooks(rawQuery, { appleBooks = true } = {}) {
   const query = String(rawQuery || '').trim();
   if (!query) return [];
   const compact = query.replace(/[-\s]/g, '').toUpperCase();
-  if (ISBN_RE.test(compact)) return searchIsbn(compact);
+  if (ISBN_RE.test(compact)) return searchIsbn(compact, { appleBooks });
 
   const safeQuery = sanitizeSearchQuery(query);
   if (!safeQuery) return [];
@@ -168,7 +168,7 @@ const brasilApi = (isbn) => fetchJson(`https://brasilapi.com.br/api/isbn/v1/${is
 // A BrasilAPI às vezes aponta para uma capa da própria Open Library.
 const olCoverId = (url) => Number(String(url || '').match(/^https:\/\/covers\.openlibrary\.org\/b\/id\/(\d+)-/)?.[1]) || null;
 
-async function searchIsbn(isbn) {
+async function searchIsbn(isbn, { appleBooks }) {
   let olErr = null;
   let docs = [];
   try {
@@ -207,7 +207,7 @@ async function searchIsbn(isbn) {
       source: 'brasilapi',
     }];
   }
-  const apple = await findByIsbn(isbn).catch(() => null);
+  const apple = appleBooks ? await findByIsbn(isbn).catch(() => null) : null;
   if (apple) return [{ ...apple, isbn, cover_isbn: isbn }];
   if (olErr || brErr) throw olErr || brErr;
   return [];

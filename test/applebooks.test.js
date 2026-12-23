@@ -13,6 +13,8 @@ const { db } = await import('../server/db.js');
 const lib = await import('../server/library.js');
 const { searchBooks } = await import('../server/openlibrary.js');
 const { createApp } = await import('../server/app.js');
+const { enrichImported } = await import('../server/importers.js');
+const { fetchAppleCover } = await import('../server/apple-covers.js');
 
 const realFetch = globalThis.fetch;
 after(() => {
@@ -57,6 +59,26 @@ test('livro ausente na Open Library vem da Apple Books com identidade estável',
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM books').get().n, 1);
 });
 
+test('fica só com livros em português, mesmo com sinopse curta', async () => {
+  mockCatalogues({ apple: [
+    ebook(14, 'Poesia', 'Autora', { description: 'Primeiro livro de poemas de Carlos Drummond de Andrade, publicado em 1930.' }),
+    ebook(15, 'Poesia reunida', 'Autora', { description: 'Una novela que narra la historia de una familia que vive en un pueblo que el tiempo olvidó.' }),
+    ebook(16, 'Poesia completa', 'Autora', { description: "Un roman que l'on aime et que les lecteurs disent que le temps n'a pas touché." }),
+    ebook(17, 'Poesia em inglês', 'Autora', { description: 'A <em>New York Times</em> bestseller! <em>Must read</em> story about life and love.' }),
+  ] });
+  assert.deepEqual((await searchBooks('poesia autora')).map((d) => d.title), ['Poesia']);
+});
+
+test('completar livros importados não consulta a Apple, nem por ISBN', async () => {
+  lib.createManualBook({ title: 'Importado', authors: 'Autora', status: 'want' });
+  db.exec("UPDATE books SET source = 'import', isbn = '9788535914849', details_at = NULL");
+  const urls = mockCatalogues({ apple: [ebook(42, 'Importado', 'Autora')] });
+  delete process.env.ORELHA_NO_ENRICH;
+  try { await enrichImported({ delayMs: 0 }); } finally { process.env.ORELHA_NO_ENRICH = '1'; }
+  assert.ok(urls.some((u) => u.includes('brasilapi')));
+  assert.equal(urls.filter((u) => u.includes('itunes')).length, 0);
+});
+
 test('não repete o que a Open Library ou a estante já têm', async () => {
   mockCatalogues({
     ol: [olDoc('OL1W', 'Tudo é rio', 'Carla Madeira')],
@@ -93,15 +115,36 @@ test('por ISBN, a BrasilAPI completa páginas e indica a capa', async () => {
   assert.deepEqual((await searchBooks(isbn)).map((d) => [d.title, d.isbn]), [['1984', isbn]]);
 });
 
+test('capa que a loja não tem fica lembrada mesmo com a fila cheia, e o cache não espera', async () => {
+  const urls = mockCatalogues();
+  const books = [1, 2, 3].map((n) => ({ id: `sem-${n}`, title: `Sem capa ${n}`, authors: '["Autora"]' }));
+  const missed = [];
+  const ask = (book) => fetchAppleCover(book, 'M', async () => true, () => missed.push(book.id));
+  // Respostas já em cache: a fila só espaça idas à rede.
+  for (const b of books) {
+    const params = new URLSearchParams({ term: `${b.title} Autora`, media: 'ebook', limit: '15', country: 'br' });
+    db.prepare('INSERT INTO api_cache (key, value, expires_at) VALUES (?, ?, ?)')
+      .run(`https://itunes.apple.com/search?${params}`, '{"results":[]}', Date.now() + 60_000);
+  }
+  const started = Date.now();
+  assert.deepEqual(await Promise.all(books.map(ask)), [false, false, null]);
+  await new Promise((resolve) => { setTimeout(resolve, 50); });
+  assert.deepEqual(missed, ['sem-1', 'sem-2', 'sem-3']);
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(urls.length, 0);
+});
+
 test('capa alternativa só com a opção ligada, valida a imagem e fica em disco', async (t) => {
   mockCatalogues({ apple: [ebook(51, 'Solitária', 'Eliana Alves Cruz')] });
   const [book] = await lib.search('solitaria');
   const port = await freePort();
   const downloads = [];
+  let page = false;
   const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(2000, 1)]);
   const app = createApp({ port, publicPort: 8443, allowedDevices: {} }, {
     fetchImpl: async (url) => {
       downloads.push(url);
+      if (page) return new Response('<html>erro</html>'.padEnd(2000));
       return url.includes('mzstatic') ? new Response(jpeg) : new Response('', { status: 404 });
     },
   });
@@ -120,6 +163,10 @@ test('capa alternativa só com a opção ligada, valida a imagem e fica em disco
   assert.deepEqual(downloads, [ART.replace('100x100', '400x400')]);
   assert.equal(await cover(path), 200);
   assert.equal(downloads.length, 1);
+  page = true;
+  assert.equal(await cover(`${path}?s=L`), 404);
+  assert.ok(!existsSync(join(dir, 'covers', 'book-ap_51-L.jpg')));
+  assert.equal(downloads.length, 2);
   assert.equal(await cover('/covers/book/inexistente'), 404);
   assert.equal(await cover('/covers/book/..%2f..%2fx'), 404);
 });
@@ -128,5 +175,15 @@ test('ao estourar o limite, para de chamar a Apple por um tempo', async () => {
   const urls = mockCatalogues({ ol: [olDoc('OL5W', 'Livro', 'Autora')], apple: failure(403) });
   await searchBooks('livro um');
   await searchBooks('livro dois');
+  assert.equal(urls.filter((u) => u.includes('itunes')).length, 1);
+
+  // Na pausa, a fila de capas falha na hora e o que está em cache continua valendo.
+  const params = new URLSearchParams({ term: 'Guardado Autora', media: 'ebook', limit: '15', country: 'br' });
+  db.prepare('INSERT INTO api_cache (key, value, expires_at) VALUES (?, ?, ?)')
+    .run(`https://itunes.apple.com/search?${params}`, JSON.stringify({ results: [ebook(61, 'Guardado', 'Autora')] }), Date.now() + 60_000);
+  const started = Date.now();
+  const ask = (title) => fetchAppleCover({ id: title, title, authors: '["Autora"]' }, 'M', async () => true, () => {});
+  assert.deepEqual(await Promise.all([ask('Novo'), ask('Guardado')]), [null, true]);
+  assert.ok(Date.now() - started < 1000);
   assert.equal(urls.filter((u) => u.includes('itunes')).length, 1);
 });

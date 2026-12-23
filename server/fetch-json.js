@@ -20,13 +20,14 @@ function retryDelayMs(res, attempt) {
   return RETRY_DELAYS_MS[attempt] ?? 600;
 }
 
-export async function fetchJson(url, ttlMs, { timeoutMs = 12_000, retries = RETRY_DELAYS_MS.length } = {}) {
+export async function fetchJson(url, ttlMs, { timeoutMs = 12_000, retries = RETRY_DELAYS_MS.length, beforeFetch } = {}) {
   const cached = db.prepare('SELECT value, expires_at FROM api_cache WHERE key = ?').get(url);
   if (cached && cached.expires_at > Date.now()) return JSON.parse(cached.value);
   if (inFlight.has(url)) return inFlight.get(url);
 
   const task = (async () => {
     try {
+      await beforeFetch?.(); // só quando a resposta não está no cache
       let res;
       for (let attempt = 0; ; attempt++) {
         res = await globalThis.fetch(url, {

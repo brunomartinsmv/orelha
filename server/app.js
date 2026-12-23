@@ -428,7 +428,7 @@ async function serveCover(req, res, url, fetchImpl = fetch) {
     const book = db.prepare(`SELECT id, title, authors, isbn FROM books WHERE ${COVER_OWNER[kind]} = ? LIMIT 1`).get(value);
     if (book) {
       // `null`: a busca continua em segundo plano e a capa aparece na próxima visita.
-      ok = await once(`apple:${key}`, () => fetchAppleCover(book, size, (source) => downloadCover(source, target, fetchImpl)));
+      ok = await once(`apple:${key}`, () => fetchAppleCover(book, size, (source) => downloadCover(source, target, fetchImpl), () => rememberMiss(`apple:${key}`)));
     }
   }
   if (ok) return sendImage(req, res, target);
@@ -440,15 +440,17 @@ const COVER_OWNER = { id: 'cover_id', isbn: 'COALESCE(cover_isbn, isbn)', book: 
 
 // Junta pedidos simultâneos da mesma capa e lembra por algumas horas das que não existem.
 async function once(key, load) {
-  const now = Date.now();
-  if (misses.get(key) > now) return false;
+  if (misses.get(key) > Date.now()) return false;
   if (!inFlight.has(key)) inFlight.set(key, load().finally(() => inFlight.delete(key)));
   const ok = await inFlight.get(key);
-  if (ok === false) {
-    pruneMisses(now);
-    misses.set(key, now + MISS_TTL);
-  }
+  if (ok === false) rememberMiss(key);
   return ok;
+}
+
+function rememberMiss(key) {
+  const now = Date.now();
+  pruneMisses(now);
+  misses.set(key, now + MISS_TTL);
 }
 
 // ---- Estáticos, com fallback para o index.html (rotas do app) ----

@@ -15,10 +15,17 @@ export const appleIdOf = (bookId) => String(bookId || '').match(ID_RE)?.[1] || n
 const COOL_DOWN_MS = 60_000;
 let blockedUntil = 0;
 
-async function request(path, params, ttl) {
-  if (Date.now() < blockedUntil) throw Object.assign(new Error('Apple Books em pausa por limite de uso.'), { upstream: true });
+async function request(path, params, ttl, pace) {
+  const checkPause = () => {
+    if (Date.now() < blockedUntil) throw new Error('Apple Books em pausa por limite de uso.');
+  };
+  const beforeFetch = async () => {
+    checkPause();
+    await pace?.();
+    checkPause(); // outra busca pode ter estourado o limite durante a espera
+  };
   try {
-    const data = await fetchJson(`${API}/${path}?${new URLSearchParams({ ...params, country: 'br' })}`, ttl, OPTIONS);
+    const data = await fetchJson(`${API}/${path}?${new URLSearchParams({ ...params, country: 'br' })}`, ttl, { ...OPTIONS, beforeFetch });
     return (data?.results || []).filter((r) => r.kind === 'ebook' && r.trackId && r.trackName);
   } catch (err) {
     if (err.httpStatus === 403 || err.httpStatus === 429) blockedUntil = Date.now() + COOL_DOWN_MS;
@@ -29,7 +36,13 @@ async function request(path, params, ttl) {
 // A loja acrescenta propaganda ao título: "O avesso da pele – Vencedor Jabuti 2021".
 const cleanTitle = (title) => title.replace(/\s+[–—-]\s+(vencedora?|finalista|edição|nova edição)\b.*$/i, '').trim() || title;
 
-const isPortuguese = (r) => (foldText(r.description).match(/\b(nao|uma|que|com|sua|seu|dos|das|mais|pela|pelo)\b/g) || []).length >= 3;
+// A loja brasileira também vende em outras línguas e não informa qual. Palavras curtas da sinopse decidem.
+const PORTUGUESE = /\b(nao|um|uma|em|com|sao|seu|sua|dos|das|do|da|ao|na|mais|pela|pelo)\b/g;
+const FOREIGN = /\b(the|and|of|with|el|los|las|una|del|y|le|les|et|une|der|die|und|il|di|che)\b/g;
+const isPortuguese = (r) => {
+  const text = foldText(String(r.description || '').replace(/<[^>]+>/g, ' ')); // sem isso, <em> conta como "em"
+  return (text.match(PORTUGUESE) || []).length > (text.match(FOREIGN) || []).length;
+};
 
 function normalize(r) {
   return {
@@ -49,7 +62,7 @@ function normalize(r) {
   };
 }
 
-const search = (term) => request('search', { term, media: 'ebook', limit: '15' }, DAY);
+const search = (term, pace) => request('search', { term, media: 'ebook', limit: '15' }, DAY, pace);
 
 export async function searchAppleBooks(query) {
   const words = foldText(query).split(' ').filter((w) => w.length > 2);
@@ -66,10 +79,10 @@ export async function searchAppleBooks(query) {
   return docs;
 }
 
-const lookup = (params) => request('lookup', params, 7 * DAY);
-const lookupIsbn = async (isbn) => {
+const lookup = (params, pace) => request('lookup', params, 7 * DAY, pace);
+const lookupIsbn = async (isbn, pace) => {
   const isbn13 = isbn.length === 10 ? isbn10To13(isbn) : isbn;
-  return isbn13 ? (await lookup({ isbn: isbn13 }))[0] || null : null;
+  return isbn13 ? (await lookup({ isbn: isbn13 }, pace))[0] || null : null;
 };
 
 export async function findByIsbn(isbn) {
@@ -77,13 +90,13 @@ export async function findByIsbn(isbn) {
   return r ? normalize(r) : null;
 }
 
-// Endereço da capa, do identificador mais certo para o menos certo.
-export async function findArtwork({ appleId, isbn, title, authors = [] }, size) {
+// Endereço da capa, do identificador mais certo para o menos certo. `pace` roda antes de cada ida à rede.
+export async function findArtwork({ appleId, isbn, title, authors = [] }, size, pace) {
   let found = null;
-  if (appleId) [found] = await lookup({ id: appleId });
-  if (!found && isbn) found = await lookupIsbn(isbn);
+  if (appleId) [found] = await lookup({ id: appleId }, pace);
+  if (!found && isbn) found = await lookupIsbn(isbn, pace);
   if (!found && title && authors.length) {
-    found = (await search(`${title} ${authors[0]}`)).find((r) => {
+    found = (await search(`${title} ${authors[0]}`, pace)).find((r) => {
       const doc = normalize(r);
       return sameTitle(doc.title, title) && authorsMatch(doc.authors, authors);
     });

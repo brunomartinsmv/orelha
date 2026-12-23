@@ -11,7 +11,7 @@ const CLIPPING_LIMIT = /^<.*(limit|limite).*>$/is;
 export function isKindleClippings(text) {
   if (!SEPARATOR.test(text)) return false;
   const [, details = ''] = text.replace(/\uFEFF/g, '').trimStart().split(/\r?\n/);
-  return DETAILS.test(details) || /^\s*-\s/.test(details);
+  return DETAILS.test(details);
 }
 
 // O autor vem no último par de parênteses: "Título (Edição) (Sobrenome, Nome;Outro, Nome)".
@@ -28,7 +28,7 @@ function splitTitleLine(line) {
     const parts = name.split(',').map((p) => p.trim()).filter(Boolean);
     return parts.length === 2 ? `${parts[1]} ${parts[0]}` : name.trim();
   }).filter(Boolean);
-  const title = line.slice(0, open).trim().replace(/\s*\((?:[^()]*\bedition|edição[^()]*|edition[^()]*)\)$/i, '');
+  const title = line.slice(0, open).trim().normalize('NFC').replace(/\s*\([^()]*\b(?:edition|edição)\b[^()]*\)$/i, '');
   return { title: title || line, authors };
 }
 
@@ -58,7 +58,7 @@ export function parseClippings(text) {
     const quote = clampText(body.join('\n'), 5000);
     if (kindOf(details) !== 'highlight' || !quote || CLIPPING_LIMIT.test(quote)) { ignored++; continue; }
     const page = parseRange(details, 'página|page');
-    const location = parseRange(details, 'posição|location|loc\\.');
+    const location = parseRange(details, 'posição|localização|location|loc\\.');
     highlights.push({
       heading: heading.trim(),
       ...splitTitleLine(heading.trim()),
@@ -114,7 +114,7 @@ function findBook(books, { title, authors }) {
 
 export function importKindle(text) {
   const { highlights, ignored } = parseClippings(text);
-  if (!highlights.length) throw new HttpError(400, 'Não encontrei destaques neste arquivo do Kindle.');
+  if (!highlights.length) throw new HttpError(400, 'Não encontrei destaques em português ou inglês neste arquivo do Kindle.');
   const result = {
     format: 'Kindle', books_added: 0, logs_added: 0, quotes_added: 0, quotes_updated: 0, quotes_known: 0, skipped: ignored, ambiguous: [],
   };

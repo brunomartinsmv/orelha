@@ -134,6 +134,8 @@ test('apagar offline o trecho em destaque tira ele da tela inicial', () => {
 });
 
 test('tela inicial usa o caderno só quando escolhido e faz rodízio diário', async () => {
+  db.exec('DELETE FROM quotes');
+  for (const n of [1, 2, 3]) await bookWithQuote(`Rodízio ${n}`, `Trecho ${n}.`);
   assert.equal((await call('GET', '/profile')).json.home_quote, 'wikiquote');
   assert.equal((await call('GET', '/home')).json.quote, null);
   assert.equal((await call('PUT', '/settings', { home_quote: 'outro' })).status, 400);
@@ -143,7 +145,7 @@ test('tela inicial usa o caderno só quando escolhido e faz rodízio diário', a
   assert.ok(quote.quote_id && quote.text && quote.book.title);
 
   const total = (await call('GET', '/quotes')).json.length;
-  assert.ok(total > 1);
+  assert.equal(total, 3);
   const ids = Array.from({ length: total }, (_, i) => ownDailyQuote(`2026-12-${String(i + 1).padStart(2, '0')}`).quote_id);
   assert.equal(new Set(ids).size, total);
 });
