@@ -42,15 +42,55 @@ function Review({ log }) {
   </div>`;
 }
 
+export function visibleBookSubjects(book) {
+  const subjects = book?.subjects || [];
+  if (!Array.isArray(book?.other_subjects) || !Array.isArray(book?.subject_genres)) return subjects;
+  const visibleOther = new Set(book.other_subjects.map((s) => String(s).toLowerCase()));
+  return subjects.filter((term, i) => (book.subject_genres[i]?.length > 0) || visibleOther.has(String(term).toLowerCase()));
+}
+
+export function rebuildSubjects(book, { genres, initialGenres, allGenres, otherSubjects, otherChanged }) {
+  const selectedSet = new Set(genres);
+  const removedSet = new Set(initialGenres.filter((g) => !selectedSet.has(g)));
+  const origSubjects = book.subjects || [];
+  const origMatches = book.subject_genres || [];
+  const hasOtherList = Array.isArray(book.other_subjects);
+  const visibleOther = new Set((book.other_subjects || []).map((s) => String(s).toLowerCase()));
+  // Preserva as etiquetas originais dos gêneros mantidos (ex.: múltiplas etiquetas da OL)
+  // e etiquetas técnicas ocultas de other_subjects.
+  const keptGenreTerms = [];
+  const hiddenTerms = [];
+  const covered = new Set();
+  origSubjects.forEach((term, i) => {
+    const ids = origMatches[i] || [];
+    if (!ids.length) {
+      if (hasOtherList && !visibleOther.has(String(term).toLowerCase())) hiddenTerms.push(term);
+      return;
+    }
+    if (ids.some((id) => removedSet.has(id))) return;
+    if (ids.some((id) => selectedSet.has(id))) {
+      keptGenreTerms.push(term);
+      ids.forEach((id) => covered.add(id));
+    }
+  });
+  const labelById = new Map((allGenres || []).map((g) => [g.id, g.label]));
+  const addedGenreTerms = genres.filter((id) => !covered.has(id)).map((id) => labelById.get(id)).filter(Boolean);
+  const extras = otherChanged
+    ? otherSubjects.split(/[,;]/).map((s) => s.trim()).filter(Boolean)
+    : (book.other_subjects || []);
+  return [...keptGenreTerms, ...addedGenreTerms, ...extras, ...hiddenTerms];
+}
+
 function About({ book }) {
   const [open, setOpen] = useState(false);
-  if (!book.description && !book.subjects?.length) return null;
+  const tags = visibleBookSubjects(book);
+  if (!book.description && !tags.length) return null;
   const isLong = (book.description || '').length > 340;
   return html`<section class="section">
     <h2 class="section-title" style="margin-bottom:8px">Sobre o livro</h2>
     ${book.description && html`<p class=${`prose ${isLong && !open ? 'clamped' : ''}`}>${book.description}</p>`}
     ${isLong && html`<button class="more-btn" onClick=${() => setOpen(!open)}>${open ? 'Mostrar menos' : 'Continuar lendo'}</button>`}
-    ${book.subjects?.length > 0 && html`<div class="tags">${book.subjects.slice(0, 8).map((s) => html`<span key=${s} class="tag">${s}</span>`)}</div>`}
+    ${tags.length > 0 && html`<div class="tags">${tags.slice(0, 8).map((s) => html`<span key=${s} class="tag">${s}</span>`)}</div>`}
   </section>`;
 }
 
@@ -101,28 +141,7 @@ function EditSheet({ book, onClose }) {
     const genresChanged = genres.length !== initialGenres.length || genres.some((g) => !initialGenres.includes(g));
     const otherChanged = otherSubjects !== initialOther;
     if (genresChanged || otherChanged) {
-      const selectedSet = new Set(genres);
-      const removedSet = new Set(initialGenres.filter((g) => !selectedSet.has(g)));
-      const origSubjects = book.subjects || [];
-      const origMatches = book.subject_genres || [];
-      // Preserva as etiquetas originais dos gêneros mantidos (ex.: múltiplas etiquetas da OL).
-      const keptGenreTerms = [];
-      const covered = new Set();
-      origSubjects.forEach((term, i) => {
-        const ids = origMatches[i] || [];
-        if (!ids.length) return;
-        if (ids.some((id) => removedSet.has(id))) return;
-        if (ids.some((id) => selectedSet.has(id))) {
-          keptGenreTerms.push(term);
-          ids.forEach((id) => covered.add(id));
-        }
-      });
-      const labelById = new Map((allGenres || []).map((g) => [g.id, g.label]));
-      const addedGenreTerms = genres.filter((id) => !covered.has(id)).map((id) => labelById.get(id)).filter(Boolean);
-      const extras = otherChanged
-        ? otherSubjects.split(/[,;]/).map((s) => s.trim()).filter(Boolean)
-        : (book.other_subjects || []);
-      body.subjects = [...keptGenreTerms, ...addedGenreTerms, ...extras];
+      body.subjects = rebuildSubjects(book, { genres, initialGenres, allGenres, otherSubjects, otherChanged });
     }
     if (!Object.keys(body).length) { onClose(); return; }
     setSaving(true);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { authorRail, belongsTo, GENRES, genresOf, isWorthShowing, lovedAuthors, otherSubjectsOf, pickSeeds, rankRail, shelfIndex, tasteProfile } from '../server/recommend.js';
+import { authorRail, belongsTo, GENRES, genresOf, isTechnicalSubject, isWorthShowing, lovedAuthors, otherSubjectsOf, pickSeeds, rankRail, shelfIndex, tasteProfile } from '../server/recommend.js';
 
 const lotr = { id: 'OL1', ol_key: 'OL1', title: 'O Senhor dos Anéis', original_title: 'The Lord of the Rings', authors: ['J.R.R. Tolkien'], subjects: ['Fantasy fiction'], rating: 10, liked: 1, status: 'read' };
 const hobbit = { id: 'OL2', ol_key: 'OL2', title: 'O Hobbit', original_title: 'The Hobbit', authors: ['J.R.R. Tolkien'], subjects: ['Fantasy'], rating: 8, status: 'read' };
@@ -162,4 +162,45 @@ test('todo gênero conhecido reconhece o próprio rótulo em português e separa
     assert.ok(genresOf([g.label]).includes(g.id), `${g.id} não reconheceu "${g.label}"`);
   }
   assert.deepEqual(otherSubjectsOf(['Ficção científica', 'Science fiction', 'Sertão', 'Viagem']), ['Sertão', 'Viagem']);
+});
+
+test('otherSubjectsOf oculta etiquetas técnicas da Open Library sem remover assuntos legítimos parecidos', () => {
+  const technical = [
+    'nyt:trade-fiction-paperback=2020-01-01',
+    'NYT:bestseller',
+    'Accessible book',
+    '  accessible books  ',
+    'Protected DAISY',
+    'In library',
+    'Lending library',
+    'OverDrive',
+    'Internet Archive',
+    'Internet Archive wishlist',
+    'open_syllabus_project',
+    'Open Library Staff Picks',
+    'Large type books',
+    'Reading Level-Grade 11',
+  ];
+  for (const tag of technical) {
+    assert.equal(isTechnicalSubject(tag), true, `deveria filtrar etiqueta técnica: ${tag}`);
+  }
+
+  const legitimate = [
+    'Sertão',
+    'Acessibilidade',
+    'Accessible design',
+    'Proteção ambiental',
+    'Protected areas',
+    'Biblioteca pública',
+    'New York',
+    'DAISY',
+  ];
+  for (const tag of legitimate) {
+    assert.equal(isTechnicalSubject(tag), false, `não deveria filtrar assunto legítimo: ${tag}`);
+  }
+
+  assert.deepEqual(
+    otherSubjectsOf(['Fantasy', ...technical, ...legitimate]),
+    legitimate,
+  );
 });

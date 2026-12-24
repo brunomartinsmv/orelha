@@ -36,8 +36,13 @@ export const genre = (id) => GENRE_BY_ID.get(id);
 export const genresOf = (subjects = []) =>
   GENRES.filter((g) => subjects.some((s) => g.pattern.test(s))).map((g) => g.id);
 
+// Etiquetas operacionais da Open Library que não devem aparecer em "Outros assuntos".
+const TECHNICAL_SUBJECT = /^(?:nyt:|accessible books?$|protected daisy$|in library$|lending library$|overdrive$|internet archive(?:\s+wishlist)?$|open_syllabus(?:_project)?$|open library staff picks$|large type books?$|reading level[-:\s])/i;
+
+export const isTechnicalSubject = (subject) => TECHNICAL_SUBJECT.test(String(subject ?? '').trim());
+
 export const otherSubjectsOf = (subjects = []) =>
-  subjects.filter((s) => !GENRES.some((g) => g.pattern.test(s)));
+  subjects.filter((s) => !isTechnicalSubject(s) && !GENRES.some((g) => g.pattern.test(s)));
 
 // O livro é mesmo desse gênero, e não só tem uma etiqueta perdida?
 export function belongsTo(subjects = [], id) {
