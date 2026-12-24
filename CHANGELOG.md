@@ -7,9 +7,13 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
+## [1.4.1] - 2026-12-24
+
 ### Modificado
 
 - O banco passa para a versão 3 do esquema, com coluna anulável `created_at` em `progress` (exportada e restaurada no backup JSON). A migração é automática e a 1.4.0 continua abrindo o banco migrado.
+- Acesso à Retrospectiva anual movido para Ajustes; landing page otimizada para celular e workflow do GitHub Pages separado entre build e deploy.
+- `scripts/servico.sh` e `scripts/servico-linux.sh`: `instalar` passa a validar e repassar `ORELHA_BACKUP_DIR` e `ORELHA_BACKUP_MANTER`, quando definidos, ao agendamento de backup diário.
 - Service Worker atualizado para `orelha-v19`.
 
 ### Corrigido
@@ -22,6 +26,9 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 - `patchConfirmed` não promove mais entradas antigas de cache quando não houve mudança real em coleções ou diário, e editar/limpar a data do último registro de um ano poda o ano vazio de `diary.years`.
 - Restauração JSON deduplica empréstimos editados ou devolvidos por `created_at` (com fallback para `borrower` + `lent_on` em backups sem horário), e desfazer devolução na folha de empréstimo salva também os campos editados.
 - `OwnedPicker` marca `aria-disabled` no formato físico bloqueado por empréstimo mantendo o clique informativo, e `revalidateCachePaths` atualiza o cache em memória mesmo sem Cache Storage ou cache `-data`.
+- `scripts/servico.sh` e `scripts/servico-linux.sh`: `verificar` valida os IPs de `allowedDevices` com `net.isIP` (citando aparelho e valor inválido), `remover` detecta e desliga as portas HTTPS exclusivas do Orelha via `tailscale serve status --json` sem tocar portas alheias nem cair em fallback quando o status falha ou é inválido, e `scripts/servico-linux.sh` grava `WorkingDirectory=` sem aspas para passar em `systemd-analyze verify`.
+- Etiquetas técnicas da Open Library (como `nyt:*`, `Accessible book` e `Protected DAISY`) deixam de aparecer em "Outros assuntos" e na lista de etiquetas do livro, sendo preservadas ao editar gêneros e assuntos via `PATCH /api/books/:id`.
+- Interação de puxar lombada em 3D na landing page.
 
 ## [1.4.0] - 2026-12-23
 
@@ -131,7 +138,8 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 - Acesso pela tailnet com `tailscale serve`, lista de aparelhos permitidos e proteção contra DNS rebinding.
 - Serviço em segundo plano no macOS via LaunchAgent (`scripts/servico.sh`).
 
-[Não publicado]: https://github.com/brunomartinsmv/orelha/compare/v1.4.0...HEAD
+[Não publicado]: https://github.com/brunomartinsmv/orelha/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/brunomartinsmv/orelha/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/brunomartinsmv/orelha/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/brunomartinsmv/orelha/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/brunomartinsmv/orelha/compare/v1.1.0...v1.2.0
