@@ -729,6 +729,18 @@ test('lib.js: parseDate/formatDate, fallback de IndexedDB, expected.owned_format
     assert.equal(res.status, 'queued');
     assert.deepEqual(res.item.expected, { owned_formats: ['physical'] });
 
+    // queueDeleteLog grava fallback_rating e other_last_finished em meta quando informados.
+    const delRes = await libMod.queueDeleteLog(
+      { id: 'b-del', title: 'Del', status: 'read', rating: 9, last_finished: '2026-10-01' },
+      { id: 42, finished_on: '2026-10-01', rating: 9 },
+      { remainingLogs: 1, fallbackRating: 7, otherLastFinished: '2025-03-10' },
+    );
+    assert.equal(delRes.status, 'queued');
+    assert.equal(delRes.item.meta.remaining_logs, 1);
+    assert.equal(delRes.item.meta.fallback_rating, 7);
+    assert.equal(delRes.item.meta.other_last_finished, '2025-03-10');
+    if (delRes.item?.seq != null) await libMod.discardSyncItem(delRes.item.seq);
+
     // Roteamento: popOverlay() seguido imediatamente por navigate() não pode perder a nova rota.
     libMod.initRouter();
     libMod.pushOverlay(() => {});
@@ -824,4 +836,12 @@ test('ReadingEstimate oculta previsão vencida no dia 15+, mantém no dia 14 e p
   } finally {
     hooks.deregister();
   }
+});
+
+test('sheets.js: LogSheet envia fallback ao apagar e SyncSheet trata log_deleted com descarte explícito', () => {
+  const sheetsSrc = readFileSync(join(PUBLIC_DIR, 'app', 'sheets.js'), 'utf8');
+  assert.match(sheetsSrc, /fallbackRating:\s*otherRated\?\.rating \?\? null,\s*otherLastFinished/);
+  assert.match(sheetsSrc, /code === 'log_deleted'[\s\S]*?apagado em outro aparelho/);
+  assert.match(sheetsSrc, /item\.error\?\.code !== 'log_deleted'[\s\S]*?Tentar de novo/);
+  assert.match(sheetsSrc, /Descartar edição/);
 });

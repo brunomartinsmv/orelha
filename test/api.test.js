@@ -2093,6 +2093,15 @@ test('op_id e expected cobrem criação, edição e exclusão de registros do di
   assert.equal(delAlreadyGone.json.already_deleted, true);
   assert.equal((await call('DELETE', '/logs/999999')).status, 404);
 
+  // PATCH de registro já apagado devolve 404 com code 'log_deleted'.
+  const patchDeleted = await call('PATCH', `/logs/${log1.json.id}`, {
+    rating: 7,
+    finished_on: '2026-12-12',
+    op_id: 'op-log-upd-deleted',
+  });
+  assert.equal(patchDeleted.status, 404);
+  assert.equal(patchDeleted.json.code, 'log_deleted');
+
   // DELETE de trecho com op_id é idempotente.
   const quote = (await call('POST', `/books/${book.id}/quotes`, { text: 'Trecho temporário', page: 12 })).json;
   const delQ1 = await call('DELETE', `/quotes/${quote.id}?op_id=op-quote-del-1`);

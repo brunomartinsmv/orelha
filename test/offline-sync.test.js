@@ -1272,3 +1272,170 @@ test('confirmação perdida de POST /progress não duplica linha no GET, mas doi
   assert.equal(engine.getState().pendingCount, 0);
   assert.equal((await apiJson('GET', `/books/${book.id}`)).json.progress.length, 1);
 });
+
+test('delete_log com remaining_logs > 0 usa fallback_rating e other_last_finished e update_log em registro apagado sinaliza log_deleted sem descartar em silêncio', async () => {
+  // 1) Projeção de delete_log com outros registros remanescentes usa fallback_rating e other_last_finished.
+  const book = { id: 'b-del-fallback', title: 'Releitura', status: 'read', rating: 10, last_finished: '2026-11-10', pages: 200 };
+  const delWithFallback = {
+    kind: 'delete_log',
+    op_id: 'op-del-fb',
+    book_id: book.id,
+    target_id: 2,
+    book_snapshot: book,
+    meta: {
+      finished_on: '2026-11-10',
+      rating: 10,
+      remaining_logs: 1,
+      fallback_rating: 6,
+      other_last_finished: '2025-04-01',
+    },
+  };
+  const shelfUpdated = applyPendingToPath('/shelf?status=all', [book], [delWithFallback]);
+  assert.equal(shelfUpdated[0].status, 'read');
+  assert.equal(shelfUpdated[0].rating, 6);
+  assert.equal(shelfUpdated[0].last_finished, '2025-04-01');
+
+  const profileBase = { counts: { books: 1, want: 0, reading: 0, quotes: 0, pages: 400 }, favorites: [book, null, null, null] };
+  const profileUpdated = applyPendingToPath('/profile', profileBase, [delWithFallback]);
+  assert.equal(profileUpdated.favorites[0].rating, 6);
+  assert.equal(profileUpdated.favorites[0].last_finished, '2025-04-01');
+
+  // Operação antiga sem fallback_rating/other_last_finished mantém o comportamento anterior.
+  const delLegacy = {
+    kind: 'delete_log',
+    op_id: 'op-del-legacy',
+    book_id: book.id,
+    target_id: 2,
+    book_snapshot: book,
+    meta: { finished_on: '2026-11-10', rating: 10, remaining_logs: 1 },
+  };
+  const shelfLegacy = applyPendingToPath('/shelf?status=all', [book], [delLegacy]);
+  assert.equal(shelfLegacy[0].rating, 10);
+  assert.equal(shelfLegacy[0].last_finished, '2026-11-10');
+
+  // 2) PATCH em registro apagado em outro aparelho marca error com code 'log_deleted' e destrava o livro só após descarte explícito.
+  const liveBook = await createBook('Log Apagado Outro Aparelho', { pages: 180 });
+  const otherBook = await createBook('Outro Livro Livre', { pages: 150 });
+  const log = (await apiJson('POST', `/books/${liveBook.id}/logs`, { rating: 8, finished_on: '2026-08-01', review: 'Original' })).json;
+  await apiJson('DELETE', `/logs/${log.id}`);
+
+  const store = createMemoryStore();
+  let online = false;
+  const live = makeLiveTransport();
+  const engine = createSyncEngine({
+    store,
+    transport: async (req) => {
+      if (!online) throw new Error('offline');
+      return live(req);
+    },
+  });
+  await engine.init();
+
+  await engine.enqueue({
+    kind: 'update_log',
+    book: { ...liveBook, status: 'read' },
+    targetId: log.id,
+    payload: { rating: 10, finished_on: '2026-08-02', review: 'Resenha longa escrita offline' },
+    expected: { rating: 8, finished_on: '2026-08-01', review: 'Original' },
+    waitMs: 0,
+  });
+  await engine.enqueue({
+    kind: 'quote',
+    book: { ...liveBook, status: 'read' },
+    payload: { text: 'Trecho atrás do update_log', page: 15 },
+    waitMs: 0,
+  });
+  await engine.enqueue({
+    kind: 'quote',
+    book: otherBook,
+    payload: { text: 'Trecho de outro livro deve drenar', page: 5 },
+    waitMs: 0,
+  });
+
+  online = true;
+  await engine.flush({ reason: 'online' });
+
+  // Não descarta a edição em silêncio: marca error com code 'log_deleted' e drena o outro livro.
+  const blocked = engine.getState();
+  assert.equal(blocked.pendingCount, 2);
+  assert.equal(blocked.blockedItem?.kind, 'update_log');
+  assert.equal(blocked.blockedItem?.state, 'error');
+  assert.equal(blocked.blockedItem?.error?.status, 404);
+  assert.equal(blocked.blockedItem?.error?.code, 'log_deleted');
+  assert.equal((await apiJson('GET', `/books/${otherBook.id}`)).json.quotes.length, 1);
+  assert.equal((await apiJson('GET', `/books/${liveBook.id}`)).json.quotes.length, 0);
+
+  // Após descarte explícito da edição do log apagado, o trecho do mesmo livro drena normalmente.
+  await engine.discardItem(blocked.blockedItem.seq);
+  assert.equal(engine.getState().pendingCount, 0);
+  assert.equal((await apiJson('GET', `/books/${liveBook.id}`)).json.quotes.length, 1);
+});
+
+test('sem mudança real patchConfirmed preserva fromCache=true e applyUpdateLogToDiary poda anos vazios', () => {
+  const bookInCol = { id: 'b-col', title: 'Na Coleção', status: 'want', pages: 100 };
+  const otherBook = { id: 'b-outro', title: 'Fora', status: 'want', pages: 120 };
+  const staleCollections = [{ id: 1, title: 'Série', books: [bookInCol], total: 1, read: 0, reading: 0, want: 1, owned: 0 }];
+  const freshCollections = [{ id: 1, title: 'Série Atualizada', books: [bookInCol], total: 1, read: 0, reading: 0, want: 1, owned: 0 }];
+  const staleDiary = { years: [2026], entries: [{ id: 10, finished_on: '2026-02-01', book: bookInCol }] };
+  const freshDiary = { years: [2026], entries: [{ id: 10, finished_on: '2026-02-01', book: bookInCol }, { id: 11, finished_on: '2026-03-01', book: otherBook }] };
+
+  const memory = createMemoryCache();
+  memory.receive('/collections', staleCollections, { fromCache: true });
+  memory.receive('/diary', staleDiary, { fromCache: true });
+  memory.receive('/diary?year=2026', staleDiary, { fromCache: true });
+
+  // Operação em livro fora da coleção e exclusão de log ausente do diário não devem promover entradas velhas.
+  const opShelfOther = { kind: 'shelf', op_id: 'op-other', book_id: otherBook.id, payload: { status: 'reading' } };
+  assert.equal(memory.patchConfirmed(opShelfOther, { ...otherBook, status: 'reading' }), false);
+
+  const opDelMissing = { kind: 'delete_log', op_id: 'op-del-999', book_id: otherBook.id, target_id: 999, meta: { finished_on: '2024-01-01', remaining_logs: 0 } };
+  assert.equal(memory.patchConfirmed(opDelMissing, { ok: true, id: 999, has_log: false }), false);
+
+  // Como fromCache continuou true, uma resposta mais recente vinda do cache do SW ainda substitui a cópia antiga.
+  assert.equal(memory.receive('/collections', freshCollections, { fromCache: true }), freshCollections);
+  assert.equal(memory.receive('/diary', freshDiary, { fromCache: true }), freshDiary);
+  assert.equal(memory.receive('/diary?year=2026', freshDiary, { fromCache: true }), freshDiary);
+
+  // applyUpdateLogToDiary: mover o único registro de 2025 para 2026 poda 2025 em /diary e /diary?year=2025, mas não em /diary?year=2026.
+  const entry2026 = { id: 1, finished_on: '2026-01-10', book: bookInCol };
+  const entry2025 = { id: 2, finished_on: '2025-05-15', book: otherBook };
+  const moveOp = {
+    kind: 'update_log',
+    op_id: 'op-move-2025',
+    book_id: otherBook.id,
+    target_id: 2,
+    book_snapshot: otherBook,
+    payload: { finished_on: '2026-04-01', rating: 8 },
+    meta: { prev_finished_on: '2025-05-15', prev_rating: 8 },
+  };
+  const allDiary = { years: [2026, 2025], entries: [entry2026, entry2025] };
+  const movedAll = applyPendingToPath('/diary', allDiary, [moveOp]);
+  assert.deepEqual(movedAll.years, [2026]);
+  assert.equal(movedAll.entries.length, 2);
+
+  const only2025 = { years: [2026, 2025], entries: [entry2025] };
+  const moved2025 = applyPendingToPath('/diary?year=2025', only2025, [moveOp]);
+  assert.deepEqual(moved2025.years, [2026]);
+  assert.deepEqual(moved2025.entries, []);
+
+  const only2026 = { years: [2026, 2025], entries: [entry2026] };
+  const moved2026 = applyPendingToPath('/diary?year=2026', only2026, [moveOp]);
+  assert.deepEqual(moved2026.years, [2026, 2025]);
+  assert.equal(moved2026.entries.length, 2);
+
+  // Limpar a data (finished_on: null) do último registro de 2025 também poda 2025.
+  const clearOp = {
+    kind: 'update_log',
+    op_id: 'op-clear-2025',
+    book_id: otherBook.id,
+    target_id: 2,
+    book_snapshot: otherBook,
+    payload: { finished_on: null, rating: 8 },
+    meta: { prev_finished_on: '2025-05-15', prev_rating: 8 },
+  };
+  assert.deepEqual(applyPendingToPath('/diary', allDiary, [clearOp]).years, [2026]);
+  assert.deepEqual(applyPendingToPath('/diary?year=2025', only2025, [clearOp]).years, [2026]);
+  // No-op em visão filtrada de outro ano mantém a mesma referência.
+  const only2024 = { years: [2026, 2025, 2024], entries: [] };
+  assert.strictEqual(applyPendingToPath('/diary?year=2024', only2024, [moveOp]), only2024);
+});

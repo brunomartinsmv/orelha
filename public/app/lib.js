@@ -551,7 +551,7 @@ export function queueUpdateLog(book, log, payload, { isLatestRated, wasLatestRat
   });
 }
 
-export function queueDeleteLog(book, log, { remainingLogs = null } = {}) {
+export function queueDeleteLog(book, log, { remainingLogs = null, fallbackRating, otherLastFinished } = {}) {
   backoffStep = 0;
   return safeEnqueue({
     kind: 'delete_log',
@@ -561,6 +561,8 @@ export function queueDeleteLog(book, log, { remainingLogs = null } = {}) {
       finished_on: log.finished_on ?? null,
       rating: log.rating ?? null,
       remaining_logs: remainingLogs,
+      ...(fallbackRating !== undefined ? { fallback_rating: fallbackRating } : {}),
+      ...(otherLastFinished !== undefined ? { other_last_finished: otherLastFinished } : {}),
     },
     expected: null,
     waitMs: fastWait(),
