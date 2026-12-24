@@ -40,7 +40,9 @@ export function transaction(fn) {
 const currentVersion = db.prepare('PRAGMA user_version').get().user_version;
 
 if (currentVersion < SCHEMA_VERSION) {
-  db.exec(`
+  transaction(() => {
+    if (db.prepare('PRAGMA user_version').get().user_version >= SCHEMA_VERSION) return;
+    db.exec(`
 -- Metadados de livro. Resultados de busca também ficam aqui, como cache:
 -- um livro só "é seu" quando tem linha em shelf ou logs.
 CREATE TABLE IF NOT EXISTS books (
@@ -273,6 +275,7 @@ CREATE INDEX IF NOT EXISTS sync_ops_created ON sync_ops(created_at);
 
   migrateEmCasaOwnership();
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  });
 }
 
 export function getSetting(key, fallback = null) {

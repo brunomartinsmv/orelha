@@ -12,7 +12,7 @@ process.env.ORELHA_NO_QUOTES = '1';
 
 const { createApp } = await import('../server/app.js');
 const { db } = await import('../server/db.js');
-const { parseCsv, normalizeDate, enrichImported } = await import('../server/importers.js');
+const { parseCsv, normalizeDate, safeTimestamp, enrichImported } = await import('../server/importers.js');
 const { upsertFromOl } = await import('../server/library.js');
 
 const MAC = '100.64.0.10';
@@ -403,6 +403,73 @@ test('releitura iniciada no mesmo dia exibe progresso posterior à conclusão se
   assert.equal((await call('POST', '/import', JSON.stringify(tampered))).status, 200);
   assert.equal(db.prepare('SELECT created_at FROM progress WHERE book_id = ? AND page = 77').get(book.id).created_at, null);
   assert.deepEqual((await call('GET', path)).json.progress.map((e) => e.page), [32, 12]);
+});
+
+test('cronômetro encerrado após concluir no mesmo dia grava created_at NULL e não vaza para releitura', async () => {
+  const book = await newBook('Cronômetro Tardio Releitura', { pages: 200 });
+  const path = `/books/${book.id}`;
+  const d0 = dayAgo(1);
+
+  await call('POST', `${path}/progress`, { page: 150, on_day: d0 });
+  const finished = (await call('POST', `${path}/logs`, { finished_on: d0, rating: 9 })).json;
+  db.prepare('UPDATE progress SET created_at = ? WHERE book_id = ? AND page = 150').run('2026-01-01 10:00:00', book.id);
+  db.prepare('UPDATE logs SET created_at = ? WHERE id = ?').run('2026-01-01 10:05:00', finished.id);
+
+  // Encerra o cronômetro depois de o livro já estar em status 'read' (fluxo do TimerControl).
+  const lateTimer = await call('POST', `${path}/progress`, {
+    page: 200,
+    on_day: d0,
+    start_page: 150,
+    duration_seconds: 1800,
+  });
+  assert.equal(lateTimer.status, 200);
+  assert.equal(lateTimer.json.status, 'read');
+  assert.equal(lateTimer.json.progress_entry, null);
+  const timerRow = db.prepare('SELECT created_at, duration_seconds FROM progress WHERE book_id = ? AND page = 200').get(book.id);
+  assert.equal(timerRow.created_at, null);
+  assert.equal(timerRow.duration_seconds, 1800);
+
+  // Inicia releitura no mesmo dia: o histórico deve começar vazio, sem vazar a sessão tardia.
+  await call('PUT', `${path}/shelf`, { status: 'reading', on_day: d0 });
+  assert.deepEqual((await call('GET', path)).json.progress, []);
+
+  // Novo progresso real na releitura aparece normalmente sem trazer a sessão tardia junto.
+  const rereadStep = await call('POST', `${path}/progress`, { page: 12, on_day: d0 });
+  assert.equal(rereadStep.status, 200);
+  assert.equal(rereadStep.json.progress_entry.page, 12);
+  assert.deepEqual((await call('GET', path)).json.progress.map((e) => e.page), [12]);
+});
+
+test('safeTimestamp normaliza ISO com T/Z para formato SQLite com espaço e rejeita datas inválidas', async () => {
+  assert.equal(safeTimestamp('2026-01-01 10:05:00'), '2026-01-01 10:05:00');
+  assert.equal(safeTimestamp('2026-01-01T10:00:00Z'), '2026-01-01 10:00:00');
+  assert.equal(safeTimestamp('2026-01-01T10:00:00.999Z'), '2026-01-01 10:00:00');
+  assert.equal(safeTimestamp(' 2026-01-01T10:00:00 '), '2026-01-01 10:00:00');
+  assert.equal(safeTimestamp('2026-02-30T10:00:00Z'), null);
+  assert.equal(safeTimestamp('2026-01-01T25:00:00Z'), null);
+  assert.equal(safeTimestamp('invalido'), null);
+  assert.equal(safeTimestamp(null), null);
+
+  // Progresso importado com ISO T/Z anterior à conclusão (com espaço) não vaza na comparação lexicográfica.
+  const book = await newBook('Import ISO Timestamp', { pages: 200 });
+  const d0 = dayAgo(1);
+  const backup = {
+    app: 'orelha',
+    books: [book],
+    shelf: [{ book_id: book.id, status: 'reading', current_page: 15, started_on: d0 }],
+    logs: [{ book_id: book.id, finished_on: d0, rating: 8, created_at: '2026-01-01 10:05:00' }],
+    progress: [
+      { book_id: book.id, page: 180, on_day: d0, created_at: '2026-01-01T10:00:00.500Z' },
+      { book_id: book.id, page: 15, on_day: d0, created_at: '2026-01-01T10:10:00Z' },
+    ],
+  };
+  assert.equal((await call('POST', '/import', JSON.stringify(backup))).status, 200);
+  const stored = db.prepare('SELECT page, created_at FROM progress WHERE book_id = ? ORDER BY page').all(book.id);
+  assert.deepEqual(stored.map((r) => [r.page, r.created_at]), [
+    [15, '2026-01-01 10:10:00'],
+    [180, '2026-01-01 10:00:00'],
+  ]);
+  assert.deepEqual((await call('GET', `/books/${book.id}`)).json.progress.map((e) => e.page), [15]);
 });
 
 test('reiniciar a leitura depois de marcar Lido pela API cria nova data de início', async () => {
@@ -1994,6 +2061,41 @@ test('migração v3 adiciona progress.created_at em banco da 1.4.0 e banco antig
     runMigrationCheck(dirOld, [{ page: 25, created_at: null }]);
   } finally {
     rmSync(dirOld, { recursive: true, force: true });
+  }
+
+  // 3) Dois processos abrindo o banco v2 juntos não falham com duplicate column name.
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const execFileAsync = promisify(execFile);
+  const dirRace = mkdtempSync(join(tmpdir(), 'orelha-mig-race-'));
+  try {
+    const dbRace = new DatabaseSync(join(dirRace, 'orelha.sqlite'));
+    dbRace.exec(`
+      CREATE TABLE books (id TEXT PRIMARY KEY, ol_key TEXT UNIQUE, title TEXT NOT NULL, title_is_pt INTEGER NOT NULL DEFAULT 0,
+        original_title TEXT, subtitle TEXT, authors TEXT NOT NULL DEFAULT '[]', year INTEGER, pages INTEGER, isbn TEXT, cover_id INTEGER,
+        cover_isbn TEXT, cover_file TEXT, color TEXT, description TEXT, subjects TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT 'openlibrary', user_edited INTEGER NOT NULL DEFAULT 0, details_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE progress (id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        page INTEGER NOT NULL, on_day TEXT NOT NULL, start_page INTEGER, duration_seconds INTEGER, demo INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO books (id, title) VALUES ('b1', 'Corrida v2');
+      INSERT INTO progress (book_id, page, on_day) VALUES ('b1', 10, '2026-05-01');
+      PRAGMA user_version = 2;
+    `);
+    dbRace.close();
+
+    const openOnce = () => execFileAsync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      const { db } = await import('./server/db.js');
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+      db.close();
+    `], {
+      cwd: join(import.meta.dirname, '..'),
+      env: { ...process.env, ORELHA_DATA_DIR: dirRace, ORELHA_NO_ENRICH: '1', ORELHA_NO_QUOTES: '1' },
+    });
+    await Promise.all([openOnce(), openOnce()]);
+  } finally {
+    rmSync(dirRace, { recursive: true, force: true });
   }
 });
 

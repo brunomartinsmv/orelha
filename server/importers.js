@@ -93,12 +93,16 @@ export function normalizeDate(v) {
   return null;
 }
 
-function safeTimestamp(v) {
+export function safeTimestamp(v) {
   if (typeof v !== 'string') return null;
   const s = v.trim();
-  if (!/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?Z?$/.test(s)) return null;
-  if (Number.isNaN(Date.parse(s.replace(' ', 'T')))) return null;
-  return s;
+  const match = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z?$/);
+  if (!match) return null;
+  const [, y, m, d, hh, mm, ss] = match;
+  const parsed = Date.parse(`${y}-${m}-${d}T${hh}:${mm}:${ss}Z`);
+  if (Number.isNaN(parsed)) return null;
+  if (new Date(parsed).toISOString().slice(0, 19) !== `${y}-${m}-${d}T${hh}:${mm}:${ss}`) return null;
+  return `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
 }
 
 const DATE_TOKEN_RE = /(\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})/g;

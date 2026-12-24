@@ -241,16 +241,17 @@ export function addProgress(bookId, body) {
     ensureShelf(bookId);
     const prev = db.prepare('SELECT status FROM shelf WHERE book_id = ?').get(bookId);
     preserveLegacyDrop(bookId, prev?.status);
+    const lateTimerOnRead = seconds !== null && prev?.status === 'read';
     // Encerrar o cronômetro depois de já ter registrado a leitura não reabre o livro.
-    if (seconds === null || prev?.status !== 'read') {
+    if (!lateTimerOnRead) {
       db.prepare(`UPDATE shelf SET status = 'reading', current_page = ?,
         started_on = COALESCE(CASE WHEN status IS NOT 'read' THEN started_on END, ?), updated_at = datetime('now') WHERE book_id = ?`)
         .run(page, day, bookId);
     }
     const { lastInsertRowid: id } = db.prepare(
       `INSERT INTO progress (book_id, page, on_day, start_page, duration_seconds, created_at)
-       VALUES (?, ?, ?, ?, ?, datetime('now'))`,
-    ).run(bookId, page, day, startPage, seconds);
+       VALUES (?, ?, ?, ?, ?, CASE WHEN ? THEN NULL ELSE datetime('now') END)`,
+    ).run(bookId, page, day, startPage, seconds, lateTimerOnRead ? 1 : 0);
     const inserted = db.prepare('SELECT created_at FROM progress WHERE id = ?').get(id);
     const result = presentBook(getBookRow(bookId));
     const bounds = progressBounds(result);
