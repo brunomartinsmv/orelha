@@ -763,7 +763,11 @@ export function applyPendingToPath(path, data, items) {
       if ((op.kind === 'progress' || op.kind === 'shelf') && next.book) {
         const book = applyBookOp(next.book, op);
         const day = op.payload.on_day;
-        const entry = op.kind === 'progress' && day && day >= (book.started_on || '') && day > (book.last_finished || '') ? {
+        const start = book.started_on || '';
+        const lastFinished = book.last_finished || '';
+        const inCurrentReading = book.status === 'reading' && day && day >= start
+          && (day > lastFinished || (day === lastFinished && start === lastFinished));
+        const entry = op.kind === 'progress' && inCurrentReading ? {
           id: `pending:${op.op_id}`, op_id: op.op_id, page: op.payload.page, on_day: day, duration_seconds: op.payload.duration_seconds ?? null, pending: true,
         } : null;
         next = patchBookPage(next, book, entry);

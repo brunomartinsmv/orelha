@@ -247,11 +247,17 @@ export function addProgress(bookId, body) {
         started_on = COALESCE(CASE WHEN status IS NOT 'read' THEN started_on END, ?), updated_at = datetime('now') WHERE book_id = ?`)
         .run(page, day, bookId);
     }
-    const { lastInsertRowid: id } = db.prepare('INSERT INTO progress (book_id, page, on_day, start_page, duration_seconds) VALUES (?, ?, ?, ?, ?)')
-      .run(bookId, page, day, startPage, seconds);
+    const { lastInsertRowid: id } = db.prepare(
+      `INSERT INTO progress (book_id, page, on_day, start_page, duration_seconds, created_at)
+       VALUES (?, ?, ?, ?, ?, datetime('now'))`,
+    ).run(bookId, page, day, startPage, seconds);
+    const inserted = db.prepare('SELECT created_at FROM progress WHERE id = ?').get(id);
     const result = presentBook(getBookRow(bookId));
-    const { start, after } = progressBounds(result);
-    result.progress_entry = day >= start && day > after ? { id, page, on_day: day, duration_seconds: seconds } : null;
+    const bounds = progressBounds(result);
+    result.progress_entry = result.status === 'reading'
+      && isProgressInBounds({ on_day: day, created_at: inserted.created_at }, bounds)
+      ? { id, page, on_day: day, duration_seconds: seconds }
+      : null;
     saveSyncOp(opId, 'progress', bookId, result);
     return result;
   });
@@ -260,16 +266,36 @@ export function addProgress(bookId, body) {
 function progressBounds(book) {
   const start = book.started_on || '';
   let after = book.last_finished || '';
-  // Um registro de conclusão sem data também torna ambíguo o dia em que foi salvo.
-  if (start > after && db.prepare(`SELECT 1 FROM logs WHERE book_id = ? AND finished_on IS NULL
-      AND date(created_at, 'localtime') = ? LIMIT 1`).get(book.id, start)) after = start;
-  return { start, after };
+  let afterCreatedAt = null;
+  if (start && start === after) {
+    afterCreatedAt = db.prepare(`SELECT MAX(created_at) AS cutoff FROM logs
+      WHERE book_id = ? AND (finished_on = ? OR (finished_on IS NULL AND date(created_at, 'localtime') = ?))`)
+      .get(book.id, start, start)?.cutoff ?? null;
+  } else if (start > after) {
+    // Um registro de conclusão sem data também torna ambíguo o dia em que foi salvo.
+    const undated = db.prepare(`SELECT MAX(created_at) AS cutoff FROM logs
+      WHERE book_id = ? AND finished_on IS NULL AND date(created_at, 'localtime') = ?`)
+      .get(book.id, start)?.cutoff ?? null;
+    if (undated) {
+      after = start;
+      afterCreatedAt = undated;
+    }
+  }
+  return { start, after, afterCreatedAt };
 }
 
-function currentProgress(bookId, { start, after }) {
+function isProgressInBounds(point, { start, after, afterCreatedAt }) {
+  if (!point.on_day || point.on_day < start) return false;
+  if (point.on_day > after) return true;
+  // Em empate de segundo (resolução de datetime('now')) ou linha antiga (NULL), fica de fora para não vazar a leitura anterior.
+  return point.on_day === after && !!afterCreatedAt && !!point.created_at && point.created_at > afterCreatedAt;
+}
+
+function currentProgress(bookId, { start, after, afterCreatedAt }) {
   return db.prepare(`SELECT id, page, on_day, duration_seconds FROM progress
-    WHERE book_id = ? AND on_day >= ? AND on_day > ?
-    ORDER BY on_day DESC, id DESC`).all(bookId, start, after);
+    WHERE book_id = ? AND on_day >= ?
+      AND (on_day > ? OR (on_day = ? AND ? IS NOT NULL AND created_at > ?))
+    ORDER BY on_day DESC, id DESC`).all(bookId, start, after, after, afterCreatedAt, afterCreatedAt);
 }
 
 const DAY_MS = 86_400_000;
@@ -353,10 +379,11 @@ export async function home() {
 
   const readingIds = readingRows.map((r) => r.id);
   const progressByBook = new Map();
-  const undatedLogDaysByBook = new Map();
+  const anyLogCutoffByBookDay = new Map();
+  const undatedLogCutoffByBookDay = new Map();
   if (readingIds.length) {
     const placeholders = readingIds.map(() => '?').join(',');
-    const progRows = db.prepare(`SELECT id, book_id, page, on_day FROM progress
+    const progRows = db.prepare(`SELECT id, book_id, page, on_day, created_at FROM progress
       WHERE book_id IN (${placeholders})
       ORDER BY on_day DESC, id DESC`).all(...readingIds);
     for (const p of progRows) {
@@ -364,20 +391,37 @@ export async function home() {
       if (!arr) { arr = []; progressByBook.set(p.book_id, arr); }
       arr.push(p);
     }
-    const undatedRows = db.prepare(`SELECT DISTINCT book_id, date(created_at, 'localtime') AS day
-      FROM logs WHERE book_id IN (${placeholders}) AND finished_on IS NULL`).all(...readingIds);
-    for (const u of undatedRows) {
-      let set = undatedLogDaysByBook.get(u.book_id);
-      if (!set) { set = new Set(); undatedLogDaysByBook.set(u.book_id, set); }
-      set.add(u.day);
+    const logCutoffs = db.prepare(`SELECT book_id,
+        CASE WHEN finished_on IS NOT NULL THEN finished_on ELSE date(created_at, 'localtime') END AS day,
+        finished_on IS NULL AS undated,
+        MAX(created_at) AS max_created_at
+      FROM logs
+      WHERE book_id IN (${placeholders})
+      GROUP BY book_id, day, undated`).all(...readingIds);
+    for (const row of logCutoffs) {
+      if (!row.day || !row.max_created_at) continue;
+      const key = `${row.book_id}:${row.day}`;
+      const prev = anyLogCutoffByBookDay.get(key);
+      if (!prev || row.max_created_at > prev) anyLogCutoffByBookDay.set(key, row.max_created_at);
+      if (row.undated) undatedLogCutoffByBookDay.set(key, row.max_created_at);
     }
   }
 
   const reading = readingRows.map((row) => {
     const start = row.started_on || '';
     let after = row.last_finished || '';
-    if (start > after && undatedLogDaysByBook.get(row.id)?.has(start)) after = start;
-    const progress = (progressByBook.get(row.id) || []).filter((p) => p.on_day >= start && p.on_day > after);
+    let afterCreatedAt = null;
+    if (start && start === after) {
+      afterCreatedAt = anyLogCutoffByBookDay.get(`${row.id}:${start}`) ?? null;
+    } else if (start > after) {
+      const undated = undatedLogCutoffByBookDay.get(`${row.id}:${start}`) ?? null;
+      if (undated) {
+        after = start;
+        afterCreatedAt = undated;
+      }
+    }
+    const bounds = { start, after, afterCreatedAt };
+    const progress = (progressByBook.get(row.id) || []).filter((p) => isProgressInBounds(p, bounds));
     return { ...presentBook(row), reading_estimate: readingEstimate(row, progress, day, after) };
   });
 

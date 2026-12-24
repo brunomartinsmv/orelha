@@ -544,12 +544,15 @@ test('a fila invalida previsões antigas e marca o calendário só após a confi
   assert.deepEqual(applyPendingToPath(bookPath, { book, progress }, [shelf]).progress, []);
 
   const reread = { ...book, started_on: '2026-11-23', last_finished: '2026-11-23' };
-  for (const on_day of ['2026-11-22', '2026-11-23']) {
-    const ambiguous = { ...operation, payload: { page: 70, on_day } };
-    const pendingReread = applyPendingToPath(bookPath, { book: reread, progress: [] }, [ambiguous]);
-    assert.equal(pendingReread.book.current_page, 70);
-    assert.deepEqual(pendingReread.progress, []);
-  }
+  const beforeStart = applyPendingToPath(bookPath, { book: reread, progress: [] }, [{ ...operation, payload: { page: 70, on_day: '2026-11-22' } }]);
+  assert.equal(beforeStart.book.current_page, 70);
+  assert.deepEqual(beforeStart.progress, []);
+  const sameDayReread = applyPendingToPath(bookPath, { book: reread, progress: [] }, [{ ...operation, payload: { page: 70, on_day: '2026-11-23' } }]);
+  assert.equal(sameDayReread.book.current_page, 70);
+  assert.deepEqual(sameDayReread.progress.map(({ page, pending }) => [page, !!pending]), [[70, true]]);
+  const startedBeforeFinish = { ...book, started_on: '2026-11-20', last_finished: '2026-11-23' };
+  const ambiguous = applyPendingToPath(bookPath, { book: startedBeforeFinish, progress: [] }, [{ ...operation, payload: { page: 70, on_day: '2026-11-23' } }]);
+  assert.deepEqual(ambiguous.progress, []);
 });
 
 // `staleReads` simula abas em processos diferentes: as primeiras leituras ainda não veem a escrita da outra.
@@ -1162,4 +1165,53 @@ test('conflito 409 em um livro isola apenas aquela entidade e drena outro livro 
   assert.equal(state.blockedItem?.book_id, bookA.id);
   assert.equal((await apiJson('GET', `/books/${bookA.id}`)).json.book.current_page, 60);
   assert.equal((await apiJson('GET', `/books/${bookB.id}`)).json.book.current_page, 45);
+});
+
+test('projeção offline exibe progresso pendente em releitura iniciada no mesmo dia da conclusão', () => {
+  const day = '2026-12-20';
+  const bookRead = {
+    id: 'b-same-day',
+    title: 'Releitura Offline',
+    status: 'read',
+    current_page: null,
+    started_on: null,
+    last_finished: day,
+    pages: 200,
+  };
+  const basePage = { book: bookRead, progress: [], logs: [{ id: 1, finished_on: day }], quotes: [] };
+
+  // 1) Volta para Lendo e registra página 12 no mesmo dia offline.
+  const ops = [
+    { kind: 'shelf', op_id: 'op-reread', book_id: bookRead.id, payload: { status: 'reading', on_day: day } },
+    { kind: 'progress', op_id: 'op-p12', book_id: bookRead.id, payload: { page: 12, on_day: day } },
+  ];
+  const projected = applyPendingToPath(`/books/${bookRead.id}`, basePage, ops);
+  assert.equal(projected.book.status, 'reading');
+  assert.equal(projected.book.started_on, day);
+  assert.equal(projected.book.current_page, 12);
+  assert.equal(projected.progress.length, 1);
+  assert.equal(projected.progress[0].id, 'pending:op-p12');
+  assert.equal(projected.progress[0].page, 12);
+
+  // 2) Já em releitura iniciada no mesmo dia: nova página 25 também aparece.
+  const rereadingPage = {
+    book: { ...bookRead, status: 'reading', started_on: day, current_page: 12 },
+    progress: [{ id: 10, page: 12, on_day: day }],
+    logs: [{ id: 1, finished_on: day }],
+    quotes: [],
+  };
+  const nextOp = { kind: 'progress', op_id: 'op-p25', book_id: bookRead.id, payload: { page: 25, on_day: day } };
+  const projected2 = applyPendingToPath(`/books/${bookRead.id}`, rereadingPage, [nextOp]);
+  assert.deepEqual(projected2.progress.map((p) => p.page), [25, 12]);
+
+  // 3) Encerrar cronômetro de livro já lido não adiciona linha pendente no histórico.
+  const timerOnRead = {
+    kind: 'progress',
+    op_id: 'op-timer-read',
+    book_id: bookRead.id,
+    payload: { page: 200, on_day: '2026-12-21', start_page: 180, duration_seconds: 600 },
+  };
+  const projectedRead = applyPendingToPath(`/books/${bookRead.id}`, basePage, [timerOnRead]);
+  assert.equal(projectedRead.book.status, 'read');
+  assert.deepEqual(projectedRead.progress, []);
 });

@@ -255,16 +255,19 @@ test('ritmo aceita uma referência mais antiga quando só há um dia anotado na 
   assert.deepEqual((await call('GET', startedPath)).json.book.reading_estimate, { pages_per_day: 5, days_left: 20 });
 });
 
-test('histórico e previsão da releitura descartam o dia da conclusão anterior', async () => {
+test('histórico e previsão da releitura descartam o dia da conclusão anterior em linhas antigas ou empatadas', async () => {
   const book = await newBook('Releitura no mesmo dia', { pages: 200 });
   const path = `/books/${book.id}`;
   const detail = async () => (await call('GET', path)).json;
   await call('POST', `${path}/progress`, { page: 150, on_day: dayAgo(8) });
   await call('POST', `${path}/progress`, { page: 180, on_day: dayAgo(5) });
-  await call('POST', `${path}/logs`, { finished_on: dayAgo(5) });
+  const finished = await call('POST', `${path}/logs`, { finished_on: dayAgo(5) });
   assert.deepEqual((await detail()).progress, []);
 
   await call('POST', `${path}/progress`, { page: 20, on_day: dayAgo(5) });
+  // Linhas sem horário (migradas) ou no mesmo segundo da conclusão seguem a regra conservadora.
+  db.prepare('UPDATE progress SET created_at = NULL WHERE book_id = ? AND page = 180').run(book.id);
+  db.prepare('UPDATE progress SET created_at = ? WHERE book_id = ? AND page = 20').run(finished.json.created_at, book.id);
   await call('POST', `${path}/progress`, { page: 40, on_day: dayAgo(4) });
   const reread = await detail();
   assert.deepEqual(reread.progress.map((entry) => entry.page), [40]);
@@ -281,14 +284,102 @@ test('um novo início após concluir filtra anotações antigas mesmo sem data d
   const path = `/books/${book.id}`;
   await call('POST', `${path}/progress`, { page: 150, on_day: dayAgo(6) });
   await call('POST', `${path}/progress`, { page: 180, on_day: dayAgo(0) });
-  await call('POST', `${path}/logs`, { rating: 8 });
+  const log = await call('POST', `${path}/logs`, { rating: 8 });
   const ambiguous = await call('POST', `${path}/progress`, { page: 10, on_day: dayAgo(0) });
-  assert.equal(ambiguous.json.progress_entry, null);
+  // Força empate exato de segundo no mesmo dia para testar o corte sem depender da borda do relógio.
+  db.prepare('UPDATE progress SET created_at = ? WHERE book_id = ? AND page = 10').run(log.json.created_at, book.id);
+  assert.equal(ambiguous.json.status, 'reading');
   const recorded = await call('POST', `${path}/progress`, { page: 30, on_day: dayAgo(-1) });
   const detail = (await call('GET', path)).json;
   assert.deepEqual(detail.progress, [recorded.json.progress_entry]);
   assert.equal(detail.progress[0].page, 30);
   assert.equal(detail.book.reading_estimate, null);
+});
+
+test('releitura iniciada no mesmo dia exibe progresso posterior à conclusão sem vazar leitura anterior', async () => {
+  const book = await newBook('Releitura Mesmo Dia Com Horário', { pages: 200 });
+  const path = `/books/${book.id}`;
+  const d0 = dayAgo(2);
+  const d1 = dayAgo(1);
+
+  await call('POST', `${path}/progress`, { page: 180, on_day: d0 });
+  const log = (await call('POST', `${path}/logs`, { finished_on: d0, rating: 8 })).json;
+  // Ajusta timestamps determinísticos: leitura anterior às 10:00, conclusão às 10:05.
+  db.prepare('UPDATE progress SET created_at = ? WHERE book_id = ? AND page = 180').run('2026-01-01 10:00:00', book.id);
+  db.prepare('UPDATE logs SET created_at = ? WHERE id = ?').run('2026-01-01 10:05:00', log.id);
+
+  // Volta para Lendo e registra página 12 no mesmo dia (created_at atual > 2026-01-01 10:05:00).
+  await call('PUT', `${path}/shelf`, { status: 'reading', on_day: d0 });
+  const firstReread = await call('POST', `${path}/progress`, { page: 12, on_day: d0 });
+  assert.equal(firstReread.status, 200);
+  assert.ok(firstReread.json.progress_entry, 'progress_entry deve existir na releitura no mesmo dia');
+  assert.equal(firstReread.json.progress_entry.page, 12);
+
+  // Empate no mesmo segundo da conclusão é descartado (regra conservadora para não vazar leitura anterior).
+  db.prepare(`INSERT INTO progress (book_id, page, on_day, created_at) VALUES (?, 99, ?, ?)`).run(book.id, d0, '2026-01-01 10:05:00');
+  // Linha legada (NULL) no mesmo dia também continua descartada.
+  db.prepare(`INSERT INTO progress (book_id, page, on_day, created_at) VALUES (?, 88, ?, NULL)`).run(book.id, d0);
+
+  const detail1 = (await call('GET', path)).json;
+  assert.deepEqual(detail1.progress.map((e) => e.page), [12]);
+  assert.equal(detail1.book.current_page, 12);
+
+  // No dia seguinte, página 32: home() e bookPage() usam pág. 12 como base (20 pág./dia), sem vazar pág. 180/99/88.
+  await call('POST', `${path}/progress`, { page: 32, on_day: d1 });
+  const detail2 = (await call('GET', path)).json;
+  assert.deepEqual(detail2.progress.map((e) => e.page), [32, 12]);
+  const homeBook = (await call('GET', '/home')).json.reading.find((b) => b.id === book.id);
+  assert.deepEqual(homeBook.reading_estimate, detail2.book.reading_estimate);
+  assert.equal(detail2.book.reading_estimate.pages_per_day, 20);
+
+  // Conclusão sem data no mesmo dia também libera progresso criado depois do log.
+  const undatedBook = await newBook('Releitura Sem Data Mesmo Dia', { pages: 120 });
+  const uPath = `/books/${undatedBook.id}`;
+  const logDay = db.prepare(`SELECT date(datetime('now', '-20 seconds'), 'localtime') AS d`).get().d;
+  await call('POST', `${uPath}/progress`, { page: 100, on_day: logDay });
+  const uLog = (await call('POST', `${uPath}/logs`, { rating: 9 })).json;
+  db.prepare(`UPDATE logs SET created_at = datetime('now', '-20 seconds') WHERE id = ?`).run(uLog.id);
+  db.prepare(`UPDATE progress SET created_at = datetime('now', '-40 seconds') WHERE book_id = ? AND page = 100`).run(undatedBook.id);
+  const uReread = await call('POST', `${uPath}/progress`, { page: 15, on_day: logDay });
+  assert.ok(uReread.json.progress_entry);
+  assert.equal(uReread.json.progress_entry.page, 15);
+  assert.deepEqual((await call('GET', uPath)).json.progress.map((e) => e.page), [15]);
+
+  // Backup JSON exporta e restaura progress.created_at mantendo a releitura no mesmo dia e idempotência.
+  const backup = (await call('GET', '/export.json')).json;
+  const exportedRows = backup.progress.filter((p) => p.book_id === book.id);
+  assert.ok(exportedRows.some((p) => p.page === 12 && typeof p.created_at === 'string'));
+  assert.ok(exportedRows.some((p) => p.page === 88 && p.created_at === null));
+
+  // Reimportação no mesmo banco não duplica nada.
+  const beforeCount = db.prepare('SELECT COUNT(*) AS n FROM progress WHERE book_id = ?').get(book.id).n;
+  const secondImport = await call('POST', '/import', JSON.stringify(backup));
+  assert.equal(secondImport.status, 200);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM progress WHERE book_id = ?').get(book.id).n, beforeCount);
+
+  // Restauração após apagar o livro preserva created_at válido, rejeita inválido como NULL e mantém histórico da releitura.
+  db.prepare('DELETE FROM books WHERE id = ?').run(book.id);
+  const tampered = {
+    ...backup,
+    books: backup.books.filter((b) => b.id === book.id),
+    shelf: backup.shelf.filter((s) => s.book_id === book.id),
+    logs: backup.logs.filter((l) => l.book_id === book.id),
+    progress: [
+      ...exportedRows,
+      { book_id: book.id, page: 77, on_day: d0, created_at: 'data-invalida', demo: 0 },
+    ],
+    quotes: [],
+    lists: [],
+    list_items: [],
+    collections: [],
+    collection_items: [],
+    favorites: [],
+    drops: [],
+    loans: [],
+  };
+  assert.equal((await call('POST', '/import', JSON.stringify(tampered))).status, 200);
+  assert.equal(db.prepare('SELECT created_at FROM progress WHERE book_id = ? AND page = 77').get(book.id).created_at, null);
+  assert.deepEqual((await call('GET', path)).json.progress.map((e) => e.page), [32, 12]);
 });
 
 test('reiniciar a leitura depois de marcar Lido pela API cria nova data de início', async () => {
@@ -1772,6 +1863,114 @@ test('migração automática cria tabela loans em banco existente sem perder dad
     });
   } finally {
     rmSync(legacyDir, { recursive: true, force: true });
+  }
+});
+
+test('migração v3 adiciona progress.created_at em banco da 1.4.0 e banco antigo, é idempotente e mantém compatibilidade com 1.4.0', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { DatabaseSync } = await import('node:sqlite');
+
+  const runMigrationCheck = (dir, expectedPages) => {
+    const script = `
+      import assert from 'node:assert/strict';
+      const { db } = await import('./server/db.js');
+      const { addProgress, bookPage } = await import('./server/library.js');
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+      const cols = db.prepare('PRAGMA table_info(progress)').all();
+      const createdCol = cols.find((c) => c.name === 'created_at');
+      assert.ok(createdCol && createdCol.notnull === 0, 'created_at deve existir e aceitar NULL');
+      const existing = db.prepare('SELECT page, created_at FROM progress WHERE book_id = ? ORDER BY id').all('b1');
+      assert.deepEqual(existing.map((r) => ({ page: r.page, created_at: r.created_at })), ${JSON.stringify(expectedPages)});
+
+      // Simula código da versão anterior (1.4.0) gravando e lendo sem conhecer created_at.
+      db.prepare('INSERT INTO progress (book_id, page, on_day, start_page, duration_seconds) VALUES (?, ?, ?, ?, ?)')
+        .run('b1', 55, '2026-05-02', null, null);
+      const row140 = db.prepare('SELECT id, page, on_day, duration_seconds, created_at FROM progress WHERE page = 55').get();
+      assert.equal(row140.created_at, null);
+
+      // addProgress da versão atual preenche created_at.
+      const res = addProgress('b1', { page: 80, on_day: '2026-05-03' });
+      assert.ok(res.progress_entry && res.progress_entry.page === 80);
+      const rowNew = db.prepare('SELECT created_at FROM progress WHERE id = ?').get(res.progress_entry.id);
+      assert.match(rowNew.created_at, /^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/);
+      const page = await bookPage('b1');
+      assert.ok(page.progress.some((p) => p.page === 80));
+      db.close();
+    `;
+    execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: join(import.meta.dirname, '..'),
+      env: { ...process.env, ORELHA_DATA_DIR: dir, ORELHA_NO_ENRICH: '1', ORELHA_NO_QUOTES: '1' },
+      stdio: 'pipe',
+    });
+  };
+
+  // 1) Banco da 1.4.0 (user_version = 2, progress já tem start_page e duration_seconds, mas não created_at).
+  const dir140 = mkdtempSync(join(tmpdir(), 'orelha-mig-140-'));
+  try {
+    const db140 = new DatabaseSync(join(dir140, 'orelha.sqlite'));
+    db140.exec(`
+      CREATE TABLE books (id TEXT PRIMARY KEY, ol_key TEXT UNIQUE, title TEXT NOT NULL, title_is_pt INTEGER NOT NULL DEFAULT 0,
+        original_title TEXT, subtitle TEXT, authors TEXT NOT NULL DEFAULT '[]', year INTEGER, pages INTEGER, isbn TEXT, cover_id INTEGER,
+        cover_isbn TEXT, cover_file TEXT, color TEXT, description TEXT, subjects TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT 'openlibrary', user_edited INTEGER NOT NULL DEFAULT 0, details_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE shelf (book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE, status TEXT, liked INTEGER NOT NULL DEFAULT 0,
+        current_page INTEGER, started_on TEXT, owned_formats TEXT NOT NULL DEFAULT '[]', demo INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE progress (id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        page INTEGER NOT NULL, on_day TEXT NOT NULL, start_page INTEGER, duration_seconds INTEGER, demo INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO books (id, title, authors, pages, source) VALUES ('b1', 'Livro 1.4.0', '["Autora"]', 200, 'manual');
+      INSERT INTO shelf (book_id, status, current_page, started_on) VALUES ('b1', 'reading', 40, '2026-05-01');
+      INSERT INTO progress (book_id, page, on_day, start_page, duration_seconds) VALUES ('b1', 40, '2026-05-01', 10, 1200);
+      PRAGMA user_version = 2;
+    `);
+    db140.close();
+
+    runMigrationCheck(dir140, [{ page: 40, created_at: null }]);
+
+    // Idempotência: mesmo reduzindo user_version e reabrindo, a migração não falha nem perde dados.
+    const reopen = new DatabaseSync(join(dir140, 'orelha.sqlite'));
+    reopen.exec('PRAGMA user_version = 2');
+    reopen.close();
+    execFileSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      const { db } = await import('./server/db.js');
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM progress WHERE book_id = ?').get('b1').n, 3);
+      db.close();
+    `], {
+      cwd: join(import.meta.dirname, '..'),
+      env: { ...process.env, ORELHA_DATA_DIR: dir140, ORELHA_NO_ENRICH: '1', ORELHA_NO_QUOTES: '1' },
+      stdio: 'pipe',
+    });
+  } finally {
+    rmSync(dir140, { recursive: true, force: true });
+  }
+
+  // 2) Banco antigo pré-1.3.0 (user_version = 0, sem start_page/duration_seconds/created_at).
+  const dirOld = mkdtempSync(join(tmpdir(), 'orelha-mig-old-'));
+  try {
+    const dbOld = new DatabaseSync(join(dirOld, 'orelha.sqlite'));
+    dbOld.exec(`
+      CREATE TABLE books (id TEXT PRIMARY KEY, ol_key TEXT UNIQUE, title TEXT NOT NULL, title_is_pt INTEGER NOT NULL DEFAULT 0,
+        original_title TEXT, subtitle TEXT, authors TEXT NOT NULL DEFAULT '[]', year INTEGER, pages INTEGER, isbn TEXT, cover_id INTEGER,
+        cover_isbn TEXT, cover_file TEXT, color TEXT, description TEXT, subjects TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT 'openlibrary', user_edited INTEGER NOT NULL DEFAULT 0, details_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE shelf (book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE, status TEXT, liked INTEGER NOT NULL DEFAULT 0,
+        current_page INTEGER, started_on TEXT, demo INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE progress (id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        page INTEGER NOT NULL, on_day TEXT NOT NULL, demo INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO books (id, title, authors, pages, source) VALUES ('b1', 'Livro Antigo', '["Autora"]', 200, 'manual');
+      INSERT INTO shelf (book_id, status, current_page, started_on) VALUES ('b1', 'reading', 25, '2026-05-01');
+      INSERT INTO progress (book_id, page, on_day) VALUES ('b1', 25, '2026-05-01');
+      PRAGMA user_version = 0;
+    `);
+    dbOld.close();
+
+    runMigrationCheck(dirOld, [{ page: 25, created_at: null }]);
+  } finally {
+    rmSync(dirOld, { recursive: true, force: true });
   }
 });
 

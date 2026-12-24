@@ -8,7 +8,7 @@ mkdirSync(COVERS_DIR, { recursive: true });
 
 export const db = new DatabaseSync(join(DATA_DIR, 'orelha.sqlite'));
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 db.exec(`
 PRAGMA journal_mode = WAL;
@@ -103,7 +103,8 @@ CREATE TABLE IF NOT EXISTS progress (
   on_day TEXT NOT NULL,
   start_page INTEGER,       -- só em sessões cronometradas
   duration_seconds INTEGER, -- idem
-  demo INTEGER NOT NULL DEFAULT 0
+  demo INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT
 );
 CREATE INDEX IF NOT EXISTS progress_day ON progress(on_day);
 CREATE INDEX IF NOT EXISTS progress_book_day ON progress(book_id, on_day, id);
@@ -250,6 +251,9 @@ CREATE INDEX IF NOT EXISTS sync_ops_created ON sync_ops(created_at);
   const progressColumns = db.prepare('PRAGMA table_info(progress)').all().map((c) => c.name);
   for (const column of ['start_page', 'duration_seconds']) {
     if (!progressColumns.includes(column)) db.exec(`ALTER TABLE progress ADD COLUMN ${column} INTEGER`);
+  }
+  if (!progressColumns.includes('created_at')) {
+    db.exec('ALTER TABLE progress ADD COLUMN created_at TEXT');
   }
   const quoteColumns = db.prepare('PRAGMA table_info(quotes)').all().map((c) => c.name);
   if (!quoteColumns.includes('source_key')) db.exec('ALTER TABLE quotes ADD COLUMN source_key TEXT');

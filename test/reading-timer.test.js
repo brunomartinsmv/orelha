@@ -35,7 +35,7 @@ const lib = await import('../server/library.js');
 const { importData } = await import('../server/importers.js');
 
 const migrated = {
-  progress: { ...db.prepare('SELECT page, start_page, duration_seconds FROM progress').get() },
+  progress: { ...db.prepare('SELECT page, start_page, duration_seconds, created_at FROM progress').get() },
   quote: { ...db.prepare('SELECT text, source_key FROM quotes').get() },
   version: db.prepare('PRAGMA user_version').get().user_version,
 };
@@ -51,9 +51,9 @@ const newBook = () => lib.createManualBook({ title: 'Livro', authors: 'Autora', 
 
 test('a migração preserva progresso e trechos de um banco da 1.3.0', () => {
   assert.deepEqual(migrated, {
-    progress: { page: 10, start_page: null, duration_seconds: null },
+    progress: { page: 10, start_page: null, duration_seconds: null, created_at: null },
     quote: { text: 'Trecho antigo', source_key: null },
-    version: 2,
+    version: 3,
   });
 });
 
