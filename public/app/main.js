@@ -132,9 +132,13 @@ function SyncStatusPill({ offline, memoryFallback, onOpen }) {
       ? `Conflito na fila · ${plural(runnableCount, 'outro pendente', 'outros pendentes')}`
       : 'Conflito na sincronização · revisar';
   } else if (blockedItem?.state === 'error') {
-    label = runnableCount > 0
-      ? `Falha em 1 item · ${plural(runnableCount, 'outro pendente', 'outros pendentes')}`
-      : 'Falha ao sincronizar · revisar';
+    label = blockedItem.error?.code === 'log_deleted'
+      ? (runnableCount > 0
+        ? `Registro apagado na fila · ${plural(runnableCount, 'outro pendente', 'outros pendentes')}`
+        : 'Registro apagado em outro aparelho · revisar')
+      : (runnableCount > 0
+        ? `Falha em 1 item · ${plural(runnableCount, 'outro pendente', 'outros pendentes')}`
+        : 'Falha ao sincronizar · revisar');
   } else if (syncing) {
     label = 'Sincronizando…';
   } else if (pendingCount > 0) {

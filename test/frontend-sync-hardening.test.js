@@ -729,6 +729,18 @@ test('lib.js: parseDate/formatDate, fallback de IndexedDB, expected.owned_format
     assert.equal(res.status, 'queued');
     assert.deepEqual(res.item.expected, { owned_formats: ['physical'] });
 
+    // queueDeleteLog grava fallback_rating e other_last_finished em meta quando informados.
+    const delRes = await libMod.queueDeleteLog(
+      { id: 'b-del', title: 'Del', status: 'read', rating: 9, last_finished: '2026-10-01' },
+      { id: 42, finished_on: '2026-10-01', rating: 9 },
+      { remainingLogs: 1, fallbackRating: 7, otherLastFinished: '2025-03-10' },
+    );
+    assert.equal(delRes.status, 'queued');
+    assert.equal(delRes.item.meta.remaining_logs, 1);
+    assert.equal(delRes.item.meta.fallback_rating, 7);
+    assert.equal(delRes.item.meta.other_last_finished, '2025-03-10');
+    if (delRes.item?.seq != null) await libMod.discardSyncItem(delRes.item.seq);
+
     // Roteamento: popOverlay() seguido imediatamente por navigate() não pode perder a nova rota.
     libMod.initRouter();
     libMod.pushOverlay(() => {});
@@ -787,4 +799,248 @@ test('ui.js: Sheet bloqueia propagação de Tab e Escape em captura e preserva b
   assert.match(tabBlock[0], /e\.stopPropagation\(\)/);
   assert.match(tabBlock[0], /e\.stopImmediatePropagation\?\.\(\)/);
   assert.match(uiSrc, /document\.querySelector\('\.peek'\)/);
+});
+
+test('ReadingEstimate oculta previsão vencida no dia 15+, mantém no dia 14 e preserva cache legado sem valid_until', async () => {
+  const vendorUrl = pathToFileURL(join(PUBLIC_DIR, 'vendor', 'htm-preact.js')).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '/vendor/htm-preact.js') return { url: vendorUrl, shortCircuit: true };
+      return nextResolve(specifier, context);
+    },
+  });
+  try {
+    const { ReadingEstimate } = await import(`../public/app/ui.js?estimate=${Date.now()}`);
+    assert.equal(ReadingEstimate({ estimate: null, today: '2026-12-15' }), null);
+
+    // Dia 14 (today === valid_until): continua exibindo.
+    const day14 = ReadingEstimate({
+      estimate: { pages_per_day: 10, days_left: 12, valid_until: '2026-12-15' },
+      today: '2026-12-15',
+    });
+    assert.ok(day14 !== null);
+
+    // Dia 15 (today > valid_until): oculta previsão vencida em cache offline.
+    const day15 = ReadingEstimate({
+      estimate: { pages_per_day: 10, days_left: 12, valid_until: '2026-12-15' },
+      today: '2026-12-16',
+    });
+    assert.equal(day15, null);
+
+    // Resposta legada em cache sem valid_until continua aparecendo até revalidar online.
+    const legacy = ReadingEstimate({
+      estimate: { pages_per_day: 10, days_left: 12 },
+      today: '2026-12-30',
+    });
+    assert.ok(legacy !== null);
+  } finally {
+    hooks.deregister();
+  }
+});
+
+test('sheets.js: LogSheet envia fallback ao apagar e SyncSheet trata log_deleted com descarte explícito', () => {
+  const sheetsSrc = readFileSync(join(PUBLIC_DIR, 'app', 'sheets.js'), 'utf8');
+  assert.match(sheetsSrc, /fallbackRating:\s*otherRated\?\.rating \?\? null,\s*otherLastFinished/);
+  assert.match(sheetsSrc, /code === 'log_deleted'[\s\S]*?apagado em outro aparelho/);
+  assert.match(sheetsSrc, /item\.error\?\.code !== 'log_deleted'[\s\S]*?Tentar de novo/);
+  assert.match(sheetsSrc, /Descartar edição/);
+  const reopenBlock = sheetsSrc.match(/const reopen = async \(\) => \{[\s\S]*?\n  \};/);
+  assert.ok(reopenBlock, 'função reopen encontrada em LoanSheet');
+  assert.match(reopenBlock[0], /borrower:\s*borrower\.trim\(\)/);
+  assert.match(reopenBlock[0], /lent_on:\s*lentOn/);
+  assert.match(reopenBlock[0], /notes:\s*notes\.trim\(\) \|\| null/);
+  assert.match(reopenBlock[0], /returned_on:\s*null/);
+});
+
+test('OwnedPicker marca aria-disabled no formato travado mantendo clique para onLocked', async () => {
+  const vendorUrl = pathToFileURL(join(PUBLIC_DIR, 'vendor', 'htm-preact.js')).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '/vendor/htm-preact.js') return { url: vendorUrl, shortCircuit: true };
+      return nextResolve(specifier, context);
+    },
+  });
+
+  function collectButtons(vnode, out = []) {
+    if (!vnode || typeof vnode !== 'object') return out;
+    if (Array.isArray(vnode)) {
+      for (const child of vnode) collectButtons(child, out);
+      return out;
+    }
+    if (vnode.type === 'button') out.push(vnode);
+    const children = vnode.props?.children;
+    if (children !== undefined) collectButtons(children, out);
+    return out;
+  }
+
+  try {
+    const { OwnedPicker } = await import(`../public/app/sheets.js?owned=${Date.now()}`);
+    const lockedCalls = [];
+    const changes = [];
+    const tree = OwnedPicker({
+      value: ['physical', 'ebook'],
+      lockedFormats: ['physical'],
+      onLocked: (id) => lockedCalls.push(id),
+      onChange: (next) => changes.push(next),
+    });
+    const buttons = collectButtons(tree);
+    assert.equal(buttons.length, 4);
+
+    const physical = buttons[0];
+    const ebook = buttons[1];
+    assert.equal(physical.props['aria-pressed'], true);
+    assert.equal(physical.props['aria-disabled'], 'true');
+    assert.equal(physical.props.disabled, undefined);
+    physical.props.onClick();
+    assert.deepEqual(lockedCalls, ['physical']);
+    assert.deepEqual(changes, []);
+
+    assert.equal(ebook.props['aria-pressed'], true);
+    assert.equal(ebook.props['aria-disabled'], undefined);
+    ebook.props.onClick();
+    assert.deepEqual(changes, [['physical']]);
+
+    // Se o formato travado não estiver marcado, não recebe aria-disabled.
+    const unlockedTree = OwnedPicker({
+      value: [],
+      lockedFormats: ['physical'],
+      onLocked: () => {},
+      onChange: () => {},
+    });
+    const unlockedPhysical = collectButtons(unlockedTree)[0];
+    assert.equal(unlockedPhysical.props['aria-pressed'], false);
+    assert.equal(unlockedPhysical.props['aria-disabled'], undefined);
+  } finally {
+    hooks.deregister();
+  }
+});
+
+test('revalidateCachePaths atualiza memória sem Cache Storage ou sem cache -data e preserva skipActive', async () => {
+  // Stub leve de hooks Preact para exercitar useFetch + refreshLoanCaches + invalidateDataCacheForMutation em Node.
+  const hookRunner = { effects: [], cleanups: [], states: [] };
+  globalThis.__ORELHA_TEST_HOOKS__ = hookRunner;
+  const preactStubUrl = `data:text/javascript,${encodeURIComponent(`
+    export const html = () => null;
+    export const useState = (init) => {
+      const h = globalThis.__ORELHA_TEST_HOOKS__;
+      const slot = { value: typeof init === 'function' ? init() : init };
+      h.states.push(slot);
+      return [slot.value, (v) => { slot.value = typeof v === 'function' ? v(slot.value) : v; }];
+    };
+    export const useEffect = (fn) => { globalThis.__ORELHA_TEST_HOOKS__.effects.push(fn); };
+    export const useMemo = (fn) => fn();
+    export const useRef = (v) => ({ current: v });
+  `)}`;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '/vendor/htm-preact.js') return { url: preactStubUrl, shortCircuit: true };
+      return nextResolve(specifier, context);
+    },
+  });
+
+  const prevGlobals = {
+    caches: globalThis.caches,
+    fetch: globalThis.fetch,
+    BroadcastChannel: globalThis.BroadcastChannel,
+    indexedDB: globalThis.indexedDB,
+    localStorage: globalThis.localStorage,
+  };
+  globalThis.BroadcastChannel = undefined;
+  globalThis.indexedDB = undefined;
+  globalThis.localStorage = undefined;
+
+  const fetchedUrls = [];
+  let homePayload = { version: 1 };
+  globalThis.fetch = async (url, opts = {}) => {
+    fetchedUrls.push(`${opts.method || 'GET'} ${url}`);
+    if (url === '/api/home') {
+      return new Response(JSON.stringify(homePayload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url === '/api/settings' && opts.method === 'PUT') {
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const runEffects = () => {
+    const fns = hookRunner.effects.splice(0);
+    for (const fn of fns) {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') hookRunner.cleanups.push(cleanup);
+    }
+  };
+  const runCleanups = () => {
+    const fns = hookRunner.cleanups.splice(0);
+    for (const fn of fns) fn();
+  };
+
+  try {
+    const libMod = await import(`../public/app/lib.js?revalidate=${Date.now()}`);
+
+    // Popula memory para /home usando useFetch.
+    libMod.useFetch('/home');
+    runEffects();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(hookRunner.states[hookRunner.states.length - 2].value.raw, { version: 1 });
+    runCleanups();
+
+    // 1) Sem Cache Storage (caches === undefined): refreshLoanCaches (updateMemory: true) ainda busca e atualiza memória.
+    globalThis.caches = undefined;
+    fetchedUrls.length = 0;
+    homePayload = { version: 2 };
+    await libMod.refreshLoanCaches('book-1');
+    assert.deepEqual(fetchedUrls, ['GET /api/home']);
+    assert.deepEqual(libMod.useFetch('/home').data, { version: 2 });
+    hookRunner.effects.length = 0;
+
+    // 2) Com Cache Storage, mas sem cache '-data' (apenas '-shell'): ainda atualiza memória.
+    globalThis.caches = {
+      keys: async () => ['orelha-v19-shell'],
+      open: async () => { throw new Error('não deveria abrir cache -shell'); },
+    };
+    fetchedUrls.length = 0;
+    homePayload = { version: 3 };
+    await libMod.refreshLoanCaches('book-1');
+    assert.deepEqual(fetchedUrls, ['GET /api/home']);
+    assert.deepEqual(libMod.useFetch('/home').data, { version: 3 });
+    hookRunner.effects.length = 0;
+
+    // 3) Com cache '-data' e fetch ativo em /home, skipActive evita busca duplicada em mutação (updateMemory: false).
+    globalThis.caches = {
+      keys: async () => ['orelha-v9-data'],
+      open: async () => ({
+        keys: async () => [new Request('https://orelha.local/api/home')],
+        match: async (reqUrl) => (reqUrl === '/api/home' ? new Response('{}') : undefined),
+        delete: async () => true,
+      }),
+    };
+    libMod.useFetch('/home');
+    runEffects(); // /home agora está ativo (activeFetchCounts > 0)
+    await new Promise((r) => setTimeout(r, 15));
+    fetchedUrls.length = 0;
+    await libMod.api('/settings', { method: 'PUT', body: { name: 'Teste' } });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(fetchedUrls, ['PUT /api/settings'], 'skipActive deve pular /api/home enquanto houver useFetch ativo');
+
+    // Após desmontar o useFetch ativo, a mesma mutação revalida /api/home normalmente.
+    runCleanups();
+    fetchedUrls.length = 0;
+    await libMod.api('/settings', { method: 'PUT', body: { name: 'Teste 2' } });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(fetchedUrls, ['PUT /api/settings', 'GET /api/home']);
+  } finally {
+    runCleanups();
+    delete globalThis.__ORELHA_TEST_HOOKS__;
+    hooks.deregister();
+    Object.assign(globalThis, prevGlobals);
+  }
 });

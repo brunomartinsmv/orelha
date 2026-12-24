@@ -8,13 +8,23 @@ mkdirSync(COVERS_DIR, { recursive: true });
 
 export const db = new DatabaseSync(join(DATA_DIR, 'orelha.sqlite'));
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 db.exec(`
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
 `);
+
+for (let attempt = 0; attempt < 5; attempt++) {
+  if (db.prepare('PRAGMA journal_mode').get().journal_mode === 'wal') break;
+  try {
+    db.exec('PRAGMA journal_mode = WAL');
+    break;
+  } catch (err) {
+    if (err?.errcode !== 5 || attempt === 4) throw err;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1));
+  }
+}
 
 let txDepth = 0;
 
@@ -40,7 +50,9 @@ export function transaction(fn) {
 const currentVersion = db.prepare('PRAGMA user_version').get().user_version;
 
 if (currentVersion < SCHEMA_VERSION) {
-  db.exec(`
+  transaction(() => {
+    if (db.prepare('PRAGMA user_version').get().user_version >= SCHEMA_VERSION) return;
+    db.exec(`
 -- Metadados de livro. Resultados de busca também ficam aqui, como cache:
 -- um livro só "é seu" quando tem linha em shelf ou logs.
 CREATE TABLE IF NOT EXISTS books (
@@ -103,7 +115,8 @@ CREATE TABLE IF NOT EXISTS progress (
   on_day TEXT NOT NULL,
   start_page INTEGER,       -- só em sessões cronometradas
   duration_seconds INTEGER, -- idem
-  demo INTEGER NOT NULL DEFAULT 0
+  demo INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT
 );
 CREATE INDEX IF NOT EXISTS progress_day ON progress(on_day);
 CREATE INDEX IF NOT EXISTS progress_book_day ON progress(book_id, on_day, id);
@@ -251,6 +264,9 @@ CREATE INDEX IF NOT EXISTS sync_ops_created ON sync_ops(created_at);
   for (const column of ['start_page', 'duration_seconds']) {
     if (!progressColumns.includes(column)) db.exec(`ALTER TABLE progress ADD COLUMN ${column} INTEGER`);
   }
+  if (!progressColumns.includes('created_at')) {
+    db.exec('ALTER TABLE progress ADD COLUMN created_at TEXT');
+  }
   const quoteColumns = db.prepare('PRAGMA table_info(quotes)').all().map((c) => c.name);
   if (!quoteColumns.includes('source_key')) db.exec('ALTER TABLE quotes ADD COLUMN source_key TEXT');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS quotes_source_key ON quotes(source_key)');
@@ -269,6 +285,7 @@ CREATE INDEX IF NOT EXISTS sync_ops_created ON sync_ops(created_at);
 
   migrateEmCasaOwnership();
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  });
 }
 
 export function getSetting(key, fallback = null) {

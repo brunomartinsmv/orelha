@@ -93,12 +93,16 @@ export function normalizeDate(v) {
   return null;
 }
 
-function safeTimestamp(v) {
+export function safeTimestamp(v) {
   if (typeof v !== 'string') return null;
   const s = v.trim();
-  if (!/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?Z?$/.test(s)) return null;
-  if (Number.isNaN(Date.parse(s.replace(' ', 'T')))) return null;
-  return s;
+  const match = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z?$/);
+  if (!match) return null;
+  const [, y, m, d, hh, mm, ss] = match;
+  const parsed = Date.parse(`${y}-${m}-${d}T${hh}:${mm}:${ss}Z`);
+  if (Number.isNaN(parsed)) return null;
+  if (new Date(parsed).toISOString().slice(0, 19) !== `${y}-${m}-${d}T${hh}:${mm}:${ss}`) return null;
+  return `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
 }
 
 const DATE_TOKEN_RE = /(\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})/g;
@@ -641,6 +645,7 @@ export function importOrelhaJson(data) {
     total: data.books.length,
     books_added: 0,
     logs_added: 0,
+    progress_added: 0,
     quotes_added: 0,
     lists_added: 0,
     skipped: 0,
@@ -942,22 +947,57 @@ export function importOrelhaJson(data) {
       }
     }
 
+    const incomingProgress = [];
     for (const p of Array.isArray(data.progress) ? data.progress : []) {
       const bookId = bookIdMap.get(safeBookId(p?.book_id));
       const page = safeInt(p?.page);
       const onDay = normalizeDate(p?.on_day);
       if (!bookId || page === null || !onDay) { result.skipped++; continue; }
       const demo = p.demo ? 1 : 0;
-      const bookProgress = preexistingProgressByBook.get(bookId) || [];
       const seconds = safeInt(p.duration_seconds, { min: 1, max: 86_400 });
       const startPage = seconds === null ? null : safeInt(p.start_page);
-      const match = bookProgress.find((c) => !usedProgressIds.has(c.id) && c.page === page && c.on_day === onDay
-        && (c.duration_seconds ?? null) === seconds);
+      const createdAt = safeTimestamp(p.created_at);
+      incomingProgress.push({ bookId, page, onDay, startPage, seconds, demo, createdAt, matched: false });
+    }
+
+    const sameProgressKey = (item) => (c) => !usedProgressIds.has(c.id)
+      && c.page === item.page
+      && c.on_day === item.onDay
+      && (c.duration_seconds ?? null) === item.seconds;
+
+    // Passo 1: reserva correspondências exatas com horário explícito.
+    for (const item of incomingProgress) {
+      if (!item.createdAt) continue;
+      const bookProgress = preexistingProgressByBook.get(item.bookId) || [];
+      const exact = bookProgress.find((c) => sameProgressKey(item)(c) && c.created_at === item.createdAt);
+      if (exact) {
+        usedProgressIds.add(exact.id);
+        item.matched = true;
+      }
+    }
+    // Passo 2: entradas com horário podem completar linhas legadas locais (created_at IS NULL).
+    for (const item of incomingProgress) {
+      if (item.matched || !item.createdAt) continue;
+      const bookProgress = preexistingProgressByBook.get(item.bookId) || [];
+      const match = bookProgress.find((c) => sameProgressKey(item)(c) && !c.created_at);
+      if (match) {
+        usedProgressIds.add(match.id);
+        db.prepare('UPDATE progress SET created_at = ? WHERE id = ?').run(item.createdAt, match.id);
+        match.created_at = item.createdAt;
+        item.matched = true;
+      }
+    }
+    // Passo 3: concilia entradas sem horário nas linhas livres ou insere as novas.
+    for (const item of incomingProgress) {
+      if (item.matched) continue;
+      const bookProgress = preexistingProgressByBook.get(item.bookId) || [];
+      const match = !item.createdAt ? bookProgress.find(sameProgressKey(item)) : null;
       if (match) {
         usedProgressIds.add(match.id);
       } else {
-        db.prepare('INSERT INTO progress (book_id, page, on_day, start_page, duration_seconds, demo) VALUES (?, ?, ?, ?, ?, ?)')
-          .run(bookId, page, onDay, startPage, seconds, demo);
+        db.prepare('INSERT INTO progress (book_id, page, on_day, start_page, duration_seconds, demo, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(item.bookId, item.page, item.onDay, item.startPage, item.seconds, item.demo, item.createdAt);
+        result.progress_added++;
       }
     }
 
@@ -1239,7 +1279,7 @@ export function importOrelhaJson(data) {
       }
     }
 
-    // Passo 2: casa pela identidade do empréstimo (evita reativar ou duplicar registro já devolvido/editado localmente).
+    // Passo 2a: casa primeiro por (borrower, lent_on) (inclui backups sem created_at e evita roubar empates do mesmo segundo).
     for (const item of incomingLoans) {
       if (item.matched) continue;
       const bookLoans = preexistingLoansByBook.get(item.bookId) || [];
@@ -1250,6 +1290,22 @@ export function importOrelhaJson(data) {
       if (sameLoan) {
         usedLoanIds.add(sameLoan.id);
         item.matched = true;
+      }
+    }
+
+    // Passo 2b: quando item.createdAt existe, casa por created_at no mesmo livro (borrower/lent_on editados localmente).
+    // Em empate de segundo, prefere primeiro quem também bate em borrower ou lent_on.
+    for (const requireFieldMatch of [true, false]) {
+      for (const item of incomingLoans) {
+        if (item.matched || !item.createdAt) continue;
+        const bookLoans = preexistingLoansByBook.get(item.bookId) || [];
+        const sameCreated = bookLoans.find((c) => !usedLoanIds.has(c.id)
+          && c.created_at === item.createdAt
+          && (!requireFieldMatch || c.borrower === item.borrower || c.lent_on === item.lentOn));
+        if (sameCreated) {
+          usedLoanIds.add(sameCreated.id);
+          item.matched = true;
+        }
       }
     }
 

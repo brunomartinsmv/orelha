@@ -223,6 +223,7 @@ test('invariantes de sheets.js, peek.js e views corrigidas', () => {
   const settings = read('public', 'app', 'views', 'settings.js');
   assert.match(settings, /if \(!data\)\s*\{[\s\S]*?<div class="skel"/, 'SettingsView mostra carregamento enquanto !data');
   assert.match(settings, /<h2>Retrospectiva anual<\/h2>[\s\S]*?\/numeros\?modo=retrospectiva/, 'SettingsView oferece acesso à retrospectiva anual');
+  assert.match(settings, /result\.progress_added\s*\?\s*\[plural\(result\.progress_added,\s*'progresso',\s*'progressos'\)\]\s*:\s*\[\]/, 'SettingsView exibe progress_added no toast apenas quando > 0');
 
   const stats = read('public', 'app', 'views', 'stats.js');
   assert.match(stats, /useEffect\(\(\) => setActive\(null\), \[title, items\.length, resetKey\]\);/, 'BarChart reseta seleção ao trocar período');

@@ -118,16 +118,31 @@ export function LogSheet({ book, log, logs = null, onClose, onSaved }) {
       onClose();
       onSaved?.();
     } else {
-      toast(res.error?.message || (editing ? 'Não foi possível atualizar o registro.' : 'Não foi possível registrar a leitura.'), 'err');
-      if (res.status === 'conflict') onClose();
+      toast(res.error?.code === 'log_deleted'
+        ? 'Este registro foi apagado em outro aparelho. Abra a fila para descartar a edição.'
+        : (res.error?.message || (editing ? 'Não foi possível atualizar o registro.' : 'Não foi possível registrar a leitura.')), 'err');
+      if (res.status === 'conflict' || res.error?.code === 'log_deleted') onClose();
     }
   };
 
   const remove = async () => {
     if (saving || !confirm('Apagar este registro do diário?')) return;
     setSaving(true);
-    const remainingLogs = Array.isArray(logs) ? Math.max(0, logs.length - 1) : null;
-    const res = await queueDeleteLog(book, log, { remainingLogs });
+    let deleteMeta = { remainingLogs: null };
+    if (Array.isArray(logs)) {
+      const otherLogs = logs.filter((l) => l.id !== log.id);
+      const otherRated = otherLogs.find((l) => l.rating != null) || null;
+      const otherLastFinished = otherLogs.reduce(
+        (max, l) => (l.finished_on && (!max || l.finished_on > max) ? l.finished_on : max),
+        null,
+      );
+      deleteMeta = {
+        remainingLogs: otherLogs.length,
+        fallbackRating: otherRated?.rating ?? null,
+        otherLastFinished,
+      };
+    }
+    const res = await queueDeleteLog(book, log, deleteMeta);
     setSaving(false);
     if (res.status === 'synced') {
       toast('Registro apagado.');
@@ -533,7 +548,7 @@ function firstRunnableSeq(items) {
 
 function stateBadge(item, isActive, syncing) {
   if (item.state === 'conflict') return 'Conflito';
-  if (item.state === 'error') return 'Falhou';
+  if (item.state === 'error') return item.error?.code === 'log_deleted' ? 'Apagado' : 'Falhou';
   if (syncing && isActive) return 'Sincronizando…';
   return 'Aguardando';
 }
@@ -575,12 +590,14 @@ export function SyncSheet({ onClose }) {
                 <p class="muted" style="margin-top:4px">No servidor agora: ${describeServerState(item.error?.current, item)}</p>
               </div>`}
               ${item.state === 'error' && html`<div class="sync-item-error">
-                <p>${item.error?.message || 'Não foi possível concluir a alteração.'}</p>
+                <p>${item.error?.code === 'log_deleted'
+                  ? 'Este registro do diário foi apagado em outro aparelho. Descarte a edição para liberar a fila deste livro.'
+                  : (item.error?.message || 'Não foi possível concluir a alteração.')}</p>
               </div>`}
               <div class="sync-item-actions">
                 ${item.state === 'conflict' && html`<button type="button" class="btn small primary" disabled=${syncing} onClick=${() => retrySyncItem(item.seq, { force: true })}>Aplicar mesmo assim</button>`}
-                ${item.state === 'error' && html`<button type="button" class="btn small primary" disabled=${syncing} onClick=${() => retrySyncItem(item.seq)}>Tentar de novo</button>`}
-                <button type="button" class="btn small danger" disabled=${syncing && isActive} onClick=${() => discard(item)}>Descartar</button>
+                ${item.state === 'error' && item.error?.code !== 'log_deleted' && html`<button type="button" class="btn small primary" disabled=${syncing} onClick=${() => retrySyncItem(item.seq)}>Tentar de novo</button>`}
+                <button type="button" class="btn small danger" disabled=${syncing && isActive} onClick=${() => discard(item)}>${item.error?.code === 'log_deleted' ? 'Descartar edição' : 'Descartar'}</button>
               </div>
             </article>`;
           })}
@@ -700,7 +717,8 @@ export function OwnedPicker({ value = [], onChange, label = 'Você já tem este 
     <div class="genre-picker" role="group" aria-label=${label}>
       ${OWNED_FORMATS.map(([id, text]) => {
         const on = set.has(id);
-        return html`<button key=${id} type="button" class=${`chip ${on ? 'on' : ''}`} aria-pressed=${on} onClick=${() => toggle(id)}>${text}</button>`;
+        const isLocked = on && locked.has(id);
+        return html`<button key=${id} type="button" class=${`chip ${on ? 'on' : ''}`} aria-pressed=${on} aria-disabled=${isLocked ? 'true' : undefined} onClick=${() => toggle(id)}>${text}</button>`;
       })}
     </div>
     <p class="owned-hint">${value.length ? `Marcado como: ${ownedSummary(value)}.` : 'Nenhum marcado: entra como Ainda não tenho.'}</p>
@@ -1155,10 +1173,16 @@ export function LoanSheet({ book, loan = null, onClose }) {
   };
 
   const reopen = async () => {
-    if (saving) return;
+    if (!borrower.trim() || !lentOn || saving) return;
     setSaving(true);
+    const body = {
+      borrower: borrower.trim(),
+      lent_on: lentOn,
+      notes: notes.trim() || null,
+      returned_on: null,
+    };
     const ok = await act(
-      () => api(`/loans/${loan.id}`, { method: 'PATCH', body: { returned_on: null } }),
+      () => api(`/loans/${loan.id}`, { method: 'PATCH', body }),
       'Empréstimo reaberto.',
     );
     setSaving(false);
@@ -1214,7 +1238,7 @@ export function LoanSheet({ book, loan = null, onClose }) {
         <textarea class="input" rows="3" maxlength="500" placeholder="Ex.: combinado devolver no próximo encontro." value=${notes} onInput=${(e) => setNotes(e.target.value)}></textarea>
       </label>
 
-      ${canReopen && html`<button type="button" class="btn block" style="margin-top:16px" disabled=${saving} onClick=${reopen}><${Icon.loan} /> Desfazer devolução</button>`}
+      ${canReopen && html`<button type="button" class="btn block" style="margin-top:16px" disabled=${saving || !borrower.trim() || !lentOn} onClick=${reopen}><${Icon.loan} /> Desfazer devolução</button>`}
       ${editing && html`<button type="button" class="btn danger block" style=${canReopen ? 'margin-top:8px' : 'margin-top:18px'} disabled=${saving} onClick=${remove}><${Icon.trash} /> Apagar registro</button>`}
       <div class="sticky-save">
         <button class="btn primary block" disabled=${saving || !borrower.trim() || !lentOn || (editing && loan.returned_on && !returnedOn)}>

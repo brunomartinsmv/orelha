@@ -76,7 +76,7 @@ export function updateLog(id, body) {
     const replayed = findSyncOp(opId, 'update_log', scope);
     if (replayed) return replayed;
     const existing = db.prepare('SELECT * FROM logs WHERE id = ?').get(id);
-    if (!existing) throw new HttpError(404, 'Registro não encontrado.');
+    if (!existing) throw new HttpError(404, 'Registro não encontrado.', { code: 'log_deleted' });
     checkLogConflict(existing, body.expected);
     const f = logFields(body, existing);
     db.prepare(`UPDATE logs SET finished_on = ?, started_on = ?, rating = ?, review = ?, spoilers = ?, reread = ?, format = ? WHERE id = ?`)

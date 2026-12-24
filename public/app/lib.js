@@ -234,11 +234,20 @@ async function revalidateCachePaths(basePaths, {
   updateMemory = false,
   skipActive = false,
 } = {}) {
-  if (!basePaths?.length || typeof caches === 'undefined') return;
+  if (!basePaths?.length) return;
+  const hasCacheStorage = typeof caches !== 'undefined';
+  if (!hasCacheStorage && !updateMemory) return;
   try {
-    const dataKeys = (await caches.keys()).filter((k) => k.endsWith('-data'));
-    if (!dataKeys.length) return;
-    const opened = await Promise.all(dataKeys.map((k) => caches.open(k)));
+    let opened = [];
+    if (hasCacheStorage) {
+      try {
+        const dataKeys = (await caches.keys()).filter((k) => k.endsWith('-data'));
+        if (dataKeys.length) opened = await Promise.all(dataKeys.map((k) => caches.open(k)));
+      } catch {
+        opened = [];
+      }
+    }
+    if (!opened.length && !updateMemory) return;
     const paths = new Set(basePaths);
     for (const cache of opened) {
       const keys = await cache.keys();
@@ -265,12 +274,12 @@ async function revalidateCachePaths(basePaths, {
     await Promise.all([...paths].map(async (path) => {
       if (skipActive && !updateMemory && (activeFetchCounts.get(path) || 0) > 0) return;
       const reqUrl = `/api${path}`;
-      const matched = await Promise.all(opened.map((cache) => cache.match(reqUrl)));
+      const matched = opened.length ? await Promise.all(opened.map((cache) => cache.match(reqUrl))) : [];
       const inMemory = updateMemory && memory.get(path) !== undefined;
       if (!matched.some(Boolean) && !inMemory) return;
       const res = await fetch(reqUrl, { signal: AbortSignal.timeout(10_000) }).catch(() => null);
       if (res && (res.status === 404 || res.status === 410)) {
-        await Promise.all(opened.map((cache) => cache.delete(reqUrl).catch(() => {})));
+        if (opened.length) await Promise.all(opened.map((cache) => cache.delete(reqUrl).catch(() => {})));
         return;
       }
       if (inMemory && res?.ok && res.headers.get('X-Orelha-Offline') !== '1') {
@@ -551,7 +560,7 @@ export function queueUpdateLog(book, log, payload, { isLatestRated, wasLatestRat
   });
 }
 
-export function queueDeleteLog(book, log, { remainingLogs = null } = {}) {
+export function queueDeleteLog(book, log, { remainingLogs = null, fallbackRating, otherLastFinished } = {}) {
   backoffStep = 0;
   return safeEnqueue({
     kind: 'delete_log',
@@ -561,6 +570,8 @@ export function queueDeleteLog(book, log, { remainingLogs = null } = {}) {
       finished_on: log.finished_on ?? null,
       rating: log.rating ?? null,
       remaining_logs: remainingLogs,
+      ...(fallbackRating !== undefined ? { fallback_rating: fallbackRating } : {}),
+      ...(otherLastFinished !== undefined ? { other_last_finished: otherLastFinished } : {}),
     },
     expected: null,
     waitMs: fastWait(),

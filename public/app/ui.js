@@ -1,5 +1,5 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { authorLine, coverUrl, effectiveTheme, fallbackTone, goBack, onColor, onTheme, onToast, plural, ratingText, setTheme } from './lib.js';
+import { authorLine, coverUrl, effectiveTheme, fallbackTone, goBack, localDate, onColor, onTheme, onToast, plural, ratingText, setTheme } from './lib.js';
 
 // ---------- Ícones ----------
 
@@ -68,8 +68,9 @@ export function Cover({ book, size = 'M' }) {
   </span></span>`;
 }
 
-export function ReadingEstimate({ estimate }) {
+export function ReadingEstimate({ estimate, today = localDate() }) {
   if (!estimate) return null;
+  if (estimate.valid_until && today > estimate.valid_until) return null;
   const { pages_per_day, days_left } = estimate;
   const rate = pages_per_day < 0.1 ? '<0,1' : pages_per_day.toLocaleString('pt-BR', { maximumFractionDigits: 1 });
   return html`<p class="reading-estimate">${rate} pág./dia · cerca de ${plural(days_left, 'dia', 'dias')} para terminar</p>`;

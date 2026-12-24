@@ -12,7 +12,7 @@ process.env.ORELHA_NO_QUOTES = '1';
 
 const { createApp } = await import('../server/app.js');
 const { db } = await import('../server/db.js');
-const { parseCsv, normalizeDate, enrichImported } = await import('../server/importers.js');
+const { parseCsv, normalizeDate, safeTimestamp, enrichImported } = await import('../server/importers.js');
 const { upsertFromOl } = await import('../server/library.js');
 
 const MAC = '100.64.0.10';
@@ -61,6 +61,8 @@ const dayAgo = (days) => {
   date.setDate(date.getDate() - days);
   return date.toLocaleDateString('en-CA');
 };
+
+const addDays = (iso, delta) => new Date(Date.parse(iso) + delta * 86_400_000).toISOString().slice(0, 10);
 
 // fetch não deixa trocar o header Host, então usamos http cru.
 async function rawGet(path, headers) {
@@ -193,7 +195,7 @@ test('Home e livro usam o último registro diário para calcular o avanço líqu
     await call('POST', `${path}/progress`, { page, on_day: dayAgo(days) });
   }
   const detail = (await call('GET', path)).json;
-  const estimate = { pages_per_day: 12, days_left: 12 };
+  const estimate = { pages_per_day: 12, days_left: 12, valid_until: addDays(dayAgo(5), 14) };
   assert.deepEqual(detail.book.reading_estimate, estimate);
   assert.deepEqual(detail.progress.map((entry) => entry.page), [100, 90, 40, 10, 150]);
   assert.deepEqual((await call('GET', '/home')).json.reading.find((b) => b.id === book.id).reading_estimate, estimate);
@@ -213,16 +215,37 @@ test('previsão precisa de datas distintas, atividade recente e total de página
   assert.equal((await detail()).book.reading_estimate, null);
 
   await call('PUT', `${path}/shelf`, { started_on: dayAgo(6) });
-  assert.deepEqual((await detail()).book.reading_estimate, { pages_per_day: 10, days_left: 15 });
+  assert.deepEqual((await detail()).book.reading_estimate, { pages_per_day: 10, days_left: 15, valid_until: addDays(dayAgo(3), 14) });
   await call('POST', `${path}/progress`, { page: 40, on_day: dayAgo(2) });
-  assert.deepEqual((await detail()).book.reading_estimate, { pages_per_day: 10, days_left: 14 });
+  assert.deepEqual((await detail()).book.reading_estimate, { pages_per_day: 10, days_left: 14, valid_until: addDays(dayAgo(2), 14) });
   await call('PATCH', path, { pages: null });
   assert.equal((await detail()).book.reading_estimate, null);
+
+  // Dia 14 ainda é válido (valid_until = hoje); dia 15 expira (null).
+  const border14 = await newBook('Limite dia 14', { pages: 200 });
+  await call('POST', `/books/${border14.id}/progress`, { page: 25, on_day: dayAgo(19) });
+  await call('POST', `/books/${border14.id}/progress`, { page: 50, on_day: dayAgo(14) });
+  assert.deepEqual((await call('GET', `/books/${border14.id}`)).json.book.reading_estimate, {
+    pages_per_day: 5,
+    days_left: 30,
+    valid_until: dayAgo(0),
+  });
 
   const old = await newBook('Leitura sem atividade recente');
   await call('POST', `/books/${old.id}/progress`, { page: 25, on_day: dayAgo(20) });
   await call('POST', `/books/${old.id}/progress`, { page: 50, on_day: dayAgo(15) });
   assert.equal((await call('GET', `/books/${old.id}`)).json.book.reading_estimate, null);
+});
+
+test('previsão evita erro de ponto flutuante antes de Math.ceil (17 páginas em 7 dias com 17 restantes)', async () => {
+  const book = await newBook('Precisão 17/7/17', { pages: 44 });
+  const path = `/books/${book.id}`;
+  await call('POST', `${path}/progress`, { page: 10, on_day: dayAgo(7) });
+  await call('POST', `${path}/progress`, { page: 27, on_day: dayAgo(0) });
+  const estimate = (await call('GET', path)).json.book.reading_estimate;
+  assert.equal(estimate.pages_per_day, 17 / 7);
+  assert.equal(estimate.days_left, 7);
+  assert.equal(estimate.valid_until, addDays(dayAgo(0), 14));
 });
 
 test('ritmo respeita a janela de duas semanas e aceita um dia de diferença de fuso', async () => {
@@ -231,7 +254,7 @@ test('ritmo respeita a janela de duas semanas e aceita um dia de diferença de f
   const estimate = async () => (await call('GET', path)).json.book.reading_estimate;
   await call('POST', `${path}/progress`, { page: 30, on_day: dayAgo(13) });
   await call('POST', `${path}/progress`, { page: 100, on_day: dayAgo(-1) });
-  assert.deepEqual(await estimate(), { pages_per_day: 5, days_left: 20 });
+  assert.deepEqual(await estimate(), { pages_per_day: 5, days_left: 20, valid_until: addDays(dayAgo(-1), 14) });
   await call('POST', `${path}/progress`, { page: 105, on_day: dayAgo(-2) });
   assert.equal(await estimate(), null);
 });
@@ -246,32 +269,35 @@ test('ritmo aceita uma referência mais antiga quando só há um dia anotado na 
 
   await call('POST', `${path}/progress`, { page: 50, on_day: dayAgo(16) });
   await call('POST', `${path}/progress`, { page: 100, on_day: dayAgo(0) });
-  assert.deepEqual(await estimate(), { pages_per_day: 3.125, days_left: 32 });
+  assert.deepEqual(await estimate(), { pages_per_day: 3.125, days_left: 32, valid_until: addDays(dayAgo(0), 14) });
 
   const started = await newBook('Início há mais de duas semanas', { pages: 200 });
   const startedPath = `/books/${started.id}`;
   await call('PUT', `${startedPath}/shelf`, { status: 'reading', started_on: dayAgo(20) });
   await call('POST', `${startedPath}/progress`, { page: 100, on_day: dayAgo(0) });
-  assert.deepEqual((await call('GET', startedPath)).json.book.reading_estimate, { pages_per_day: 5, days_left: 20 });
+  assert.deepEqual((await call('GET', startedPath)).json.book.reading_estimate, { pages_per_day: 5, days_left: 20, valid_until: addDays(dayAgo(0), 14) });
 });
 
-test('histórico e previsão da releitura descartam o dia da conclusão anterior', async () => {
+test('histórico e previsão da releitura descartam o dia da conclusão anterior em linhas antigas ou empatadas', async () => {
   const book = await newBook('Releitura no mesmo dia', { pages: 200 });
   const path = `/books/${book.id}`;
   const detail = async () => (await call('GET', path)).json;
   await call('POST', `${path}/progress`, { page: 150, on_day: dayAgo(8) });
   await call('POST', `${path}/progress`, { page: 180, on_day: dayAgo(5) });
-  await call('POST', `${path}/logs`, { finished_on: dayAgo(5) });
+  const finished = await call('POST', `${path}/logs`, { finished_on: dayAgo(5) });
   assert.deepEqual((await detail()).progress, []);
 
   await call('POST', `${path}/progress`, { page: 20, on_day: dayAgo(5) });
+  // Linhas sem horário (migradas) ou no mesmo segundo da conclusão seguem a regra conservadora.
+  db.prepare('UPDATE progress SET created_at = NULL WHERE book_id = ? AND page = 180').run(book.id);
+  db.prepare('UPDATE progress SET created_at = ? WHERE book_id = ? AND page = 20').run(finished.json.created_at, book.id);
   await call('POST', `${path}/progress`, { page: 40, on_day: dayAgo(4) });
   const reread = await detail();
   assert.deepEqual(reread.progress.map((entry) => entry.page), [40]);
   assert.equal(reread.book.reading_estimate, null);
 
   await call('POST', `${path}/progress`, { page: 80, on_day: dayAgo(2) });
-  assert.deepEqual((await detail()).book.reading_estimate, { pages_per_day: 20, days_left: 6 });
+  assert.deepEqual((await detail()).book.reading_estimate, { pages_per_day: 20, days_left: 6, valid_until: addDays(dayAgo(2), 14) });
   await call('POST', `${path}/progress`, { page: 60, on_day: dayAgo(3) });
   assert.equal((await detail()).book.reading_estimate, null);
 });
@@ -281,14 +307,169 @@ test('um novo início após concluir filtra anotações antigas mesmo sem data d
   const path = `/books/${book.id}`;
   await call('POST', `${path}/progress`, { page: 150, on_day: dayAgo(6) });
   await call('POST', `${path}/progress`, { page: 180, on_day: dayAgo(0) });
-  await call('POST', `${path}/logs`, { rating: 8 });
+  const log = await call('POST', `${path}/logs`, { rating: 8 });
   const ambiguous = await call('POST', `${path}/progress`, { page: 10, on_day: dayAgo(0) });
-  assert.equal(ambiguous.json.progress_entry, null);
+  // Força empate exato de segundo no mesmo dia para testar o corte sem depender da borda do relógio.
+  db.prepare('UPDATE progress SET created_at = ? WHERE book_id = ? AND page = 10').run(log.json.created_at, book.id);
+  assert.equal(ambiguous.json.status, 'reading');
   const recorded = await call('POST', `${path}/progress`, { page: 30, on_day: dayAgo(-1) });
   const detail = (await call('GET', path)).json;
   assert.deepEqual(detail.progress, [recorded.json.progress_entry]);
   assert.equal(detail.progress[0].page, 30);
   assert.equal(detail.book.reading_estimate, null);
+});
+
+test('releitura iniciada no mesmo dia exibe progresso posterior à conclusão sem vazar leitura anterior', async () => {
+  const book = await newBook('Releitura Mesmo Dia Com Horário', { pages: 200 });
+  const path = `/books/${book.id}`;
+  const d0 = dayAgo(2);
+  const d1 = dayAgo(1);
+
+  await call('POST', `${path}/progress`, { page: 180, on_day: d0 });
+  const log = (await call('POST', `${path}/logs`, { finished_on: d0, rating: 8 })).json;
+  // Ajusta timestamps determinísticos: leitura anterior às 10:00, conclusão às 10:05.
+  db.prepare('UPDATE progress SET created_at = ? WHERE book_id = ? AND page = 180').run('2026-01-01 10:00:00', book.id);
+  db.prepare('UPDATE logs SET created_at = ? WHERE id = ?').run('2026-01-01 10:05:00', log.id);
+
+  // Volta para Lendo e registra página 12 no mesmo dia (created_at atual > 2026-01-01 10:05:00).
+  await call('PUT', `${path}/shelf`, { status: 'reading', on_day: d0 });
+  const firstReread = await call('POST', `${path}/progress`, { page: 12, on_day: d0 });
+  assert.equal(firstReread.status, 200);
+  assert.ok(firstReread.json.progress_entry, 'progress_entry deve existir na releitura no mesmo dia');
+  assert.equal(firstReread.json.progress_entry.page, 12);
+
+  // Empate no mesmo segundo da conclusão é descartado (regra conservadora para não vazar leitura anterior).
+  db.prepare(`INSERT INTO progress (book_id, page, on_day, created_at) VALUES (?, 99, ?, ?)`).run(book.id, d0, '2026-01-01 10:05:00');
+  // Linha legada (NULL) no mesmo dia também continua descartada.
+  db.prepare(`INSERT INTO progress (book_id, page, on_day, created_at) VALUES (?, 88, ?, NULL)`).run(book.id, d0);
+
+  const detail1 = (await call('GET', path)).json;
+  assert.deepEqual(detail1.progress.map((e) => e.page), [12]);
+  assert.equal(detail1.book.current_page, 12);
+
+  // No dia seguinte, página 32: home() e bookPage() usam pág. 12 como base (20 pág./dia), sem vazar pág. 180/99/88.
+  await call('POST', `${path}/progress`, { page: 32, on_day: d1 });
+  const detail2 = (await call('GET', path)).json;
+  assert.deepEqual(detail2.progress.map((e) => e.page), [32, 12]);
+  const homeBook = (await call('GET', '/home')).json.reading.find((b) => b.id === book.id);
+  assert.deepEqual(homeBook.reading_estimate, detail2.book.reading_estimate);
+  assert.equal(detail2.book.reading_estimate.pages_per_day, 20);
+
+  // Conclusão sem data no mesmo dia também libera progresso criado depois do log.
+  const undatedBook = await newBook('Releitura Sem Data Mesmo Dia', { pages: 120 });
+  const uPath = `/books/${undatedBook.id}`;
+  const logDay = db.prepare(`SELECT date(datetime('now', '-20 seconds'), 'localtime') AS d`).get().d;
+  await call('POST', `${uPath}/progress`, { page: 100, on_day: logDay });
+  const uLog = (await call('POST', `${uPath}/logs`, { rating: 9 })).json;
+  db.prepare(`UPDATE logs SET created_at = datetime('now', '-20 seconds') WHERE id = ?`).run(uLog.id);
+  db.prepare(`UPDATE progress SET created_at = datetime('now', '-40 seconds') WHERE book_id = ? AND page = 100`).run(undatedBook.id);
+  const uReread = await call('POST', `${uPath}/progress`, { page: 15, on_day: logDay });
+  assert.ok(uReread.json.progress_entry);
+  assert.equal(uReread.json.progress_entry.page, 15);
+  assert.deepEqual((await call('GET', uPath)).json.progress.map((e) => e.page), [15]);
+
+  // Backup JSON exporta e restaura progress.created_at mantendo a releitura no mesmo dia e idempotência.
+  const backup = (await call('GET', '/export.json')).json;
+  const exportedRows = backup.progress.filter((p) => p.book_id === book.id);
+  assert.ok(exportedRows.some((p) => p.page === 12 && typeof p.created_at === 'string'));
+  assert.ok(exportedRows.some((p) => p.page === 88 && p.created_at === null));
+
+  // Reimportação no mesmo banco não duplica nada.
+  const beforeCount = db.prepare('SELECT COUNT(*) AS n FROM progress WHERE book_id = ?').get(book.id).n;
+  const secondImport = await call('POST', '/import', JSON.stringify(backup));
+  assert.equal(secondImport.status, 200);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM progress WHERE book_id = ?').get(book.id).n, beforeCount);
+
+  // Restauração após apagar o livro preserva created_at válido, rejeita inválido como NULL e mantém histórico da releitura.
+  db.prepare('DELETE FROM books WHERE id = ?').run(book.id);
+  const tampered = {
+    ...backup,
+    books: backup.books.filter((b) => b.id === book.id),
+    shelf: backup.shelf.filter((s) => s.book_id === book.id),
+    logs: backup.logs.filter((l) => l.book_id === book.id),
+    progress: [
+      ...exportedRows,
+      { book_id: book.id, page: 77, on_day: d0, created_at: 'data-invalida', demo: 0 },
+    ],
+    quotes: [],
+    lists: [],
+    list_items: [],
+    collections: [],
+    collection_items: [],
+    favorites: [],
+    drops: [],
+    loans: [],
+  };
+  assert.equal((await call('POST', '/import', JSON.stringify(tampered))).status, 200);
+  assert.equal(db.prepare('SELECT created_at FROM progress WHERE book_id = ? AND page = 77').get(book.id).created_at, null);
+  assert.deepEqual((await call('GET', path)).json.progress.map((e) => e.page), [32, 12]);
+});
+
+test('cronômetro encerrado após concluir no mesmo dia grava created_at NULL e não vaza para releitura', async () => {
+  const book = await newBook('Cronômetro Tardio Releitura', { pages: 200 });
+  const path = `/books/${book.id}`;
+  const d0 = dayAgo(1);
+
+  await call('POST', `${path}/progress`, { page: 150, on_day: d0 });
+  const finished = (await call('POST', `${path}/logs`, { finished_on: d0, rating: 9 })).json;
+  db.prepare('UPDATE progress SET created_at = ? WHERE book_id = ? AND page = 150').run('2026-01-01 10:00:00', book.id);
+  db.prepare('UPDATE logs SET created_at = ? WHERE id = ?').run('2026-01-01 10:05:00', finished.id);
+
+  // Encerra o cronômetro depois de o livro já estar em status 'read' (fluxo do TimerControl).
+  const lateTimer = await call('POST', `${path}/progress`, {
+    page: 200,
+    on_day: d0,
+    start_page: 150,
+    duration_seconds: 1800,
+  });
+  assert.equal(lateTimer.status, 200);
+  assert.equal(lateTimer.json.status, 'read');
+  assert.equal(lateTimer.json.progress_entry, null);
+  const timerRow = db.prepare('SELECT created_at, duration_seconds FROM progress WHERE book_id = ? AND page = 200').get(book.id);
+  assert.equal(timerRow.created_at, null);
+  assert.equal(timerRow.duration_seconds, 1800);
+
+  // Inicia releitura no mesmo dia: o histórico deve começar vazio, sem vazar a sessão tardia.
+  await call('PUT', `${path}/shelf`, { status: 'reading', on_day: d0 });
+  assert.deepEqual((await call('GET', path)).json.progress, []);
+
+  // Novo progresso real na releitura aparece normalmente sem trazer a sessão tardia junto.
+  const rereadStep = await call('POST', `${path}/progress`, { page: 12, on_day: d0 });
+  assert.equal(rereadStep.status, 200);
+  assert.equal(rereadStep.json.progress_entry.page, 12);
+  assert.deepEqual((await call('GET', path)).json.progress.map((e) => e.page), [12]);
+});
+
+test('safeTimestamp normaliza ISO com T/Z para formato SQLite com espaço e rejeita datas inválidas', async () => {
+  assert.equal(safeTimestamp('2026-01-01 10:05:00'), '2026-01-01 10:05:00');
+  assert.equal(safeTimestamp('2026-01-01T10:00:00Z'), '2026-01-01 10:00:00');
+  assert.equal(safeTimestamp('2026-01-01T10:00:00.999Z'), '2026-01-01 10:00:00');
+  assert.equal(safeTimestamp(' 2026-01-01T10:00:00 '), '2026-01-01 10:00:00');
+  assert.equal(safeTimestamp('2026-02-30T10:00:00Z'), null);
+  assert.equal(safeTimestamp('2026-01-01T25:00:00Z'), null);
+  assert.equal(safeTimestamp('invalido'), null);
+  assert.equal(safeTimestamp(null), null);
+
+  // Progresso importado com ISO T/Z anterior à conclusão (com espaço) não vaza na comparação lexicográfica.
+  const book = await newBook('Import ISO Timestamp', { pages: 200 });
+  const d0 = dayAgo(1);
+  const backup = {
+    app: 'orelha',
+    books: [book],
+    shelf: [{ book_id: book.id, status: 'reading', current_page: 15, started_on: d0 }],
+    logs: [{ book_id: book.id, finished_on: d0, rating: 8, created_at: '2026-01-01 10:05:00' }],
+    progress: [
+      { book_id: book.id, page: 180, on_day: d0, created_at: '2026-01-01T10:00:00.500Z' },
+      { book_id: book.id, page: 15, on_day: d0, created_at: '2026-01-01T10:10:00Z' },
+    ],
+  };
+  assert.equal((await call('POST', '/import', JSON.stringify(backup))).status, 200);
+  const stored = db.prepare('SELECT page, created_at FROM progress WHERE book_id = ? ORDER BY page').all(book.id);
+  assert.deepEqual(stored.map((r) => [r.page, r.created_at]), [
+    [15, '2026-01-01 10:10:00'],
+    [180, '2026-01-01 10:00:00'],
+  ]);
+  assert.deepEqual((await call('GET', `/books/${book.id}`)).json.progress.map((e) => e.page), [15]);
 });
 
 test('reiniciar a leitura depois de marcar Lido pela API cria nova data de início', async () => {
@@ -301,7 +482,7 @@ test('reiniciar a leitura depois de marcar Lido pela API cria nova data de iníc
   await call('POST', `${path}/progress`, { page: 40, on_day: dayAgo(2) });
   const detail = (await call('GET', path)).json;
   assert.deepEqual(detail.progress.map((entry) => entry.page), [40]);
-  assert.deepEqual(detail.book.reading_estimate, { pages_per_day: 20, days_left: 8 });
+  assert.deepEqual(detail.book.reading_estimate, { pages_per_day: 20, days_left: 8, valid_until: addDays(dayAgo(2), 14) });
   await call('PUT', `${path}/shelf`, { status: 'read' });
   const progress = await call('POST', `${path}/progress`, { page: 20, on_day: dayAgo(0) });
   assert.equal(progress.json.started_on, dayAgo(0));
@@ -1775,6 +1956,149 @@ test('migração automática cria tabela loans em banco existente sem perder dad
   }
 });
 
+test('migração v3 adiciona progress.created_at em banco da 1.4.0 e banco antigo, é idempotente e mantém compatibilidade com 1.4.0', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { DatabaseSync } = await import('node:sqlite');
+
+  const runMigrationCheck = (dir, expectedPages) => {
+    const script = `
+      import assert from 'node:assert/strict';
+      const { db } = await import('./server/db.js');
+      const { addProgress, bookPage } = await import('./server/library.js');
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+      const cols = db.prepare('PRAGMA table_info(progress)').all();
+      const createdCol = cols.find((c) => c.name === 'created_at');
+      assert.ok(createdCol && createdCol.notnull === 0, 'created_at deve existir e aceitar NULL');
+      const existing = db.prepare('SELECT page, created_at FROM progress WHERE book_id = ? ORDER BY id').all('b1');
+      assert.deepEqual(existing.map((r) => ({ page: r.page, created_at: r.created_at })), ${JSON.stringify(expectedPages)});
+
+      // Simula código da versão anterior (1.4.0) gravando e lendo sem conhecer created_at.
+      db.prepare('INSERT INTO progress (book_id, page, on_day, start_page, duration_seconds) VALUES (?, ?, ?, ?, ?)')
+        .run('b1', 55, '2026-05-02', null, null);
+      const row140 = db.prepare('SELECT id, page, on_day, duration_seconds, created_at FROM progress WHERE page = 55').get();
+      assert.equal(row140.created_at, null);
+
+      // addProgress da versão atual preenche created_at.
+      const res = addProgress('b1', { page: 80, on_day: '2026-05-03' });
+      assert.ok(res.progress_entry && res.progress_entry.page === 80);
+      const rowNew = db.prepare('SELECT created_at FROM progress WHERE id = ?').get(res.progress_entry.id);
+      assert.match(rowNew.created_at, /^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/);
+      const page = await bookPage('b1');
+      assert.ok(page.progress.some((p) => p.page === 80));
+      db.close();
+    `;
+    execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: join(import.meta.dirname, '..'),
+      env: { ...process.env, ORELHA_DATA_DIR: dir, ORELHA_NO_ENRICH: '1', ORELHA_NO_QUOTES: '1' },
+      stdio: 'pipe',
+    });
+  };
+
+  // 1) Banco da 1.4.0 (user_version = 2, progress já tem start_page e duration_seconds, mas não created_at).
+  const dir140 = mkdtempSync(join(tmpdir(), 'orelha-mig-140-'));
+  try {
+    const db140 = new DatabaseSync(join(dir140, 'orelha.sqlite'));
+    db140.exec(`
+      CREATE TABLE books (id TEXT PRIMARY KEY, ol_key TEXT UNIQUE, title TEXT NOT NULL, title_is_pt INTEGER NOT NULL DEFAULT 0,
+        original_title TEXT, subtitle TEXT, authors TEXT NOT NULL DEFAULT '[]', year INTEGER, pages INTEGER, isbn TEXT, cover_id INTEGER,
+        cover_isbn TEXT, cover_file TEXT, color TEXT, description TEXT, subjects TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT 'openlibrary', user_edited INTEGER NOT NULL DEFAULT 0, details_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE shelf (book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE, status TEXT, liked INTEGER NOT NULL DEFAULT 0,
+        current_page INTEGER, started_on TEXT, owned_formats TEXT NOT NULL DEFAULT '[]', demo INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE progress (id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        page INTEGER NOT NULL, on_day TEXT NOT NULL, start_page INTEGER, duration_seconds INTEGER, demo INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO books (id, title, authors, pages, source) VALUES ('b1', 'Livro 1.4.0', '["Autora"]', 200, 'manual');
+      INSERT INTO shelf (book_id, status, current_page, started_on) VALUES ('b1', 'reading', 40, '2026-05-01');
+      INSERT INTO progress (book_id, page, on_day, start_page, duration_seconds) VALUES ('b1', 40, '2026-05-01', 10, 1200);
+      PRAGMA user_version = 2;
+    `);
+    db140.close();
+
+    runMigrationCheck(dir140, [{ page: 40, created_at: null }]);
+
+    // Idempotência: mesmo reduzindo user_version e reabrindo, a migração não falha nem perde dados.
+    const reopen = new DatabaseSync(join(dir140, 'orelha.sqlite'));
+    reopen.exec('PRAGMA user_version = 2');
+    reopen.close();
+    execFileSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      const { db } = await import('./server/db.js');
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM progress WHERE book_id = ?').get('b1').n, 3);
+      db.close();
+    `], {
+      cwd: join(import.meta.dirname, '..'),
+      env: { ...process.env, ORELHA_DATA_DIR: dir140, ORELHA_NO_ENRICH: '1', ORELHA_NO_QUOTES: '1' },
+      stdio: 'pipe',
+    });
+  } finally {
+    rmSync(dir140, { recursive: true, force: true });
+  }
+
+  // 2) Banco antigo pré-1.3.0 (user_version = 0, sem start_page/duration_seconds/created_at).
+  const dirOld = mkdtempSync(join(tmpdir(), 'orelha-mig-old-'));
+  try {
+    const dbOld = new DatabaseSync(join(dirOld, 'orelha.sqlite'));
+    dbOld.exec(`
+      CREATE TABLE books (id TEXT PRIMARY KEY, ol_key TEXT UNIQUE, title TEXT NOT NULL, title_is_pt INTEGER NOT NULL DEFAULT 0,
+        original_title TEXT, subtitle TEXT, authors TEXT NOT NULL DEFAULT '[]', year INTEGER, pages INTEGER, isbn TEXT, cover_id INTEGER,
+        cover_isbn TEXT, cover_file TEXT, color TEXT, description TEXT, subjects TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT 'openlibrary', user_edited INTEGER NOT NULL DEFAULT 0, details_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE shelf (book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE, status TEXT, liked INTEGER NOT NULL DEFAULT 0,
+        current_page INTEGER, started_on TEXT, demo INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE progress (id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        page INTEGER NOT NULL, on_day TEXT NOT NULL, demo INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO books (id, title, authors, pages, source) VALUES ('b1', 'Livro Antigo', '["Autora"]', 200, 'manual');
+      INSERT INTO shelf (book_id, status, current_page, started_on) VALUES ('b1', 'reading', 25, '2026-05-01');
+      INSERT INTO progress (book_id, page, on_day) VALUES ('b1', 25, '2026-05-01');
+      PRAGMA user_version = 0;
+    `);
+    dbOld.close();
+
+    runMigrationCheck(dirOld, [{ page: 25, created_at: null }]);
+  } finally {
+    rmSync(dirOld, { recursive: true, force: true });
+  }
+
+  // 3) Dois processos abrindo o banco v2 juntos não falham com duplicate column name.
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const execFileAsync = promisify(execFile);
+  const dirRace = mkdtempSync(join(tmpdir(), 'orelha-mig-race-'));
+  try {
+    const dbRace = new DatabaseSync(join(dirRace, 'orelha.sqlite'));
+    dbRace.exec(`
+      CREATE TABLE books (id TEXT PRIMARY KEY, ol_key TEXT UNIQUE, title TEXT NOT NULL, title_is_pt INTEGER NOT NULL DEFAULT 0,
+        original_title TEXT, subtitle TEXT, authors TEXT NOT NULL DEFAULT '[]', year INTEGER, pages INTEGER, isbn TEXT, cover_id INTEGER,
+        cover_isbn TEXT, cover_file TEXT, color TEXT, description TEXT, subjects TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT 'openlibrary', user_edited INTEGER NOT NULL DEFAULT 0, details_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')));
+      CREATE TABLE progress (id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        page INTEGER NOT NULL, on_day TEXT NOT NULL, start_page INTEGER, duration_seconds INTEGER, demo INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO books (id, title) VALUES ('b1', 'Corrida v2');
+      INSERT INTO progress (book_id, page, on_day) VALUES ('b1', 10, '2026-05-01');
+      PRAGMA user_version = 2;
+    `);
+    dbRace.close();
+
+    const openOnce = () => execFileAsync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      const { db } = await import('./server/db.js');
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+      db.close();
+    `], {
+      cwd: join(import.meta.dirname, '..'),
+      env: { ...process.env, ORELHA_DATA_DIR: dirRace, ORELHA_NO_ENRICH: '1', ORELHA_NO_QUOTES: '1' },
+    });
+    await Promise.all([openOnce(), openOnce()]);
+  } finally {
+    rmSync(dirRace, { recursive: true, force: true });
+  }
+});
+
 test('op_id e expected cobrem criação, edição e exclusão de registros do diário e exclusão de trechos', async () => {
   const book = await newBook('Diário Sync API', { pages: 240 });
   const other = await newBook('Outro Diário Sync');
@@ -1871,6 +2195,15 @@ test('op_id e expected cobrem criação, edição e exclusão de registros do di
   assert.equal(delAlreadyGone.json.already_deleted, true);
   assert.equal((await call('DELETE', '/logs/999999')).status, 404);
 
+  // PATCH de registro já apagado devolve 404 com code 'log_deleted'.
+  const patchDeleted = await call('PATCH', `/logs/${log1.json.id}`, {
+    rating: 7,
+    finished_on: '2026-12-12',
+    op_id: 'op-log-upd-deleted',
+  });
+  assert.equal(patchDeleted.status, 404);
+  assert.equal(patchDeleted.json.code, 'log_deleted');
+
   // DELETE de trecho com op_id é idempotente.
   const quote = (await call('POST', `/books/${book.id}/quotes`, { text: 'Trecho temporário', page: 12 })).json;
   const delQ1 = await call('DELETE', `/quotes/${quote.id}?op_id=op-quote-del-1`);
@@ -1878,4 +2211,155 @@ test('op_id e expected cobrem criação, edição e exclusão de registros do di
   assert.equal(delQ1.status, 200);
   assert.equal(delQ2.status, 200);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM quotes WHERE id = ?').get(quote.id).n, 0);
+});
+
+test('GET /books/:id devolve confirmed_op_id nas linhas de progresso gravadas com op_id e preserva registros iguais de ops distintas', async () => {
+  const book = await newBook('Progresso Com OpId', { pages: 300 });
+  const path = `/books/${book.id}`;
+  await call('POST', `${path}/progress`, { page: 20, on_day: '2026-12-01' });
+  await call('POST', `${path}/progress`, { page: 40, on_day: '2026-12-02', op_id: 'op-prog-a' });
+  await call('POST', `${path}/progress`, { page: 40, on_day: '2026-12-02', op_id: 'op-prog-b' });
+
+  const detail = (await call('GET', path)).json;
+  assert.equal(detail.progress.length, 3);
+  assert.equal(detail.progress[0].confirmed_op_id, 'op-prog-b');
+  assert.equal(detail.progress[1].confirmed_op_id, 'op-prog-a');
+  assert.equal('confirmed_op_id' in detail.progress[2], false);
+});
+
+test('restauração JSON conta progress_added apenas nas linhas novas', async () => {
+  const book = await newBook('Backup Progresso Contador', { pages: 250 });
+  await call('POST', `/books/${book.id}/progress`, { page: 30, on_day: '2026-10-01' });
+  await call('POST', `/books/${book.id}/progress`, { page: 75, on_day: '2026-10-02' });
+  await call('POST', `/books/${book.id}/progress`, { page: 120, on_day: '2026-10-03' });
+
+  const full = (await call('GET', '/export.json')).json;
+  const subset = {
+    ...full,
+    books: full.books.filter((b) => b.id === book.id),
+    shelf: full.shelf.filter((s) => s.book_id === book.id),
+    logs: [],
+    progress: full.progress.filter((p) => p.book_id === book.id),
+    quotes: [],
+    lists: [],
+    list_items: [],
+    collections: [],
+    collection_items: [],
+    favorites: [],
+    drops: [],
+    loans: [],
+  };
+
+  db.prepare('DELETE FROM books WHERE id = ?').run(book.id);
+  const first = (await call('POST', '/import', JSON.stringify(subset))).json;
+  assert.equal(first.progress_added, 3);
+
+  const second = (await call('POST', '/import', JSON.stringify(subset))).json;
+  assert.equal(second.progress_added, 0);
+});
+
+test('restauração JSON deduplica empréstimo editado/devolvido por created_at, trata dois empréstimos e fallback sem created_at', async () => {
+  const book = await newBook('Empréstimo Dedup JSON', { pages: 220 });
+  await call('PUT', `/books/${book.id}/shelf`, { owned_formats: ['physical'] });
+  const loan1 = (await call('POST', `/books/${book.id}/loans`, {
+    borrower: 'Ana',
+    lent_on: '2026-05-01',
+    notes: 'Original',
+  })).json;
+  db.prepare('UPDATE loans SET created_at = ? WHERE id = ?').run('2026-05-01 12:00:00', loan1.id);
+
+  // Exporta backup enquanto o empréstimo ainda está ativo para "Ana".
+  const full = (await call('GET', '/export.json')).json;
+  const oldBackup = {
+    ...full,
+    books: full.books.filter((b) => b.id === book.id),
+    shelf: full.shelf.filter((s) => s.book_id === book.id),
+    loans: full.loans.filter((ln) => ln.book_id === book.id),
+    logs: [],
+    progress: [],
+    quotes: [],
+    lists: [],
+    list_items: [],
+    collections: [],
+    collection_items: [],
+    favorites: [],
+    drops: [],
+  };
+
+  // Renomeia destinatário, altera data e devolve localmente.
+  await call('PATCH', `/loans/${loan1.id}`, {
+    borrower: 'Ana Paula',
+    lent_on: '2026-05-02',
+    notes: 'Editado localmente',
+  });
+  await call('POST', `/loans/${loan1.id}/return`, { returned_on: '2026-05-10' });
+
+  // Reimportar o backup antigo NÃO cria um segundo empréstimo ativo nem sobrescreve as edições locais.
+  assert.equal((await call('POST', '/import', JSON.stringify(oldBackup))).status, 200);
+  const afterRename = (await call('GET', `/books/${book.id}`)).json;
+  assert.equal(afterRename.loans.length, 1);
+  assert.equal(afterRename.book.active_loan, null);
+  assert.equal(afterRename.loans[0].borrower, 'Ana Paula');
+  assert.equal(afterRename.loans[0].lent_on, '2026-05-02');
+  assert.equal(afterRename.loans[0].returned_on, '2026-05-10');
+  assert.equal(afterRename.loans[0].notes, 'Editado localmente');
+
+  // Dois empréstimos no mesmo livro (created_at distintos): backup traz o novo e preserva o existente.
+  const twoLoansBackup = {
+    ...oldBackup,
+    loans: [
+      ...oldBackup.loans,
+      {
+        book_id: book.id,
+        borrower: 'Carlos',
+        lent_on: '2026-06-01',
+        returned_on: '2026-06-15',
+        notes: 'Segundo empréstimo',
+        demo: 0,
+        created_at: '2026-06-01 15:00:00',
+      },
+    ],
+  };
+  assert.equal((await call('POST', '/import', JSON.stringify(twoLoansBackup))).status, 200);
+  const afterTwo = (await call('GET', `/books/${book.id}`)).json;
+  assert.equal(afterTwo.loans.length, 2);
+  assert.deepEqual(afterTwo.loans.map((l) => l.borrower).sort(), ['Ana Paula', 'Carlos']);
+
+  // Dois empréstimos no mesmo segundo: prefere o candidato que também bate em borrower/lent_on.
+  const sameSecBook = await newBook('Empate Segundo Empréstimo', { pages: 180 });
+  await call('PUT', `/books/${sameSecBook.id}/shelf`, { owned_formats: ['physical'] });
+  const lA = (await call('POST', `/books/${sameSecBook.id}/loans`, { borrower: 'Diana', lent_on: '2026-07-01' })).json;
+  await call('POST', `/loans/${lA.id}/return`, { returned_on: '2026-07-05' });
+  const lB = (await call('POST', `/books/${sameSecBook.id}/loans`, { borrower: 'Eva', lent_on: '2026-07-06' })).json;
+  await call('POST', `/loans/${lB.id}/return`, { returned_on: '2026-07-09' });
+  db.prepare('UPDATE loans SET created_at = ? WHERE id IN (?, ?)').run('2026-07-06 10:00:00', lA.id, lB.id);
+  // Edita só Diana -> Diana Silva e reimporta backup com ambos no mesmo segundo.
+  await call('PATCH', `/loans/${lA.id}`, { borrower: 'Diana Silva' });
+  const sameSecBackup = {
+    app: 'orelha',
+    books: [sameSecBook],
+    shelf: [{ book_id: sameSecBook.id, status: null, owned_formats: '["physical"]' }],
+    loans: [
+      { book_id: sameSecBook.id, borrower: 'Diana', lent_on: '2026-07-01', returned_on: null, created_at: '2026-07-06 10:00:00' },
+      { book_id: sameSecBook.id, borrower: 'Eva', lent_on: '2026-07-06', returned_on: null, created_at: '2026-07-06 10:00:00' },
+    ],
+  };
+  assert.equal((await call('POST', '/import', JSON.stringify(sameSecBackup))).status, 200);
+  const afterTie = (await call('GET', `/books/${sameSecBook.id}`)).json;
+  assert.equal(afterTie.loans.length, 2);
+  assert.equal(afterTie.book.active_loan, null);
+
+  // Backup sem created_at continua casando por borrower + lent_on.
+  const noCreatedBackup = {
+    app: 'orelha',
+    books: [book],
+    shelf: [{ book_id: book.id, status: null, owned_formats: '["physical"]' }],
+    loans: [
+      { book_id: book.id, borrower: 'Ana Paula', lent_on: '2026-05-02', returned_on: null },
+    ],
+  };
+  assert.equal((await call('POST', '/import', JSON.stringify(noCreatedBackup))).status, 200);
+  const afterNoCreated = (await call('GET', `/books/${book.id}`)).json;
+  assert.equal(afterNoCreated.loans.length, 2);
+  assert.equal(afterNoCreated.book.active_loan, null);
 });
