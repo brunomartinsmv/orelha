@@ -62,8 +62,8 @@ verificar() {
 
   [ -n "$TAILNET_HOST" ] && [ "$TAILNET_HOST" != "seu-mac.tailnet-exemplo.ts.net" ] \
     || falha "Preencha tailnetHost no config.json com o nome da máquina na tailnet."
-  local aparelhos="$("$NODE" -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(Object.values(c.allowedDevices || {}).flat().length)' "$PROJECT/config.json")"
-  (( aparelhos > 0 )) || falha "allowedDevices está vazio no config.json: nenhum aparelho conseguiria entrar."
+  local aparelhos
+  aparelhos="$("$NODE" "$PROJECT/scripts/servico-lib.js" validate-devices "$PROJECT/config.json")" || exit 1
   ok "config.json: $TAILNET_HOST:$PUBLIC_PORT, $aparelhos IP(s) liberado(s)"
 
   # Um worktree some quando é removido, e os dados em data/ iriam junto.
@@ -131,7 +131,7 @@ checar_porta() {
 }
 
 # Caminhos com &, < ou > quebrariam o XML do plist.
-xml() { local s="$1"; s="${s//&/&amp;}"; s="${s//</&lt;}"; s="${s//>/&gt;}"; print -r -- "$s"; }
+xml() { local s="$1"; s="${s//&/&amp;}"; s="${s//</&lt;}"; s="${s//>/&gt;}"; printf '%s\n' "$s"; }
 
 # Limita o crescimento de data/orelha.log no macOS (copytruncate preserva o descritor aberto pelo launchd).
 LOG_MAX_BYTES=5242880
@@ -145,8 +145,11 @@ rotacionar_log() {
 }
 
 escrever_plists() {
-  local dir="$1" node="$(xml "$NODE")" projeto="$(xml "$PROJECT")" log="$(xml "$LOG")" ambiente=""
-  [ -z "$RCLONE" ] || ambiente="<key>EnvironmentVariables</key><dict><key>ORELHA_RCLONE</key><string>$(xml "$RCLONE")</string></dict>"
+  local dir="$1" node="$(xml "$NODE")" projeto="$(xml "$PROJECT")" log="$(xml "$LOG")" ambiente="" env_itens=""
+  [ -z "$RCLONE" ] || env_itens="${env_itens}<key>ORELHA_RCLONE</key><string>$(xml "$RCLONE")</string>"
+  [ -z "${ORELHA_BACKUP_DIR:-}" ] || env_itens="${env_itens}<key>ORELHA_BACKUP_DIR</key><string>$(xml "$ORELHA_BACKUP_DIR")</string>"
+  [ -z "${ORELHA_BACKUP_MANTER:-}" ] || env_itens="${env_itens}<key>ORELHA_BACKUP_MANTER</key><string>$(xml "$ORELHA_BACKUP_MANTER")</string>"
+  [ -z "$env_itens" ] || ambiente="<key>EnvironmentVariables</key><dict>${env_itens}</dict>"
   cat > "$dir/$LABEL.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -289,12 +292,43 @@ reiniciar() {
 
 backup() { rotacionar_log; "$NODE" "$PROJECT/scripts/backup.js"; }
 
+# Descobre a porta HTTPS publicada para 127.0.0.1:$PORT a partir de `tailscale serve status --json`.
+# Retorna 0 imprimindo a porta a desligar, ou 2 se PUBLIC_PORT estiver em uso por outro serviço.
+porta_publicada() {
+  local json="${1-}"
+  if [ "$#" -eq 0 ]; then
+    json="$("$TAILSCALE" serve status --json 2>/dev/null || true)"
+  fi
+  printf '%s' "$json" | "$NODE" "$PROJECT/scripts/servico-lib.js" published-port "$PORT" "$PUBLIC_PORT"
+}
+
 remover() {
   launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
   launchctl bootout "$DOMAIN/$BACKUP_LABEL" 2>/dev/null || true
   rm -f "$PLIST" "$BACKUP_PLIST"
-  if [ -n "$TAILSCALE" ]; then "$TAILSCALE" serve --https="$PUBLIC_PORT" off 2>/dev/null || true; fi
-  echo "Serviço removido. Seus dados continuam em $PROJECT/data."
+  local publicacao_removida=0
+  if [ -n "$TAILSCALE" ]; then
+    local porta_serve="" status_porta=0
+    porta_serve="$(porta_publicada)" || status_porta=$?
+    if [ "$status_porta" -eq 2 ]; then
+      aviso "Nenhuma publicação HTTPS do Tailscale aponta para http://127.0.0.1:$PORT, e a porta $PUBLIC_PORT está em uso por outro serviço; o tailscale serve não foi alterado. Confira com: tailscale serve status"
+    else
+      if [ "$status_porta" -ne 0 ] || [ -z "$porta_serve" ]; then porta_serve="$PUBLIC_PORT"; fi
+      if "$TAILSCALE" serve --https="$porta_serve" off; then
+        ok "Publicação HTTPS na porta $porta_serve removida do Tailscale"
+        publicacao_removida=1
+      else
+        aviso "Não consegui remover a publicação HTTPS na porta $porta_serve no Tailscale. Desligue manualmente com: tailscale serve --https=$porta_serve off"
+      fi
+    fi
+  fi
+  if [ "$publicacao_removida" -eq 1 ]; then
+    echo "Serviço e publicação removidos. Seus dados continuam em $PROJECT/data."
+  elif [ -n "$TAILSCALE" ]; then
+    echo "Serviço local removido, mas a publicação do Tailscale não foi removida. Seus dados continuam em $PROJECT/data."
+  else
+    echo "Serviço local removido. Seus dados continuam em $PROJECT/data."
+  fi
 }
 
 status() {

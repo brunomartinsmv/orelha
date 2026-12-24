@@ -12,7 +12,7 @@ const DOC_FIELDS = [
   'ratings_average', 'ratings_count', 'readinglog_count', 'author_alternative_name',
 ].join(',');
 
-const NOISE_SUBJECT = /^(fiction$|ficção$|novel$|novels$|literature$|general$|large type|accessible|protected|in library|overdrive|open_syllabus|nyt:|new york times|reading level|internet archive|lending library|spanish language|translations|english |american |long now|ficción$|roman$|fiction,? general|award|staff picks|thesis|textbooks)/i;
+const NOISE_SUBJECT = /^(fiction$|ficção$|novel$|novels$|literature$|general$|large type|accessible|protected|in library|overdrive|open_syllabus|open library staff picks|nyt:|new york times|reading level|internet archive|lending library|spanish language|translations|english |american |long now|ficción$|roman$|fiction,? general|award|staff picks|thesis|textbooks)/i;
 
 export function cleanSubjects(subjects = []) {
   const seen = new Set();

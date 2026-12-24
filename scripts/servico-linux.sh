@@ -73,8 +73,7 @@ verificar() {
   [ -n "$TAILNET_HOST" ] && [ "$TAILNET_HOST" != "seu-mac.tailnet-exemplo.ts.net" ] \
     || falha "Preencha tailnetHost no config.json com o nome da máquina na tailnet."
   local aparelhos
-  aparelhos="$("$NODE" -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(Object.values(c.allowedDevices || {}).flat().length)' "$PROJECT/config.json")"
-  (( aparelhos > 0 )) || falha "allowedDevices está vazio no config.json: nenhum aparelho conseguiria entrar."
+  aparelhos="$("$NODE" "$PROJECT/scripts/servico-lib.js" validate-devices "$PROJECT/config.json")" || exit 1
   ok "config.json: $TAILNET_HOST:$PUBLIC_PORT, $aparelhos IP(s) liberado(s)"
 
   # Um worktree some quando é removido, e os dados em data/ iriam junto.
@@ -167,12 +166,19 @@ sd_quote() {
 
 escrever_units() {
   local dir="$1"
-  local node_q proj_q entry_q backup_q env_rclone_q
+  local node_q proj_q entry_q backup_q env_rclone_q env_lines
   node_q="$(sd_quote "$NODE")"
   proj_q="$(sd_quote "$PROJECT")"
   entry_q="$(sd_quote "$PROJECT/server/index.js")"
   backup_q="$(sd_quote "$PROJECT/scripts/backup.js")"
   env_rclone_q="$(sd_quote "ORELHA_RCLONE=$RCLONE")"
+  env_lines="Environment=$env_rclone_q"
+  if [ -n "${ORELHA_BACKUP_DIR:-}" ]; then
+    env_lines+=$'\n'"Environment=$(sd_quote "ORELHA_BACKUP_DIR=$ORELHA_BACKUP_DIR")"
+  fi
+  if [ -n "${ORELHA_BACKUP_MANTER:-}" ]; then
+    env_lines+=$'\n'"Environment=$(sd_quote "ORELHA_BACKUP_MANTER=$ORELHA_BACKUP_MANTER")"
+  fi
   cat > "$dir/$UNIT" <<UNIT
 [Unit]
 Description=Orelha, diário de leitura
@@ -195,7 +201,7 @@ Description=Orelha, backup diário do banco
 [Service]
 Type=oneshot
 ExecStart=$node_q $backup_q
-Environment=$env_rclone_q
+$env_lines
 WorkingDirectory=$proj_q
 Nice=10
 $HARDENING
@@ -308,12 +314,43 @@ reiniciar() {
 
 backup() { "$NODE" "$PROJECT/scripts/backup.js"; }
 
+# Descobre a porta HTTPS publicada para 127.0.0.1:$PORT a partir de `tailscale serve status --json`.
+# Retorna 0 imprimindo a porta a desligar, ou 2 se PUBLIC_PORT estiver em uso por outro serviço.
+porta_publicada() {
+  local json="${1-}"
+  if [ "$#" -eq 0 ]; then
+    json="$("$TAILSCALE" serve status --json 2>/dev/null || true)"
+  fi
+  printf '%s' "$json" | "$NODE" "$PROJECT/scripts/servico-lib.js" published-port "$PORT" "$PUBLIC_PORT"
+}
+
 remover() {
   systemctl --user disable --now "$UNIT" "$BACKUP_TIMER" 2>/dev/null || true
   rm -f "$UNIT_FILE" "$UNIT_DIR/$BACKUP_UNIT" "$UNIT_DIR/$BACKUP_TIMER"
   systemctl --user daemon-reload
-  if [ -n "$TAILSCALE" ]; then "$TAILSCALE" serve --https="$PUBLIC_PORT" off 2>/dev/null || true; fi
-  echo "Serviço removido. Seus dados continuam em $PROJECT/data. O linger continua ligado (sudo loginctl disable-linger $USER desliga)."
+  local publicacao_removida=0
+  if [ -n "$TAILSCALE" ]; then
+    local porta_serve="" status_porta=0
+    porta_serve="$(porta_publicada)" || status_porta=$?
+    if [ "$status_porta" -eq 2 ]; then
+      aviso "Nenhuma publicação HTTPS do Tailscale aponta para http://127.0.0.1:$PORT, e a porta $PUBLIC_PORT está em uso por outro serviço; o tailscale serve não foi alterado. Confira com: tailscale serve status"
+    else
+      if [ "$status_porta" -ne 0 ] || [ -z "$porta_serve" ]; then porta_serve="$PUBLIC_PORT"; fi
+      if "$TAILSCALE" serve --https="$porta_serve" off; then
+        ok "Publicação HTTPS na porta $porta_serve removida do Tailscale"
+        publicacao_removida=1
+      else
+        aviso "Não consegui remover a publicação HTTPS na porta $porta_serve no Tailscale. Desligue manualmente com: tailscale serve --https=$porta_serve off"
+      fi
+    fi
+  fi
+  if [ "$publicacao_removida" -eq 1 ]; then
+    echo "Serviço e publicação removidos. Seus dados continuam em $PROJECT/data. O linger continua ligado (sudo loginctl disable-linger $USER desliga)."
+  elif [ -n "$TAILSCALE" ]; then
+    echo "Serviço local removido, mas a publicação do Tailscale não foi removida. Seus dados continuam em $PROJECT/data. O linger continua ligado (sudo loginctl disable-linger $USER desliga)."
+  else
+    echo "Serviço local removido. Seus dados continuam em $PROJECT/data. O linger continua ligado (sudo loginctl disable-linger $USER desliga)."
+  fi
 }
 
 status() {

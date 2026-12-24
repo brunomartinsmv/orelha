@@ -152,7 +152,7 @@ Para lançar uma versão:
 ## Segurança, backups e privacidade
 
 - **Acesso restrito por aparelho:** requisições vindas do `tailscale serve` trazem o IP real do cliente no final de `X-Forwarded-For`; dispositivos fora de `allowedDevices`, `Host` desconhecidos (proteção contra *DNS rebinding*) ou escritas de outras origens recebem `403 Forbidden`.
-- **Backups automáticos (e espelho na nuvem, se quiser):** ficam em `~/.local/share/orelha/backups` no Linux e em `~/Library/Application Support/Orelha/backups` no macOS (ou em `ORELHA_BACKUP_DIR`). Para manter uma cópia fora do computador, configure um remoto no [rclone](https://rclone.org) (ex.: Google Drive com `scope = drive.file`) e adicione `"backupRemoto": "gdrive:Orelha/backups"` no `config.json`: cada backup diário espelha a pasta lá.
+- **Backups automáticos (e espelho na nuvem, se quiser):** ficam em `~/.local/share/orelha/backups` no Linux e em `~/Library/Application Support/Orelha/backups` no macOS, guardando as últimas 30 cópias. Para personalizar a pasta ou a retenção também no backup diário agendado, defina `ORELHA_BACKUP_DIR` e/ou `ORELHA_BACKUP_MANTER` ao rodar `scripts/servico.sh instalar` ou `scripts/servico-linux.sh instalar` (para mudar depois, rode `instalar` novamente com os novos valores). Para manter uma cópia fora do computador, configure um remoto no [rclone](https://rclone.org) (ex.: Google Drive com `scope = drive.file`) e adicione `"backupRemoto": "gdrive:Orelha/backups"` no `config.json`: cada backup diário espelha a pasta lá.
 - **Seus dados ficam com você:** o banco reside em `data/orelha.sqlite` e as capas em `data/covers/` (ambos ignorados pelo Git).
 - **Consultas externas mínimas:** metadados e capas vêm da **Open Library** (e da **BrasilAPI** para ISBNs nacionais ausentes lá), sempre cacheados localmente. O texto digitado na busca também vai para a **Apple Books** (`itunes.apple.com`). Se você ligar *Capas da Apple Books* em Ajustes, o título, o autor e o ISBN dos livros sem capa também vão para lá; a opção vem desligada porque a Apple libera as imagens só para divulgar a loja. A descoberta e atualização de coleções/séries consulta apenas títulos, autores e chaves da Open Library no **Wikidata** (`query.wikidata.org`) e na Open Library (também com cache local). A epígrafe da página inicial consulta apenas títulos e nomes de autores no **Wikiquote em português** (cache de 30 dias). Suas notas, resenhas, datas, empréstimos e trechos pessoais nunca saem da sua máquina.
 
@@ -192,6 +192,7 @@ Para lançar uma versão:
 │   ├── seed-demo.js             # Popula dados de demonstração
 │   ├── backup.js                # Backup íntegro do SQLite + capas e espelhamento via rclone
 │   ├── import-home-catalogue.js # Utilitário de importação de catálogo JSON em lote
+│   ├── servico-lib.js           # Validação de allowedDevices e detecção da porta do tailscale serve
 │   ├── servico.sh               # Implantação no macOS: LaunchAgent, tailscale serve, atualização
 │   └── servico-linux.sh         # Implantação no Linux: systemd de usuário, tailscale serve, atualização
 ├── site/                        # Landing page estática publicada no GitHub Pages

@@ -9,6 +9,7 @@ import { HttpError } from './library.js';
 import { importData } from './importers.js';
 import { fetchAppleCover } from './apple-covers.js';
 import { appleCoversEnabled } from './library/settings.js';
+import { genresOf, isTechnicalSubject } from './recommend.js';
 import { USER_AGENT, VERSION } from './version.js';
 
 const PUBLIC_DIR = join(import.meta.dirname, '..', 'public');
@@ -103,7 +104,7 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
     summary: query.get('summary') === '1',
     forceRefresh: query.get('refresh') === '1',
   }));
-  route('PATCH', '/api/books/:id', ({ params, body }) => lib.updateBook(params.id, body));
+  route('PATCH', '/api/books/:id', ({ params, body }) => lib.updateBook(params.id, preserveHiddenSubjects(params.id, body)));
   route('PUT', '/api/books/:id/shelf', ({ params, body }) => lib.updateShelf(params.id, body));
   route('POST', '/api/books/:id/progress', ({ params, body }) => lib.addProgress(params.id, body));
   route('POST', '/api/books/:id/logs', ({ params, body }) => lib.createLog(params.id, body));
@@ -239,6 +240,30 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
     }
   });
   return server;
+}
+
+function preserveHiddenSubjects(bookId, body) {
+  if (!body || typeof body !== 'object' || body.subjects === undefined) return body;
+  const existing = lib.getBookRow(bookId);
+  if (!existing) return body;
+  let stored = [];
+  try { stored = JSON.parse(existing.subjects || '[]'); } catch { stored = []; }
+  const hidden = stored.filter((s) => isTechnicalSubject(s) && !genresOf([s]).length);
+  if (!hidden.length) return body;
+  const incoming = body.subjects === null
+    ? []
+    : (Array.isArray(body.subjects) ? body.subjects : String(body.subjects).split(/[,;]/))
+      .map((item) => String(item ?? '').trim())
+      .filter(Boolean);
+  const seen = new Set(incoming.map((s) => s.toLowerCase()));
+  const merged = [...incoming];
+  for (const tag of hidden) {
+    const key = String(tag).trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(tag);
+  }
+  return { ...body, subjects: merged };
 }
 
 function sendJson(res, status, data, extraHeaders = {}) {
