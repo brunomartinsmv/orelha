@@ -26,6 +26,7 @@ after(() => {
 });
 
 const HAS_ZSH = spawnSync('zsh', ['--version'], { stdio: 'ignore' }).status === 0;
+const HAS_SYSTEMD_ANALYZE = spawnSync('systemd-analyze', ['--version'], { stdio: 'ignore' }).status === 0;
 const MAC_SHELL = HAS_ZSH ? 'zsh' : 'bash';
 
 function writeExecutable(filePath, content) {
@@ -72,6 +73,8 @@ function createSandboxProject({ config, mocks = {}, macScript = false }) {
     XDG_CONFIG_HOME: join(home, '.config'),
     PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`,
   };
+  delete env.ORELHA_BACKUP_DIR;
+  delete env.ORELHA_BACKUP_MANTER;
   return {
     root,
     proj,
@@ -98,7 +101,26 @@ test('selectPublishedPort acha a porta HTTPS do Orelha, ignora outros serviços 
       'host.tailnet.ts.net:9000': { Handlers: { '/': { Proxy: 'http://127.0.0.1:41730' } } },
     },
   };
-  assert.deepEqual(selectPublishedPort(JSON.stringify(multi), 4173, 8443), { port: '9443', source: 'detected' });
+  assert.deepEqual(selectPublishedPort(JSON.stringify(multi), 4173, 8443), {
+    port: '9443',
+    ports: ['9443'],
+    source: 'detected',
+  });
+
+  // Orelha publicado exclusivamente em mais de uma porta -> retorna todas (com PUBLIC_PORT primeiro), sem tocar 443.
+  const twoPorts = {
+    TCP: { '443': { HTTPS: true }, '8443': { HTTPS: true }, '9443': { HTTPS: true } },
+    Web: {
+      'host.tailnet.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } },
+      'host.tailnet.ts.net:9443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:4173' } } },
+      'host.tailnet.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:4173' } } },
+    },
+  };
+  assert.deepEqual(selectPublishedPort(twoPorts, 4173, 8443), {
+    port: '8443',
+    ports: ['8443', '9443'],
+    source: 'detected',
+  });
 
   // Ignora porta HTTP simples (não HTTPS) e encaminhamento TCP bruto.
   const httpAndTcp = {
@@ -110,7 +132,7 @@ test('selectPublishedPort acha a porta HTTPS do Orelha, ignora outros serviços 
       'host.tailnet.ts.net:80': { Handlers: { '/': { Proxy: 'http://127.0.0.1:4173' } } },
     },
   };
-  assert.deepEqual(selectPublishedPort(httpAndTcp, 4173, 8443), { port: null, source: 'conflict' });
+  assert.deepEqual(selectPublishedPort(httpAndTcp, 4173, 8443), { port: null, ports: [], source: 'conflict' });
 
   // Porta compartilhada com outro caminho (/admin) não é considerada exclusiva do Orelha.
   const sharedPort = {
@@ -124,7 +146,7 @@ test('selectPublishedPort acha a porta HTTPS do Orelha, ignora outros serviços 
       },
     },
   };
-  assert.deepEqual(selectPublishedPort(sharedPort, 4173, 8443), { port: null, source: 'conflict' });
+  assert.deepEqual(selectPublishedPort(sharedPort, 4173, 8443), { port: null, ports: [], source: 'conflict' });
 
   // PUBLIC_PORT ocupada por outro serviço e Orelha não encontrado -> não desliga a porta alheia.
   const otherOnPublicPort = {
@@ -133,7 +155,7 @@ test('selectPublishedPort acha a porta HTTPS do Orelha, ignora outros serviços 
       'host.tailnet.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } },
     },
   };
-  assert.deepEqual(selectPublishedPort(otherOnPublicPort, 4173, 8443), { port: null, source: 'conflict' });
+  assert.deepEqual(selectPublishedPort(otherOnPublicPort, 4173, 8443), { port: null, ports: [], source: 'conflict' });
 
   // Outro serviço apenas na 443, nada na 8443 -> fallback para PUBLIC_PORT (8443), nunca toca 443.
   const otherOn443Only = {
@@ -142,12 +164,22 @@ test('selectPublishedPort acha a porta HTTPS do Orelha, ignora outros serviços 
       'host.tailnet.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } },
     },
   };
-  assert.deepEqual(selectPublishedPort(otherOn443Only, 4173, 8443), { port: '8443', source: 'fallback' });
+  assert.deepEqual(selectPublishedPort(otherOn443Only, 4173, 8443), {
+    port: '8443',
+    ports: ['8443'],
+    source: 'fallback',
+  });
 
-  // JSON vazio, inválido ou ausente -> fallback para PUBLIC_PORT.
-  assert.deepEqual(selectPublishedPort('{}', 4173, 8443), { port: '8443', source: 'fallback' });
-  assert.deepEqual(selectPublishedPort('', 4173, 8443), { port: '8443', source: 'fallback' });
-  assert.deepEqual(selectPublishedPort('não-é-json', 4173, 8443), { port: '8443', source: 'fallback' });
+  // JSON válido vazio (`{}` ou `null`) -> fallback seguro para PUBLIC_PORT.
+  assert.deepEqual(selectPublishedPort('{}', 4173, 8443), { port: '8443', ports: ['8443'], source: 'fallback' });
+  assert.deepEqual(selectPublishedPort('null', 4173, 8443), { port: '8443', ports: ['8443'], source: 'fallback' });
+  assert.deepEqual(selectPublishedPort(null, 4173, 8443), { port: '8443', ports: ['8443'], source: 'fallback' });
+
+  // Saída vazia, JSON inválido ou tipo inesperado -> não cai em fallback (não arrisca desligar outro serviço).
+  assert.deepEqual(selectPublishedPort('', 4173, 8443), { port: null, ports: [], source: 'invalid' });
+  assert.deepEqual(selectPublishedPort('   ', 4173, 8443), { port: null, ports: [], source: 'invalid' });
+  assert.deepEqual(selectPublishedPort('não-é-json', 4173, 8443), { port: null, ports: [], source: 'invalid' });
+  assert.deepEqual(selectPublishedPort('[]', 4173, 8443), { port: null, ports: [], source: 'invalid' });
 
   // Named Tailscale Service (svc:*) é ignorado.
   const namedService = {
@@ -158,7 +190,11 @@ test('selectPublishedPort acha a porta HTTPS do Orelha, ignora outros serviços 
       },
     },
   };
-  assert.deepEqual(selectPublishedPort(namedService, 4173, 8443), { port: '8443', source: 'fallback' });
+  assert.deepEqual(selectPublishedPort(namedService, 4173, 8443), {
+    port: '8443',
+    ports: ['8443'],
+    source: 'fallback',
+  });
 });
 
 test('remover() nos dois scripts usa a porta detectada no tailscale, protege porta alheia e avisa se off falhar', () => {
@@ -183,6 +219,10 @@ test('remover() nos dois scripts usa a porta detectada no tailscale, protege por
         tailscale: `#!/usr/bin/env bash
 echo "$*" >> "$TS_LOG"
 if [ "$1" = "serve" ] && [ "$2" = "status" ] && [ "$3" = "--json" ]; then
+  if [ "\${TS_FAIL_STATUS:-0}" = "1" ]; then
+    echo "erro ao consultar status" >&2
+    exit 1
+  fi
   printf '%s' "$TS_STATUS_JSON"
   exit 0
 fi
@@ -245,6 +285,56 @@ exit 0
       assert.doesNotMatch(callsC, /--https=.*off/, `${variant.name} não deve desligar porta de outro serviço`);
       assert.match(conflictRun.stderr, /porta 8443 está em uso por outro serviço/);
       assert.match(conflictRun.stdout, /publicação do Tailscale não foi removida/);
+
+      // Caso D: falha ao ler status ou JSON inválido/vazio -> não chama `serve ... off` e avisa com comando manual.
+      for (const badStatus of [
+        { label: 'exit 1', envExtra: { TS_FAIL_STATUS: '1', TS_STATUS_JSON: '' } },
+        { label: 'vazio', envExtra: { TS_FAIL_STATUS: '0', TS_STATUS_JSON: '' } },
+        { label: 'json inválido', envExtra: { TS_FAIL_STATUS: '0', TS_STATUS_JSON: '{quebrado' } },
+      ]) {
+        writeFileSync(tsLog, '');
+        const badRun = spawnSync(variant.shell, [join(sb.proj, variant.scriptRel), 'remover'], {
+          env: { ...sb.env, TS_LOG: tsLog, TS_FAIL_OFF: '0', ...badStatus.envExtra },
+          encoding: 'utf8',
+        });
+        assert.equal(badRun.status, 0, `${variant.name} Caso D (${badStatus.label})`);
+        const callsD = readFileSync(tsLog, 'utf8');
+        assert.doesNotMatch(callsD, /--https=.*off/, `${variant.name} (${badStatus.label}) não pode desligar porta sem status válido`);
+        assert.match(badRun.stderr, /tailscale serve --https=8443 off/);
+        assert.match(badRun.stdout, /publicação do Tailscale não foi removida/);
+      }
+
+      // Caso E: status válido `{}` ou `null` -> fallback para PUBLIC_PORT (8443).
+      for (const emptyValid of ['{}', 'null']) {
+        writeFileSync(tsLog, '');
+        const fallbackRun = spawnSync(variant.shell, [join(sb.proj, variant.scriptRel), 'remover'], {
+          env: { ...sb.env, TS_LOG: tsLog, TS_STATUS_JSON: emptyValid, TS_FAIL_STATUS: '0', TS_FAIL_OFF: '0' },
+          encoding: 'utf8',
+        });
+        assert.equal(fallbackRun.status, 0, `${variant.name} Caso E (${emptyValid})`);
+        assert.match(readFileSync(tsLog, 'utf8'), /serve --https=8443 off/);
+      }
+
+      // Caso F: Orelha publicado exclusivamente em duas portas (8443 e 9443), outro serviço na 443 -> desliga ambas do Orelha.
+      writeFileSync(tsLog, '');
+      const multiOrelhaJson = JSON.stringify({
+        TCP: { '443': { HTTPS: true }, '8443': { HTTPS: true }, '9443': { HTTPS: true } },
+        Web: {
+          'host.tailnet.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } },
+          'host.tailnet.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:4173' } } },
+          'host.tailnet.ts.net:9443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:4173' } } },
+        },
+      });
+      const multiRun = spawnSync(variant.shell, [join(sb.proj, variant.scriptRel), 'remover'], {
+        env: { ...sb.env, TS_LOG: tsLog, TS_STATUS_JSON: multiOrelhaJson, TS_FAIL_STATUS: '0', TS_FAIL_OFF: '0' },
+        encoding: 'utf8',
+      });
+      assert.equal(multiRun.status, 0, `${variant.name} Caso F`);
+      const callsF = readFileSync(tsLog, 'utf8');
+      assert.match(callsF, /serve --https=8443 off/);
+      assert.match(callsF, /serve --https=9443 off/);
+      assert.doesNotMatch(callsF, /--https=443/);
+      assert.match(multiRun.stdout, /Serviço e publicação removidos/);
     } finally {
       sb.cleanup();
     }
@@ -431,7 +521,7 @@ test('escrever_units() gera unit idêntica sem variáveis e repassa ORELHA_BACKU
   mkdirSync(outDefault, { recursive: true });
   mkdirSync(outCustom, { recursive: true });
 
-  const invokeEscreverUnits = (outDir, extraEnv = {}) => {
+  const invokeEscreverUnits = (outDir, extraEnv = {}, { expectFail = false } = {}) => {
     const scriptBody = readFileSync(join(sb.proj, 'scripts', 'servico-linux.sh'), 'utf8')
       .replace(/\ncase "\$\{1:-\}" in[\s\S]*$/, '\n');
     const runner = join(sb.proj, 'scripts', 'run-units.sh');
@@ -439,17 +529,33 @@ test('escrever_units() gera unit idêntica sem variáveis e repassa ORELHA_BACKU
     const env = { ...sb.env, ...extraEnv };
     if (!('ORELHA_BACKUP_DIR' in extraEnv)) delete env.ORELHA_BACKUP_DIR;
     if (!('ORELHA_BACKUP_MANTER' in extraEnv)) delete env.ORELHA_BACKUP_MANTER;
-    const res = spawnSync(MAC_SHELL, [runner, outDir], { env, encoding: 'utf8' });
+    // scripts/servico-linux.sh usa BASH_SOURCE e sempre deve rodar sob bash (inclusive no macOS).
+    const res = spawnSync('bash', [runner, outDir], { env, encoding: 'utf8' });
+    if (expectFail) {
+      assert.notEqual(res.status, 0, `escrever_units deveria falhar para ${JSON.stringify(extraEnv)}`);
+      return res;
+    }
     assert.equal(res.status, 0, `escrever_units falhou: ${res.stderr}`);
+    return res;
   };
 
   try {
+    mkdirSync(join(sb.proj, 'server'), { recursive: true });
+    writeFileSync(join(sb.proj, 'server', 'index.js'), '');
+    writeFileSync(join(sb.proj, 'scripts', 'backup.js'), '');
+
     invokeEscreverUnits(outDefault);
+    const serviceDefault = readFileSync(join(outDefault, 'orelha.service'), 'utf8');
     const unitDefault = readFileSync(join(outDefault, 'orelha-backup.service'), 'utf8');
     const envLinesDefault = unitDefault.split('\n').filter((l) => l.startsWith('Environment='));
     assert.equal(envLinesDefault.length, 1);
     assert.match(envLinesDefault[0], /^Environment="ORELHA_RCLONE=/);
     assert.doesNotMatch(unitDefault, /ORELHA_BACKUP_DIR|ORELHA_BACKUP_MANTER/);
+    // WorkingDirectory não deve levar aspas (o systemd exige caminho absoluto sem aspas).
+    assert.match(serviceDefault, /^WorkingDirectory=\//m);
+    assert.match(unitDefault, /^WorkingDirectory=\//m);
+    assert.doesNotMatch(serviceDefault, /^WorkingDirectory="/m);
+    assert.doesNotMatch(unitDefault, /^WorkingDirectory="/m);
     // Confirma que $HARDENING não usa ProtectHome/ReadWritePaths que bloqueariam diretório customizado.
     assert.doesNotMatch(unitDefault, /ProtectHome|ProtectSystem|ReadWritePaths/);
     // Sem linhas em branco extras entre Environment= e WorkingDirectory=.
@@ -464,6 +570,31 @@ test('escrever_units() gera unit idêntica sem variáveis e repassa ORELHA_BACKU
     assert.equal(envLinesCustom.length, 3);
     assert.equal(envLinesCustom[1], 'Environment="ORELHA_BACKUP_DIR=/var/backups/orelha 100%% \\"ok\\""');
     assert.equal(envLinesCustom[2], 'Environment="ORELHA_BACKUP_MANTER=45"');
+
+    if (HAS_SYSTEMD_ANALYZE) {
+      for (const dir of [outDefault, outCustom]) {
+        const verify = spawnSync(
+          'systemd-analyze',
+          ['verify', join(dir, 'orelha.service'), join(dir, 'orelha-backup.service'), join(dir, 'orelha-backup.timer')],
+          { encoding: 'utf8' },
+        );
+        assert.equal(verify.status, 0, `systemd-analyze verify falhou em ${dir}: ${verify.stderr}`);
+      }
+    }
+
+    // Rejeita ORELHA_BACKUP_DIR com quebra de linha ou relativo, e ORELHA_BACKUP_MANTER inválido.
+    for (const badEnv of [
+      { ORELHA_BACKUP_DIR: '/tmp/ok\nExecStart=/bin/sh' },
+      { ORELHA_BACKUP_DIR: '/tmp/ok\rExecStart=/bin/sh' },
+      { ORELHA_BACKUP_DIR: 'backups/relativo' },
+      { ORELHA_BACKUP_MANTER: '0' },
+      { ORELHA_BACKUP_MANTER: '00' },
+      { ORELHA_BACKUP_MANTER: '-5' },
+      { ORELHA_BACKUP_MANTER: 'abc' },
+      { ORELHA_BACKUP_MANTER: '1.5' },
+    ]) {
+      invokeEscreverUnits(outCustom, badEnv, { expectFail: true });
+    }
   } finally {
     sb.cleanup();
   }
@@ -481,7 +612,7 @@ test('escrever_plists() mantém plist idêntico sem variáveis e inclui ORELHA_B
   const outCustomNoRclone = join(sb.root, 'plist-custom-no-rclone');
   for (const d of [outNoVars, outNoRclone, outCustom, outCustomNoRclone]) mkdirSync(d, { recursive: true });
 
-  const invokeEscreverPlists = (outDir, { withRclone = true, extraEnv = {} } = {}) => {
+  const invokeEscreverPlists = (outDir, { withRclone = true, extraEnv = {}, expectFail = false } = {}) => {
     const scriptBody = readFileSync(join(sb.proj, 'scripts', 'servico.sh'), 'utf8')
       .replace(/\ncase "\$\{1:-\}" in[\s\S]*$/, '\n');
     const runner = join(sb.proj, 'scripts', 'run-plists.sh');
@@ -490,7 +621,12 @@ test('escrever_plists() mantém plist idêntico sem variáveis e inclui ORELHA_B
     if (!('ORELHA_BACKUP_DIR' in extraEnv)) delete env.ORELHA_BACKUP_DIR;
     if (!('ORELHA_BACKUP_MANTER' in extraEnv)) delete env.ORELHA_BACKUP_MANTER;
     const res = spawnSync(MAC_SHELL, [runner, outDir], { env, encoding: 'utf8' });
+    if (expectFail) {
+      assert.notEqual(res.status, 0, `escrever_plists deveria falhar para ${JSON.stringify(extraEnv)}`);
+      return res;
+    }
     assert.equal(res.status, 0, `escrever_plists falhou: ${res.stderr}`);
+    return res;
   };
 
   try {
@@ -535,6 +671,18 @@ test('escrever_plists() mantém plist idêntico sem variáveis e inclui ORELHA_B
       plistCustomNoRclone,
       /<key>EnvironmentVariables<\/key><dict><key>ORELHA_BACKUP_DIR<\/key><string>\/Volumes\/Backups<\/string><key>ORELHA_BACKUP_MANTER<\/key><string>14<\/string><\/dict>/,
     );
+
+    // 5) Rejeita ORELHA_BACKUP_DIR com quebra de linha ou relativo, e ORELHA_BACKUP_MANTER inválido.
+    for (const badEnv of [
+      { ORELHA_BACKUP_DIR: '/Volumes/ok\ninvalido' },
+      { ORELHA_BACKUP_DIR: '/Volumes/ok\rinvalido' },
+      { ORELHA_BACKUP_DIR: 'backups/relativo' },
+      { ORELHA_BACKUP_MANTER: '0' },
+      { ORELHA_BACKUP_MANTER: '-2' },
+      { ORELHA_BACKUP_MANTER: 'abc' },
+    ]) {
+      invokeEscreverPlists(outCustom, { extraEnv: badEnv, expectFail: true });
+    }
   } finally {
     sb.cleanup();
   }

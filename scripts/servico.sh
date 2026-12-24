@@ -65,6 +65,7 @@ verificar() {
   local aparelhos
   aparelhos="$("$NODE" "$PROJECT/scripts/servico-lib.js" validate-devices "$PROJECT/config.json")" || exit 1
   ok "config.json: $TAILNET_HOST:$PUBLIC_PORT, $aparelhos IP(s) liberado(s)"
+  validar_env_backup
 
   # Um worktree some quando é removido, e os dados em data/ iriam junto.
   if git -C "$PROJECT" rev-parse --git-dir >/dev/null 2>&1; then
@@ -144,7 +145,25 @@ rotacionar_log() {
   fi
 }
 
+validar_env_backup() {
+  if [ -n "${ORELHA_BACKUP_DIR:-}" ]; then
+    case "$ORELHA_BACKUP_DIR" in
+      *$'\n'*|*$'\r'*) falha "ORELHA_BACKUP_DIR não pode conter quebras de linha." ;;
+      /*) ;;
+      *) falha "ORELHA_BACKUP_DIR deve ser um caminho absoluto (começando com '/'): $ORELHA_BACKUP_DIR" ;;
+    esac
+  fi
+  if [ -n "${ORELHA_BACKUP_MANTER:-}" ]; then
+    case "$ORELHA_BACKUP_MANTER" in
+      *[!0-9]*|0) falha "ORELHA_BACKUP_MANTER inválido ($ORELHA_BACKUP_MANTER): informe um número inteiro >= 1." ;;
+      *[1-9]*) ;;
+      *) falha "ORELHA_BACKUP_MANTER inválido ($ORELHA_BACKUP_MANTER): informe um número inteiro >= 1." ;;
+    esac
+  fi
+}
+
 escrever_plists() {
+  validar_env_backup
   local dir="$1" node="$(xml "$NODE")" projeto="$(xml "$PROJECT")" log="$(xml "$LOG")" ambiente="" env_itens=""
   [ -z "$RCLONE" ] || env_itens="${env_itens}<key>ORELHA_RCLONE</key><string>$(xml "$RCLONE")</string>"
   [ -z "${ORELHA_BACKUP_DIR:-}" ] || env_itens="${env_itens}<key>ORELHA_BACKUP_DIR</key><string>$(xml "$ORELHA_BACKUP_DIR")</string>"
@@ -292,12 +311,15 @@ reiniciar() {
 
 backup() { rotacionar_log; "$NODE" "$PROJECT/scripts/backup.js"; }
 
-# Descobre a porta HTTPS publicada para 127.0.0.1:$PORT a partir de `tailscale serve status --json`.
-# Retorna 0 imprimindo a porta a desligar, ou 2 se PUBLIC_PORT estiver em uso por outro serviço.
+# Descobre a(s) porta(s) HTTPS publicada(s) para 127.0.0.1:$PORT a partir de `tailscale serve status --json`.
+# Retorna 0 imprimindo uma porta por linha, 2 se PUBLIC_PORT estiver em uso por outro serviço,
+# ou 3 se não for possível ler/interpretar o status do tailscale serve.
 porta_publicada() {
   local json="${1-}"
   if [ "$#" -eq 0 ]; then
-    json="$("$TAILSCALE" serve status --json 2>/dev/null || true)"
+    if ! json="$("$TAILSCALE" serve status --json 2>/dev/null)"; then
+      return 3
+    fi
   fi
   printf '%s' "$json" | "$NODE" "$PROJECT/scripts/servico-lib.js" published-port "$PORT" "$PUBLIC_PORT"
 }
@@ -308,18 +330,24 @@ remover() {
   rm -f "$PLIST" "$BACKUP_PLIST"
   local publicacao_removida=0
   if [ -n "$TAILSCALE" ]; then
-    local porta_serve="" status_porta=0
-    porta_serve="$(porta_publicada)" || status_porta=$?
+    local portas_serve="" status_porta=0
+    portas_serve="$(porta_publicada)" || status_porta=$?
     if [ "$status_porta" -eq 2 ]; then
       aviso "Nenhuma publicação HTTPS do Tailscale aponta para http://127.0.0.1:$PORT, e a porta $PUBLIC_PORT está em uso por outro serviço; o tailscale serve não foi alterado. Confira com: tailscale serve status"
+    elif [ "$status_porta" -ne 0 ] || [ -z "$portas_serve" ]; then
+      aviso "Não consegui ler o status do tailscale serve para confirmar qual porta pertence ao Orelha; o tailscale serve não foi alterado. Confira com 'tailscale serve status' e, se a porta $PUBLIC_PORT for do Orelha, desligue manualmente com: tailscale serve --https=$PUBLIC_PORT off"
     else
-      if [ "$status_porta" -ne 0 ] || [ -z "$porta_serve" ]; then porta_serve="$PUBLIC_PORT"; fi
-      if "$TAILSCALE" serve --https="$porta_serve" off; then
-        ok "Publicação HTTPS na porta $porta_serve removida do Tailscale"
-        publicacao_removida=1
-      else
-        aviso "Não consegui remover a publicação HTTPS na porta $porta_serve no Tailscale. Desligue manualmente com: tailscale serve --https=$porta_serve off"
-      fi
+      local porta_serve todas_ok=1
+      while IFS= read -r porta_serve; do
+        [ -n "$porta_serve" ] || continue
+        if "$TAILSCALE" serve --https="$porta_serve" off; then
+          ok "Publicação HTTPS na porta $porta_serve removida do Tailscale"
+        else
+          aviso "Não consegui remover a publicação HTTPS na porta $porta_serve no Tailscale. Desligue manualmente com: tailscale serve --https=$porta_serve off"
+          todas_ok=0
+        fi
+      done <<< "$portas_serve"
+      if [ "$todas_ok" -eq 1 ]; then publicacao_removida=1; fi
     fi
   fi
   if [ "$publicacao_removida" -eq 1 ]; then

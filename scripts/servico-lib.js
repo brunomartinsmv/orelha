@@ -78,9 +78,9 @@ function pointsToLocalPort(proxy, localPort) {
   return (url.pathname === '/' || url.pathname === '') && !url.search && !url.hash;
 }
 
-// Descobre qual porta HTTPS em `tailscale serve status --json` aponta exclusivamente
-// para http://127.0.0.1:<localPort>. Se nada for achado, volta para fallbackPort,
-// exceto quando fallbackPort já está ocupada por outro serviço no mesmo host.
+// Descobre qual(is) porta(s) HTTPS em `tailscale serve status --json` aponta(m) exclusivamente
+// para http://127.0.0.1:<localPort>. Só usa fallbackPort quando o JSON é válido (incluindo `{}` ou `null`)
+// e fallbackPort não está ocupada por outro serviço; se a saída for vazia ou inválida, retorna `invalid`.
 export function selectPublishedPort(serveStatus, localPort, fallbackPort) {
   const targetPort = normalizePort(localPort);
   const fallback = normalizePort(fallbackPort) || null;
@@ -88,15 +88,18 @@ export function selectPublishedPort(serveStatus, localPort, fallbackPort) {
   let parsed = serveStatus;
   if (typeof serveStatus === 'string') {
     const trimmed = serveStatus.trim();
-    if (!trimmed) return { port: fallback, source: 'fallback' };
+    if (!trimmed) return { port: null, ports: [], source: 'invalid' };
     try {
       parsed = JSON.parse(trimmed);
     } catch {
-      return { port: fallback, source: 'fallback' };
+      return { port: null, ports: [], source: 'invalid' };
     }
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { port: fallback, source: 'fallback' };
+  if (parsed === null) {
+    return { port: fallback, ports: fallback ? [fallback] : [], source: 'fallback' };
+  }
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { port: null, ports: [], source: 'invalid' };
   }
 
   const web = parsed.Web && typeof parsed.Web === 'object'
@@ -147,13 +150,15 @@ export function selectPublishedPort(serveStatus, localPort, fallbackPort) {
   }
 
   if (matches.length > 0) {
-    const chosen = fallback && matches.includes(fallback) ? fallback : matches[0];
-    return { port: chosen, source: 'detected' };
+    const ordered = fallback && matches.includes(fallback)
+      ? [fallback, ...matches.filter((p) => p !== fallback)]
+      : matches;
+    return { port: ordered[0], ports: ordered, source: 'detected' };
   }
   if (fallback && otherPorts.has(fallback)) {
-    return { port: null, source: 'conflict' };
+    return { port: null, ports: [], source: 'conflict' };
   }
-  return { port: fallback, source: 'fallback' };
+  return { port: fallback, ports: fallback ? [fallback] : [], source: 'fallback' };
 }
 
 function isDirectRun() {
@@ -189,7 +194,10 @@ if (isDirectRun()) {
     if (result.source === 'conflict') {
       process.exit(2);
     }
-    if (result.port) console.log(result.port);
+    if (result.source === 'invalid') {
+      process.exit(3);
+    }
+    if (result.ports.length > 0) console.log(result.ports.join('\n'));
   } else {
     console.error('Uso: node scripts/servico-lib.js validate-devices <config.json> | published-port <porta-local> <porta-publica>');
     process.exit(1);
