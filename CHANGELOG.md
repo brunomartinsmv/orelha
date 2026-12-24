@@ -7,6 +7,22 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
+### Modificado
+
+- O banco passa para a versão 3 do esquema, com coluna anulável `created_at` em `progress` (exportada e restaurada no backup JSON). A migração é automática e a 1.4.0 continua abrindo o banco migrado.
+- Service Worker atualizado para `orelha-v19`.
+
+### Corrigido
+
+- Progresso registrado em releitura iniciada no mesmo dia da conclusão volta a aparecer no histórico, na previsão e na projeção offline sem vazar anotações da leitura anterior.
+- `GET /api/books/:id` devolve `confirmed_op_id` nas linhas de progresso gravadas via fila, evitando duplicata visual quando a resposta do `POST /progress` se perde.
+- Previsão de leitura inclui `valid_until` para expirar em respostas offline em cache após 14 dias e evita arredondar 1 dia para cima por divisão em ponto flutuante antes de `Math.ceil`.
+- Restauração de backup JSON soma `progress_added` na resposta e exibe a contagem de progressos importados no aviso da tela de Ajustes.
+- Exclusão offline de registro do diário atualiza nota e última data de conclusão usando os demais registros do livro; editar um registro já apagado em outro aparelho devolve `code: 'log_deleted'` e orienta o descarte explícito na fila sem apagar a edição em silêncio.
+- `patchConfirmed` não promove mais entradas antigas de cache quando não houve mudança real em coleções ou diário, e editar/limpar a data do último registro de um ano poda o ano vazio de `diary.years`.
+- Restauração JSON deduplica empréstimos editados ou devolvidos por `created_at` (com fallback para `borrower` + `lent_on` em backups sem horário), e desfazer devolução na folha de empréstimo salva também os campos editados.
+- `OwnedPicker` marca `aria-disabled` no formato físico bloqueado por empréstimo mantendo o clique informativo, e `revalidateCachePaths` atualiza o cache em memória mesmo sem Cache Storage ou cache `-data`.
+
 ## [1.4.0] - 2026-12-23
 
 ### Adicionado

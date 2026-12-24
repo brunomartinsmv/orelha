@@ -717,7 +717,8 @@ export function OwnedPicker({ value = [], onChange, label = 'Você já tem este 
     <div class="genre-picker" role="group" aria-label=${label}>
       ${OWNED_FORMATS.map(([id, text]) => {
         const on = set.has(id);
-        return html`<button key=${id} type="button" class=${`chip ${on ? 'on' : ''}`} aria-pressed=${on} onClick=${() => toggle(id)}>${text}</button>`;
+        const isLocked = on && locked.has(id);
+        return html`<button key=${id} type="button" class=${`chip ${on ? 'on' : ''}`} aria-pressed=${on} aria-disabled=${isLocked ? 'true' : undefined} onClick=${() => toggle(id)}>${text}</button>`;
       })}
     </div>
     <p class="owned-hint">${value.length ? `Marcado como: ${ownedSummary(value)}.` : 'Nenhum marcado: entra como Ainda não tenho.'}</p>
