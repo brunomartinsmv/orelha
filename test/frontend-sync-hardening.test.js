@@ -844,4 +844,10 @@ test('sheets.js: LogSheet envia fallback ao apagar e SyncSheet trata log_deleted
   assert.match(sheetsSrc, /code === 'log_deleted'[\s\S]*?apagado em outro aparelho/);
   assert.match(sheetsSrc, /item\.error\?\.code !== 'log_deleted'[\s\S]*?Tentar de novo/);
   assert.match(sheetsSrc, /Descartar edição/);
+  const reopenBlock = sheetsSrc.match(/const reopen = async \(\) => \{[\s\S]*?\n  \};/);
+  assert.ok(reopenBlock, 'função reopen encontrada em LoanSheet');
+  assert.match(reopenBlock[0], /borrower:\s*borrower\.trim\(\)/);
+  assert.match(reopenBlock[0], /lent_on:\s*lentOn/);
+  assert.match(reopenBlock[0], /notes:\s*notes\.trim\(\) \|\| null/);
+  assert.match(reopenBlock[0], /returned_on:\s*null/);
 });

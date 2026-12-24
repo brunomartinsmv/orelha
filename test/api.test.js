@@ -2155,3 +2155,109 @@ test('restauração JSON conta progress_added apenas nas linhas novas', async ()
   const second = (await call('POST', '/import', JSON.stringify(subset))).json;
   assert.equal(second.progress_added, 0);
 });
+
+test('restauração JSON deduplica empréstimo editado/devolvido por created_at, trata dois empréstimos e fallback sem created_at', async () => {
+  const book = await newBook('Empréstimo Dedup JSON', { pages: 220 });
+  await call('PUT', `/books/${book.id}/shelf`, { owned_formats: ['physical'] });
+  const loan1 = (await call('POST', `/books/${book.id}/loans`, {
+    borrower: 'Ana',
+    lent_on: '2026-05-01',
+    notes: 'Original',
+  })).json;
+  db.prepare('UPDATE loans SET created_at = ? WHERE id = ?').run('2026-05-01 12:00:00', loan1.id);
+
+  // Exporta backup enquanto o empréstimo ainda está ativo para "Ana".
+  const full = (await call('GET', '/export.json')).json;
+  const oldBackup = {
+    ...full,
+    books: full.books.filter((b) => b.id === book.id),
+    shelf: full.shelf.filter((s) => s.book_id === book.id),
+    loans: full.loans.filter((ln) => ln.book_id === book.id),
+    logs: [],
+    progress: [],
+    quotes: [],
+    lists: [],
+    list_items: [],
+    collections: [],
+    collection_items: [],
+    favorites: [],
+    drops: [],
+  };
+
+  // Renomeia destinatário, altera data e devolve localmente.
+  await call('PATCH', `/loans/${loan1.id}`, {
+    borrower: 'Ana Paula',
+    lent_on: '2026-05-02',
+    notes: 'Editado localmente',
+  });
+  await call('POST', `/loans/${loan1.id}/return`, { returned_on: '2026-05-10' });
+
+  // Reimportar o backup antigo NÃO cria um segundo empréstimo ativo nem sobrescreve as edições locais.
+  assert.equal((await call('POST', '/import', JSON.stringify(oldBackup))).status, 200);
+  const afterRename = (await call('GET', `/books/${book.id}`)).json;
+  assert.equal(afterRename.loans.length, 1);
+  assert.equal(afterRename.book.active_loan, null);
+  assert.equal(afterRename.loans[0].borrower, 'Ana Paula');
+  assert.equal(afterRename.loans[0].lent_on, '2026-05-02');
+  assert.equal(afterRename.loans[0].returned_on, '2026-05-10');
+  assert.equal(afterRename.loans[0].notes, 'Editado localmente');
+
+  // Dois empréstimos no mesmo livro (created_at distintos): backup traz o novo e preserva o existente.
+  const twoLoansBackup = {
+    ...oldBackup,
+    loans: [
+      ...oldBackup.loans,
+      {
+        book_id: book.id,
+        borrower: 'Carlos',
+        lent_on: '2026-06-01',
+        returned_on: '2026-06-15',
+        notes: 'Segundo empréstimo',
+        demo: 0,
+        created_at: '2026-06-01 15:00:00',
+      },
+    ],
+  };
+  assert.equal((await call('POST', '/import', JSON.stringify(twoLoansBackup))).status, 200);
+  const afterTwo = (await call('GET', `/books/${book.id}`)).json;
+  assert.equal(afterTwo.loans.length, 2);
+  assert.deepEqual(afterTwo.loans.map((l) => l.borrower).sort(), ['Ana Paula', 'Carlos']);
+
+  // Dois empréstimos no mesmo segundo: prefere o candidato que também bate em borrower/lent_on.
+  const sameSecBook = await newBook('Empate Segundo Empréstimo', { pages: 180 });
+  await call('PUT', `/books/${sameSecBook.id}/shelf`, { owned_formats: ['physical'] });
+  const lA = (await call('POST', `/books/${sameSecBook.id}/loans`, { borrower: 'Diana', lent_on: '2026-07-01' })).json;
+  await call('POST', `/loans/${lA.id}/return`, { returned_on: '2026-07-05' });
+  const lB = (await call('POST', `/books/${sameSecBook.id}/loans`, { borrower: 'Eva', lent_on: '2026-07-06' })).json;
+  await call('POST', `/loans/${lB.id}/return`, { returned_on: '2026-07-09' });
+  db.prepare('UPDATE loans SET created_at = ? WHERE id IN (?, ?)').run('2026-07-06 10:00:00', lA.id, lB.id);
+  // Edita só Diana -> Diana Silva e reimporta backup com ambos no mesmo segundo.
+  await call('PATCH', `/loans/${lA.id}`, { borrower: 'Diana Silva' });
+  const sameSecBackup = {
+    app: 'orelha',
+    books: [sameSecBook],
+    shelf: [{ book_id: sameSecBook.id, status: null, owned_formats: '["physical"]' }],
+    loans: [
+      { book_id: sameSecBook.id, borrower: 'Diana', lent_on: '2026-07-01', returned_on: null, created_at: '2026-07-06 10:00:00' },
+      { book_id: sameSecBook.id, borrower: 'Eva', lent_on: '2026-07-06', returned_on: null, created_at: '2026-07-06 10:00:00' },
+    ],
+  };
+  assert.equal((await call('POST', '/import', JSON.stringify(sameSecBackup))).status, 200);
+  const afterTie = (await call('GET', `/books/${sameSecBook.id}`)).json;
+  assert.equal(afterTie.loans.length, 2);
+  assert.equal(afterTie.book.active_loan, null);
+
+  // Backup sem created_at continua casando por borrower + lent_on.
+  const noCreatedBackup = {
+    app: 'orelha',
+    books: [book],
+    shelf: [{ book_id: book.id, status: null, owned_formats: '["physical"]' }],
+    loans: [
+      { book_id: book.id, borrower: 'Ana Paula', lent_on: '2026-05-02', returned_on: null },
+    ],
+  };
+  assert.equal((await call('POST', '/import', JSON.stringify(noCreatedBackup))).status, 200);
+  const afterNoCreated = (await call('GET', `/books/${book.id}`)).json;
+  assert.equal(afterNoCreated.loans.length, 2);
+  assert.equal(afterNoCreated.book.active_loan, null);
+});

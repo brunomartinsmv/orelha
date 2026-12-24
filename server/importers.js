@@ -1275,7 +1275,7 @@ export function importOrelhaJson(data) {
       }
     }
 
-    // Passo 2: casa pela identidade do empréstimo (evita reativar ou duplicar registro já devolvido/editado localmente).
+    // Passo 2a: casa primeiro por (borrower, lent_on) (inclui backups sem created_at e evita roubar empates do mesmo segundo).
     for (const item of incomingLoans) {
       if (item.matched) continue;
       const bookLoans = preexistingLoansByBook.get(item.bookId) || [];
@@ -1286,6 +1286,22 @@ export function importOrelhaJson(data) {
       if (sameLoan) {
         usedLoanIds.add(sameLoan.id);
         item.matched = true;
+      }
+    }
+
+    // Passo 2b: quando item.createdAt existe, casa por created_at no mesmo livro (borrower/lent_on editados localmente).
+    // Em empate de segundo, prefere primeiro quem também bate em borrower ou lent_on.
+    for (const requireFieldMatch of [true, false]) {
+      for (const item of incomingLoans) {
+        if (item.matched || !item.createdAt) continue;
+        const bookLoans = preexistingLoansByBook.get(item.bookId) || [];
+        const sameCreated = bookLoans.find((c) => !usedLoanIds.has(c.id)
+          && c.created_at === item.createdAt
+          && (!requireFieldMatch || c.borrower === item.borrower || c.lent_on === item.lentOn));
+        if (sameCreated) {
+          usedLoanIds.add(sameCreated.id);
+          item.matched = true;
+        }
       }
     }
 

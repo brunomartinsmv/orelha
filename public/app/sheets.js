@@ -1172,10 +1172,16 @@ export function LoanSheet({ book, loan = null, onClose }) {
   };
 
   const reopen = async () => {
-    if (saving) return;
+    if (!borrower.trim() || !lentOn || saving) return;
     setSaving(true);
+    const body = {
+      borrower: borrower.trim(),
+      lent_on: lentOn,
+      notes: notes.trim() || null,
+      returned_on: null,
+    };
     const ok = await act(
-      () => api(`/loans/${loan.id}`, { method: 'PATCH', body: { returned_on: null } }),
+      () => api(`/loans/${loan.id}`, { method: 'PATCH', body }),
       'Empréstimo reaberto.',
     );
     setSaving(false);
@@ -1231,7 +1237,7 @@ export function LoanSheet({ book, loan = null, onClose }) {
         <textarea class="input" rows="3" maxlength="500" placeholder="Ex.: combinado devolver no próximo encontro." value=${notes} onInput=${(e) => setNotes(e.target.value)}></textarea>
       </label>
 
-      ${canReopen && html`<button type="button" class="btn block" style="margin-top:16px" disabled=${saving} onClick=${reopen}><${Icon.loan} /> Desfazer devolução</button>`}
+      ${canReopen && html`<button type="button" class="btn block" style="margin-top:16px" disabled=${saving || !borrower.trim() || !lentOn} onClick=${reopen}><${Icon.loan} /> Desfazer devolução</button>`}
       ${editing && html`<button type="button" class="btn danger block" style=${canReopen ? 'margin-top:8px' : 'margin-top:18px'} disabled=${saving} onClick=${remove}><${Icon.trash} /> Apagar registro</button>`}
       <div class="sticky-save">
         <button class="btn primary block" disabled=${saving || !borrower.trim() || !lentOn || (editing && loan.returned_on && !returnedOn)}>
