@@ -11,10 +11,20 @@ export const db = new DatabaseSync(join(DATA_DIR, 'orelha.sqlite'));
 const SCHEMA_VERSION = 3;
 
 db.exec(`
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
 `);
+
+for (let attempt = 0; attempt < 5; attempt++) {
+  if (db.prepare('PRAGMA journal_mode').get().journal_mode === 'wal') break;
+  try {
+    db.exec('PRAGMA journal_mode = WAL');
+    break;
+  } catch (err) {
+    if (err?.errcode !== 5 || attempt === 4) throw err;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1));
+  }
+}
 
 let txDepth = 0;
 
