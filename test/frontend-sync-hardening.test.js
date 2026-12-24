@@ -788,3 +788,40 @@ test('ui.js: Sheet bloqueia propagação de Tab e Escape em captura e preserva b
   assert.match(tabBlock[0], /e\.stopImmediatePropagation\?\.\(\)/);
   assert.match(uiSrc, /document\.querySelector\('\.peek'\)/);
 });
+
+test('ReadingEstimate oculta previsão vencida no dia 15+, mantém no dia 14 e preserva cache legado sem valid_until', async () => {
+  const vendorUrl = pathToFileURL(join(PUBLIC_DIR, 'vendor', 'htm-preact.js')).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '/vendor/htm-preact.js') return { url: vendorUrl, shortCircuit: true };
+      return nextResolve(specifier, context);
+    },
+  });
+  try {
+    const { ReadingEstimate } = await import(`../public/app/ui.js?estimate=${Date.now()}`);
+    assert.equal(ReadingEstimate({ estimate: null, today: '2026-12-15' }), null);
+
+    // Dia 14 (today === valid_until): continua exibindo.
+    const day14 = ReadingEstimate({
+      estimate: { pages_per_day: 10, days_left: 12, valid_until: '2026-12-15' },
+      today: '2026-12-15',
+    });
+    assert.ok(day14 !== null);
+
+    // Dia 15 (today > valid_until): oculta previsão vencida em cache offline.
+    const day15 = ReadingEstimate({
+      estimate: { pages_per_day: 10, days_left: 12, valid_until: '2026-12-15' },
+      today: '2026-12-16',
+    });
+    assert.equal(day15, null);
+
+    // Resposta legada em cache sem valid_until continua aparecendo até revalidar online.
+    const legacy = ReadingEstimate({
+      estimate: { pages_per_day: 10, days_left: 12 },
+      today: '2026-12-30',
+    });
+    assert.ok(legacy !== null);
+  } finally {
+    hooks.deregister();
+  }
+});

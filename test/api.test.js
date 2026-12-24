@@ -62,6 +62,8 @@ const dayAgo = (days) => {
   return date.toLocaleDateString('en-CA');
 };
 
+const addDays = (iso, delta) => new Date(Date.parse(iso) + delta * 86_400_000).toISOString().slice(0, 10);
+
 // fetch não deixa trocar o header Host, então usamos http cru.
 async function rawGet(path, headers) {
   const { request } = await import('node:http');
@@ -193,7 +195,7 @@ test('Home e livro usam o último registro diário para calcular o avanço líqu
     await call('POST', `${path}/progress`, { page, on_day: dayAgo(days) });
   }
   const detail = (await call('GET', path)).json;
-  const estimate = { pages_per_day: 12, days_left: 12 };
+  const estimate = { pages_per_day: 12, days_left: 12, valid_until: addDays(dayAgo(5), 14) };
   assert.deepEqual(detail.book.reading_estimate, estimate);
   assert.deepEqual(detail.progress.map((entry) => entry.page), [100, 90, 40, 10, 150]);
   assert.deepEqual((await call('GET', '/home')).json.reading.find((b) => b.id === book.id).reading_estimate, estimate);
@@ -213,16 +215,37 @@ test('previsão precisa de datas distintas, atividade recente e total de página
   assert.equal((await detail()).book.reading_estimate, null);
 
   await call('PUT', `${path}/shelf`, { started_on: dayAgo(6) });
-  assert.deepEqual((await detail()).book.reading_estimate, { pages_per_day: 10, days_left: 15 });
+  assert.deepEqual((await detail()).book.reading_estimate, { pages_per_day: 10, days_left: 15, valid_until: addDays(dayAgo(3), 14) });
   await call('POST', `${path}/progress`, { page: 40, on_day: dayAgo(2) });
-  assert.deepEqual((await detail()).book.reading_estimate, { pages_per_day: 10, days_left: 14 });
+  assert.deepEqual((await detail()).book.reading_estimate, { pages_per_day: 10, days_left: 14, valid_until: addDays(dayAgo(2), 14) });
   await call('PATCH', path, { pages: null });
   assert.equal((await detail()).book.reading_estimate, null);
+
+  // Dia 14 ainda é válido (valid_until = hoje); dia 15 expira (null).
+  const border14 = await newBook('Limite dia 14', { pages: 200 });
+  await call('POST', `/books/${border14.id}/progress`, { page: 25, on_day: dayAgo(19) });
+  await call('POST', `/books/${border14.id}/progress`, { page: 50, on_day: dayAgo(14) });
+  assert.deepEqual((await call('GET', `/books/${border14.id}`)).json.book.reading_estimate, {
+    pages_per_day: 5,
+    days_left: 30,
+    valid_until: dayAgo(0),
+  });
 
   const old = await newBook('Leitura sem atividade recente');
   await call('POST', `/books/${old.id}/progress`, { page: 25, on_day: dayAgo(20) });
   await call('POST', `/books/${old.id}/progress`, { page: 50, on_day: dayAgo(15) });
   assert.equal((await call('GET', `/books/${old.id}`)).json.book.reading_estimate, null);
+});
+
+test('previsão evita erro de ponto flutuante antes de Math.ceil (17 páginas em 7 dias com 17 restantes)', async () => {
+  const book = await newBook('Precisão 17/7/17', { pages: 44 });
+  const path = `/books/${book.id}`;
+  await call('POST', `${path}/progress`, { page: 10, on_day: dayAgo(7) });
+  await call('POST', `${path}/progress`, { page: 27, on_day: dayAgo(0) });
+  const estimate = (await call('GET', path)).json.book.reading_estimate;
+  assert.equal(estimate.pages_per_day, 17 / 7);
+  assert.equal(estimate.days_left, 7);
+  assert.equal(estimate.valid_until, addDays(dayAgo(0), 14));
 });
 
 test('ritmo respeita a janela de duas semanas e aceita um dia de diferença de fuso', async () => {
@@ -231,7 +254,7 @@ test('ritmo respeita a janela de duas semanas e aceita um dia de diferença de f
   const estimate = async () => (await call('GET', path)).json.book.reading_estimate;
   await call('POST', `${path}/progress`, { page: 30, on_day: dayAgo(13) });
   await call('POST', `${path}/progress`, { page: 100, on_day: dayAgo(-1) });
-  assert.deepEqual(await estimate(), { pages_per_day: 5, days_left: 20 });
+  assert.deepEqual(await estimate(), { pages_per_day: 5, days_left: 20, valid_until: addDays(dayAgo(-1), 14) });
   await call('POST', `${path}/progress`, { page: 105, on_day: dayAgo(-2) });
   assert.equal(await estimate(), null);
 });
@@ -246,13 +269,13 @@ test('ritmo aceita uma referência mais antiga quando só há um dia anotado na 
 
   await call('POST', `${path}/progress`, { page: 50, on_day: dayAgo(16) });
   await call('POST', `${path}/progress`, { page: 100, on_day: dayAgo(0) });
-  assert.deepEqual(await estimate(), { pages_per_day: 3.125, days_left: 32 });
+  assert.deepEqual(await estimate(), { pages_per_day: 3.125, days_left: 32, valid_until: addDays(dayAgo(0), 14) });
 
   const started = await newBook('Início há mais de duas semanas', { pages: 200 });
   const startedPath = `/books/${started.id}`;
   await call('PUT', `${startedPath}/shelf`, { status: 'reading', started_on: dayAgo(20) });
   await call('POST', `${startedPath}/progress`, { page: 100, on_day: dayAgo(0) });
-  assert.deepEqual((await call('GET', startedPath)).json.book.reading_estimate, { pages_per_day: 5, days_left: 20 });
+  assert.deepEqual((await call('GET', startedPath)).json.book.reading_estimate, { pages_per_day: 5, days_left: 20, valid_until: addDays(dayAgo(0), 14) });
 });
 
 test('histórico e previsão da releitura descartam o dia da conclusão anterior em linhas antigas ou empatadas', async () => {
@@ -274,7 +297,7 @@ test('histórico e previsão da releitura descartam o dia da conclusão anterior
   assert.equal(reread.book.reading_estimate, null);
 
   await call('POST', `${path}/progress`, { page: 80, on_day: dayAgo(2) });
-  assert.deepEqual((await detail()).book.reading_estimate, { pages_per_day: 20, days_left: 6 });
+  assert.deepEqual((await detail()).book.reading_estimate, { pages_per_day: 20, days_left: 6, valid_until: addDays(dayAgo(2), 14) });
   await call('POST', `${path}/progress`, { page: 60, on_day: dayAgo(3) });
   assert.equal((await detail()).book.reading_estimate, null);
 });
@@ -392,7 +415,7 @@ test('reiniciar a leitura depois de marcar Lido pela API cria nova data de iníc
   await call('POST', `${path}/progress`, { page: 40, on_day: dayAgo(2) });
   const detail = (await call('GET', path)).json;
   assert.deepEqual(detail.progress.map((entry) => entry.page), [40]);
-  assert.deepEqual(detail.book.reading_estimate, { pages_per_day: 20, days_left: 8 });
+  assert.deepEqual(detail.book.reading_estimate, { pages_per_day: 20, days_left: 8, valid_until: addDays(dayAgo(2), 14) });
   await call('PUT', `${path}/shelf`, { status: 'read' });
   const progress = await call('POST', `${path}/progress`, { page: 20, on_day: dayAgo(0) });
   assert.equal(progress.json.started_on, dayAgo(0));
@@ -2077,4 +2100,49 @@ test('op_id e expected cobrem criação, edição e exclusão de registros do di
   assert.equal(delQ1.status, 200);
   assert.equal(delQ2.status, 200);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM quotes WHERE id = ?').get(quote.id).n, 0);
+});
+
+test('GET /books/:id devolve confirmed_op_id nas linhas de progresso gravadas com op_id e preserva registros iguais de ops distintas', async () => {
+  const book = await newBook('Progresso Com OpId', { pages: 300 });
+  const path = `/books/${book.id}`;
+  await call('POST', `${path}/progress`, { page: 20, on_day: '2026-12-01' });
+  await call('POST', `${path}/progress`, { page: 40, on_day: '2026-12-02', op_id: 'op-prog-a' });
+  await call('POST', `${path}/progress`, { page: 40, on_day: '2026-12-02', op_id: 'op-prog-b' });
+
+  const detail = (await call('GET', path)).json;
+  assert.equal(detail.progress.length, 3);
+  assert.equal(detail.progress[0].confirmed_op_id, 'op-prog-b');
+  assert.equal(detail.progress[1].confirmed_op_id, 'op-prog-a');
+  assert.equal('confirmed_op_id' in detail.progress[2], false);
+});
+
+test('restauração JSON conta progress_added apenas nas linhas novas', async () => {
+  const book = await newBook('Backup Progresso Contador', { pages: 250 });
+  await call('POST', `/books/${book.id}/progress`, { page: 30, on_day: '2026-10-01' });
+  await call('POST', `/books/${book.id}/progress`, { page: 75, on_day: '2026-10-02' });
+  await call('POST', `/books/${book.id}/progress`, { page: 120, on_day: '2026-10-03' });
+
+  const full = (await call('GET', '/export.json')).json;
+  const subset = {
+    ...full,
+    books: full.books.filter((b) => b.id === book.id),
+    shelf: full.shelf.filter((s) => s.book_id === book.id),
+    logs: [],
+    progress: full.progress.filter((p) => p.book_id === book.id),
+    quotes: [],
+    lists: [],
+    list_items: [],
+    collections: [],
+    collection_items: [],
+    favorites: [],
+    drops: [],
+    loans: [],
+  };
+
+  db.prepare('DELETE FROM books WHERE id = ?').run(book.id);
+  const first = (await call('POST', '/import', JSON.stringify(subset))).json;
+  assert.equal(first.progress_added, 3);
+
+  const second = (await call('POST', '/import', JSON.stringify(subset))).json;
+  assert.equal(second.progress_added, 0);
 });

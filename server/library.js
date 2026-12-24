@@ -292,10 +292,23 @@ function isProgressInBounds(point, { start, after, afterCreatedAt }) {
 }
 
 function currentProgress(bookId, { start, after, afterCreatedAt }) {
-  return db.prepare(`SELECT id, page, on_day, duration_seconds FROM progress
+  const rows = db.prepare(`SELECT id, page, on_day, duration_seconds FROM progress
     WHERE book_id = ? AND on_day >= ?
       AND (on_day > ? OR (on_day = ? AND ? IS NOT NULL AND created_at > ?))
     ORDER BY on_day DESC, id DESC`).all(bookId, start, after, after, afterCreatedAt, afterCreatedAt);
+  if (!rows.length) return rows;
+  const opByProgressId = new Map();
+  const ops = db.prepare(`SELECT op_id, response_json FROM sync_ops WHERE kind = 'progress' AND book_id = ?`).all(bookId);
+  for (const op of ops) {
+    try {
+      const entryId = JSON.parse(op.response_json)?.progress_entry?.id;
+      if (entryId != null && !opByProgressId.has(entryId)) opByProgressId.set(entryId, op.op_id);
+    } catch { /* ignora JSON malformado */ }
+  }
+  return rows.map((row) => {
+    const confirmedOpId = opByProgressId.get(row.id);
+    return confirmedOpId ? { ...row, confirmed_op_id: confirmedOpId } : row;
+  });
 }
 
 const DAY_MS = 86_400_000;
@@ -326,7 +339,12 @@ function readingEstimate(book, progress, day, after) {
   const pages = latest.page - baseline.page;
   if (!(days > 0 && pages > 0)) return null;
   const pagesPerDay = pages / days;
-  return { pages_per_day: pagesPerDay, days_left: Math.ceil((book.pages - latest.page) / pagesPerDay) };
+  const validUntil = new Date(latestTime + RECENT_MS).toISOString().slice(0, 10);
+  return {
+    pages_per_day: pagesPerDay,
+    days_left: Math.ceil(((book.pages - latest.page) * days) / pages),
+    valid_until: validUntil,
+  };
 }
 
 export function shelfList({ status, q }) {

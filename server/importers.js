@@ -641,6 +641,7 @@ export function importOrelhaJson(data) {
     total: data.books.length,
     books_added: 0,
     logs_added: 0,
+    progress_added: 0,
     quotes_added: 0,
     lists_added: 0,
     skipped: 0,
@@ -992,6 +993,7 @@ export function importOrelhaJson(data) {
       } else {
         db.prepare('INSERT INTO progress (book_id, page, on_day, start_page, duration_seconds, demo, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
           .run(item.bookId, item.page, item.onDay, item.startPage, item.seconds, item.demo, item.createdAt);
+        result.progress_added++;
       }
     }
 

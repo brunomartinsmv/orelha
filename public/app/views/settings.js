@@ -105,6 +105,7 @@ export function SettingsView() {
       const parts = [
         plural(result.books_added, 'livro novo', 'livros novos'),
         plural(result.logs_added, 'registro', 'registros'),
+        ...(result.progress_added ? [plural(result.progress_added, 'progresso', 'progressos')] : []),
         ...(result.quotes_added ? [plural(result.quotes_added, 'trecho', 'trechos')] : []),
         ...(result.lists_added ? [plural(result.lists_added, 'lista', 'listas')] : []),
         ...(result.skipped ? [plural(result.skipped, 'ignorado', 'ignorados')] : []),

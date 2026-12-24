@@ -1215,3 +1215,60 @@ test('projeção offline exibe progresso pendente em releitura iniciada no mesmo
   assert.equal(projectedRead.book.status, 'read');
   assert.deepEqual(projectedRead.progress, []);
 });
+
+test('confirmação perdida de POST /progress não duplica linha no GET, mas dois registros iguais com op_id distintos aparecem ambos', async () => {
+  const book = await createBook('Progresso Resposta Perdida', { pages: 300 });
+  const live = makeLiveTransport();
+  let dropResponse = true;
+
+  const engine = createSyncEngine({
+    store: createMemoryStore(),
+    transport: async (req) => {
+      const res = await live(req);
+      if (dropResponse) {
+        dropResponse = false;
+        throw new Error('conexão caiu após commit');
+      }
+      return res;
+    },
+  });
+  await engine.init();
+
+  const r1 = await engine.enqueue({
+    kind: 'progress',
+    book,
+    payload: { page: 50, on_day: '2026-12-05' },
+    expected: { status: null, current_page: null },
+    waitMs: 500,
+  });
+  assert.equal(r1.status, 'queued');
+  const pendingOp1 = engine.getState().items[0];
+  assert.ok(pendingOp1);
+
+  // Servidor já gravou o progresso, mas o cliente ainda tem o op na fila.
+  const serverPage = (await apiJson('GET', `/books/${book.id}`)).json;
+  assert.equal(serverPage.progress.length, 1);
+  assert.equal(serverPage.progress[0].confirmed_op_id, pendingOp1.op_id);
+
+  // Projeção sobre o GET do servidor deduplica por confirmed_op_id e não duplica a linha.
+  const projected = applyPendingToPath(`/books/${book.id}`, serverPage, [pendingOp1]);
+  assert.equal(projected.progress.length, 1);
+  assert.equal(projected.progress[0].id, serverPage.progress[0].id);
+
+  // Um segundo registro legítimo com mesma página e dia, mas op_id distinto, continua visível como pendente.
+  const secondOp = {
+    kind: 'progress',
+    op_id: 'op-second-same-page',
+    book_id: book.id,
+    payload: { page: 50, on_day: '2026-12-05' },
+  };
+  const projectedTwo = applyPendingToPath(`/books/${book.id}`, serverPage, [pendingOp1, secondOp]);
+  assert.equal(projectedTwo.progress.length, 2);
+  assert.equal(projectedTwo.progress.some((p) => p.id === 'pending:op-second-same-page'), true);
+  assert.equal(projectedTwo.progress.some((p) => p.id === serverPage.progress[0].id), true);
+
+  // Ao drenar de volta, a op1 confirma de forma idempotente sem duplicar no banco.
+  await engine.flush({ reason: 'retry' });
+  assert.equal(engine.getState().pendingCount, 0);
+  assert.equal((await apiJson('GET', `/books/${book.id}`)).json.progress.length, 1);
+});
