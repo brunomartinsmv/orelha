@@ -34,7 +34,7 @@ function markStorageFallback() {
 
 async function apiDetailed(path, { method = 'GET', body, raw, signal } = {}) {
   let res;
-  const isSlowUpstream = /\/(series|refresh)(\?|$)|^\/comics\/(gcd|from-gcd|search)(\/|\?|$)/.test(path);
+  const isSlowUpstream = /\/(series|refresh)(\?|$)|^\/comics\/(gcd|from-gcd|search|issue|from-issue)(\/|\?|$)/.test(path);
   // Com o servidor fora do ar o Tailscale não recusa a conexão, ela só fica pendurada: precisa de prazo.
   const deadline = AbortSignal.timeout(raw ? 120_000 : isSlowUpstream ? 60_000 : 25_000);
   try {

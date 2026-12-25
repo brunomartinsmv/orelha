@@ -102,7 +102,7 @@ function TabBar({ tab, comicMode = false }) {
     ${item('home', '/', 'Início', html`<${Icon.home} />`)}
     ${item('shelf', '/estante', 'Livros', html`<${Icon.shelf} />`)}
     ${comicMode && html`<a class=${`tab desktop-only-tab ${tab === 'comics' ? 'active' : ''}`} href="/quadrinhos" aria-current=${tab === 'comics' ? 'page' : undefined}><${Icon.comic} /><span>Quadrinhos</span></a>`}
-    <a class=${`tab-add ${isSearch ? 'active' : ''}`} href="/buscar" aria-label="Buscar e registrar um livro" aria-current=${isSearch ? 'page' : undefined}><${Icon.plus} /><span>Registrar</span></a>
+    <a class=${`tab-add ${isSearch ? 'active' : ''}`} href=${tab === 'comics' ? '/buscar?tipo=quadrinhos' : '/buscar'} aria-label="Buscar e registrar um livro ou quadrinho" aria-current=${isSearch ? 'page' : undefined}><${Icon.plus} /><span>Registrar</span></a>
     ${item('discover', '/descobrir', 'Descobrir', html`<${Icon.compass} />`)}
     ${item('you', '/voce', 'Você', html`<${Icon.you} />`)}
     <${ThemeToggle} className="desktop-only" />
@@ -176,7 +176,7 @@ function SyncStatusPill({ offline, memoryFallback, onOpen }) {
 function openSearch() {
   const input = location.pathname === '/buscar' && document.querySelector('.search-box input');
   if (input) input.focus();
-  else navigate('/buscar');
+  else navigate(location.pathname.startsWith('/quadrinhos') ? '/buscar?tipo=quadrinhos' : '/buscar');
 }
 
 function App() {

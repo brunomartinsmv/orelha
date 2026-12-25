@@ -2,7 +2,9 @@ import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
 import { act, api, authorLine, COMIC_FORMAT_LABEL, COMIC_FORMATS, COMIC_OWNED_FORMATS, navigate, OWNED_FORMATS, ownedSummary, plural, STATUS, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, Sheet, Stars } from '../ui.js';
 import { AddBookSheet, GenrePicker, OwnedPicker } from '../sheets.js';
-import { GcdSeriesSheet } from './comics.js';
+import { GcdSeriesSheet, IssueDetailSheet, formatIssueRef } from './comics.js';
+
+const HAS_ISSUE_RE = /#\s*\d+(?:\.\d+)?\b/;
 
 function ManualSheet({ initialTitle, initialComic = false, comicMode = false, onClose }) {
   const { data: allGenres } = useFetch('/genres');
@@ -181,20 +183,47 @@ function SeriesResult({ series, onOpen }) {
   </button>`;
 }
 
+function IssueResult({ issue, onOpen }) {
+  const ref = formatIssueRef(issue);
+  const coverBook = {
+    id: `issue:${ref}`,
+    title: ref,
+    authors: [issue.publisher || 'HQ'],
+    cover: issue.cover || null,
+  };
+  return html`<button type="button" class="issue-search-row" onClick=${() => onOpen(issue)}>
+    <span class="issue-search-cover"><${Cover} book=${coverBook} /></span>
+    <span style="min-width:0;text-align:left">
+      <span class="result-title">${ref}</span>
+      <span class="result-meta" style="display:block">
+        ${[issue.title, issue.publisher, issue.release_date].filter(Boolean).join(' · ') || 'Edição avulsa'}
+      </span>
+      ${(issue.guide_title || issue.preset_title) && html`<span class="status-tag">
+        <${Icon.guide} /> ${issue.guide_title ? `No guia: ${issue.guide_title}` : `Guia pronto: ${issue.preset_title}`}
+        ${issue.read_at ? ' · Lida' : ''}
+      </span>`}
+    </span>
+    <span class="btn small" style="flex:none">Ver edição</span>
+  </button>`;
+}
+
 export function SearchView({ search }) {
   const { data: profile } = useFetch('/profile');
   const comicMode = !!profile?.comic_mode;
   const [kind, setKind] = useState(() => (search.get('tipo') === 'quadrinhos' ? 'comic' : 'book'));
+  const [manualBookMode, setManualBookMode] = useState(false);
   const [q, setQ] = useState(search.get('q') || '');
   const [gcdRequested, setGcdRequested] = useState(() => search.get('gcd') === '1');
   const [retryCount, setRetryCount] = useState(0);
-  const [state, setState] = useState({ results: null, series: [], gcdLoaded: false, gcdWarning: null, loading: false, error: null, query: '' });
+  const [state, setState] = useState({ issues: [], results: null, series: [], gcdLoaded: false, gcdWarning: null, loading: false, error: null, query: '' });
   const [manual, setManual] = useState(false);
   const [adding, setAdding] = useState(null);
   const [gcdSeries, setGcdSeries] = useState(null);
+  const [selectedIssue, setSelectedIssue] = useState(null);
   const input = useRef(null);
 
-  const effectiveKind = comicMode && kind === 'comic' ? 'comic' : 'book';
+  const autoComicForIssue = comicMode && !manualBookMode && HAS_ISSUE_RE.test(q);
+  const effectiveKind = comicMode && (kind === 'comic' || autoComicForIssue) ? 'comic' : 'book';
 
   useEffect(() => { input.current?.focus(); }, []);
   const searchKey = search.toString();
@@ -212,7 +241,7 @@ export function SearchView({ search }) {
     const qs = params.toString();
     history.replaceState(history.state, '', qs ? `/buscar?${qs}` : '/buscar');
     if (query.length < 2) {
-      setState({ results: null, series: [], gcdLoaded: false, gcdWarning: null, loading: false, error: null, query: '' });
+      setState({ issues: [], results: null, series: [], gcdLoaded: false, gcdWarning: null, loading: false, error: null, query: '' });
       return undefined;
     }
     const controller = new AbortController();
@@ -223,6 +252,7 @@ export function SearchView({ search }) {
         if (effectiveKind === 'comic') {
           const data = await api(`/comics/search?q=${encodeURIComponent(query)}&gcd=${gcdRequested ? '1' : '0'}`, { signal: controller.signal });
           setState({
+            issues: data?.issues || [],
             results: data?.collected || [],
             series: data?.series || [],
             gcdLoaded: gcdRequested,
@@ -233,11 +263,11 @@ export function SearchView({ search }) {
           });
         } else {
           const results = await api(`/search?q=${encodeURIComponent(query)}`, { signal: controller.signal });
-          setState({ results, series: [], gcdLoaded: false, gcdWarning: null, loading: false, error: null, query });
+          setState({ issues: [], results, series: [], gcdLoaded: false, gcdWarning: null, loading: false, error: null, query });
         }
       } catch (error) {
         if (error.name !== 'AbortError') {
-          setState({ results: null, series: [], gcdLoaded: false, gcdWarning: null, loading: false, error, query });
+          setState({ issues: [], results: null, series: [], gcdLoaded: false, gcdWarning: null, loading: false, error, query });
         }
       }
     }, delay);
@@ -269,7 +299,7 @@ export function SearchView({ search }) {
     setAdding((cur) => (cur && cur.id === bookId ? { ...cur, ...bookUpdate } : cur));
   };
 
-  const hasAnyResult = (state.results?.length || 0) + (state.series?.length || 0) > 0;
+  const hasAnyResult = (state.issues?.length || 0) + (state.results?.length || 0) + (state.series?.length || 0) > 0;
   const nothingFound = state.results !== null && !hasAnyResult && (effectiveKind === 'book' || state.gcdLoaded);
 
   const triggerGcdSearch = () => {
@@ -283,10 +313,15 @@ export function SearchView({ search }) {
       <div class="search-input-wrap">
         <${Icon.search} />
         <input ref=${input} class="input" type="search" enterkeyhint="search"
-          placeholder=${effectiveKind === 'comic' ? 'Série, encadernado, personagem ou ISBN (ex.: Secret Wars, Doom)' : 'Título, autor ou ISBN'}
+          placeholder=${effectiveKind === 'comic' ? 'Série, edição (#2), encadernado ou ISBN (ex.: Guerras Secretas #2)' : comicMode ? 'Título, autor, ISBN ou HQ (ex.: Guerras Secretas #2)' : 'Título, autor ou ISBN'}
           aria-label=${effectiveKind === 'comic' ? 'Buscar quadrinho' : 'Buscar livro'}
           autocapitalize="off" autocomplete="off" value=${q}
-          onInput=${(e) => { setGcdRequested(false); setQ(e.target.value); }}
+          onInput=${(e) => {
+            const val = e.target.value;
+            setGcdRequested(false);
+            if (!val.trim()) setManualBookMode(false);
+            setQ(val);
+          }}
           onKeyDown=${(e) => {
             if (e.key === 'Enter') {
               if (effectiveKind === 'comic') triggerGcdSearch();
@@ -295,18 +330,20 @@ export function SearchView({ search }) {
           }} />
       </div>
       ${comicMode && html`<div class="seg seg-compact search-kind-seg" role="group" aria-label="Buscar em">
-        <button type="button" class=${effectiveKind === 'book' ? 'on' : ''} aria-pressed=${effectiveKind === 'book'} onClick=${() => setKind('book')}>Livros</button>
-        <button type="button" class=${effectiveKind === 'comic' ? 'on' : ''} aria-pressed=${effectiveKind === 'comic'} onClick=${() => setKind('comic')}>Quadrinhos</button>
+        <button type="button" class=${effectiveKind === 'book' ? 'on' : ''} aria-pressed=${effectiveKind === 'book'} onClick=${() => { setKind('book'); setManualBookMode(true); }}>Livros</button>
+        <button type="button" class=${effectiveKind === 'comic' ? 'on' : ''} aria-pressed=${effectiveKind === 'comic'} onClick=${() => { setKind('comic'); setManualBookMode(false); }}>Quadrinhos</button>
       </div>`}
     </div>
 
     ${state.error && html`<${ErrorBox} error=${state.error} onRetry=${() => setRetryCount((n) => n + 1)} />`}
-    ${state.loading && html`<p class="muted" role="status" style="padding:12px 0">${effectiveKind === 'comic' ? (gcdRequested ? 'Procurando encadernados e séries no GCD…' : 'Procurando encadernados e graphic novels…') : 'Procurando nas estantes…'}</p>`}
+    ${state.loading && html`<p class="muted" role="status" style="padding:12px 0">${effectiveKind === 'comic' ? (gcdRequested ? 'Procurando edições e séries no GCD…' : 'Procurando edições e encadernados…') : 'Procurando nas estantes…'}</p>`}
     ${!q.trim() && html`<div class="empty" style="margin-top:12px;border:0;padding-top:40px">
       <h3>${effectiveKind === 'comic' ? 'Qual quadrinho ou saga?' : 'Qual é o livro?'}</h3>
       <p>${effectiveKind === 'comic'
-        ? 'Busque encadernados, graphic novels ou séries inteiras (Marvel, DC, Image, Panini e outras). Aperte Enter ou clique para consultar séries avulsas no GCD.'
-        : 'Títulos em português aparecem com a edição brasileira quando existe. Procure também pelo ISBN do verso.'}</p>
+        ? 'Busque uma edição específica (como Guerras Secretas #2 ou Batman #1), encadernados ou séries inteiras. Aperte Enter ou clique para consultar o GCD.'
+        : comicMode
+          ? 'Procure livros por título, autor ou ISBN. Para achar uma edição de HQ direto daqui, inclua o número com # (ex.: Guerras Secretas #2).'
+          : 'Títulos em português aparecem com a edição brasileira quando existe. Procure também pelo ISBN do verso.'}</p>
       <div class="btn-row" style="justify-content:center;margin-top:16px">
         <button type="button" class="btn" style="margin-top:0" onClick=${() => setManual(true)}><${Icon.plus} /> ${effectiveKind === 'comic' ? 'Cadastrar HQ à mão' : 'Adicionar à mão'}</button>
         ${effectiveKind === 'comic' && html`<a class="btn primary" style="margin-top:0" href="/quadrinhos"><${Icon.guide} /> Guias prontos</a>`}
@@ -317,8 +354,13 @@ export function SearchView({ search }) {
       <span>${state.gcdWarning}</span>
     </div>`}
 
+    ${effectiveKind === 'comic' && state.issues?.length > 0 && html`<section class="section" style="margin-top:14px">
+      <div class="section-head"><h2 class="section-title">Edições avulsas</h2></div>
+      ${state.issues.map((iss, idx) => html`<${IssueResult} key=${`${iss.series_name}-${iss.series_year || ''}-${iss.issue_number}-${idx}`} issue=${iss} onOpen=${setSelectedIssue} />`)}
+    </section>`}
+
     ${effectiveKind === 'comic' && q.trim().length >= 2 && !state.gcdLoaded && !state.loading && html`<div class="gcd-prompt-bar">
-      <span class="muted">Quer procurar séries e edições avulsas no Grand Comics Database?</span>
+      <span class="muted">Quer procurar séries completas no Grand Comics Database?</span>
       <button type="button" class="btn small" onClick=${triggerGcdSearch}><${Icon.comic} /> Buscar séries (GCD)</button>
     </div>`}
 
@@ -337,11 +379,17 @@ export function SearchView({ search }) {
       ${nothingFound && html`<h3>Não achei “${state.query}”</h3><p>${effectiveKind === 'comic'
         ? (state.gcdWarning ? 'A busca de séries no GCD está limitada agora, mas você pode cadastrar este quadrinho à mão ou montar um guia.' : 'Você pode cadastrar este quadrinho à mão ou montar um guia de leitura.')
         : 'A Open Library não conhece todo livro brasileiro. Você pode cadastrar este.'}</p>`}
-      <button type="button" class="btn" onClick=${() => setManual(true)}><${Icon.plus} /> ${effectiveKind === 'comic' ? 'Cadastrar HQ à mão' : 'Adicionar à mão'}</button>
+      <div class="btn-row" style="justify-content:center">
+        ${effectiveKind === 'book' && comicMode && q.trim().length >= 2 && html`<button type="button" class="btn primary" onClick=${() => { setKind('comic'); setManualBookMode(false); }}>
+          <${Icon.comic} /> Buscar em Quadrinhos
+        </button>`}
+        <button type="button" class="btn" onClick=${() => setManual(true)}><${Icon.plus} /> ${effectiveKind === 'comic' ? 'Cadastrar HQ à mão' : 'Adicionar à mão'}</button>
+      </div>
     </div>`}
 
     ${manual && html`<${ManualSheet} initialTitle=${state.query || q.trim()} initialComic=${effectiveKind === 'comic'} comicMode=${comicMode} onClose=${() => setManual(false)} />`}
     ${adding && html`<${AddBookSheet} book=${adding} onClose=${() => setAdding(null)} onSaved=${(u) => handleSaved(adding.id, u)} />`}
     ${gcdSeries && html`<${GcdSeriesSheet} seriesId=${gcdSeries.gcd_series_id} initialMeta=${gcdSeries} onClose=${() => setGcdSeries(null)} />`}
+    ${selectedIssue && html`<${IssueDetailSheet} issue=${selectedIssue} guideId=${selectedIssue.guide_id || null} onClose=${() => setSelectedIssue(null)} />`}
   </main>`;
 }

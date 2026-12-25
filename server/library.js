@@ -109,10 +109,13 @@ export {
 export {
   searchLocalComics,
   searchComics,
+  getComicIssue,
+  importComicIssue,
   getGcdSeries,
   importFromGcd,
   comicShelfList,
   listPresetGuides,
+  getPresetGuide,
   listReadingGuides,
   getReadingGuide,
   installPresetGuide,
