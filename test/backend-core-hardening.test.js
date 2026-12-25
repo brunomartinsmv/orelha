@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createApiCaller } from './api-caller.js';
 import { freePort } from './free-port.js';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -21,7 +22,7 @@ const { importHomeCatalogue } = await import('../scripts/import-home-catalogue.j
 
 const HOST = 'mac.example.ts.net';
 const MAC = '100.64.0.10';
-let server, base, port;
+let server, base, port, call;
 let mockCoverFetch = null;
 
 before(async () => {
@@ -37,6 +38,7 @@ before(async () => {
   );
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${port}`;
+  call = createApiCaller(`${base}/api`);
 });
 
 after(() => {
@@ -44,18 +46,6 @@ after(() => {
   db.close();
   rmSync(dataDir, { recursive: true, force: true });
 });
-
-async function call(method, path, body, headers = {}) {
-  const res = await fetch(`${base}/api${path}`, {
-    method,
-    headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
-    body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
-  });
-  const text = await res.text();
-  let json = null;
-  try { json = JSON.parse(text); } catch { /* HTML */ }
-  return { status: res.status, json, text, headers: res.headers };
-}
 
 function rawHttp({ method = 'GET', path, headers = {}, body = null }) {
   return new Promise((resolve, reject) => {

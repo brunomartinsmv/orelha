@@ -21,23 +21,7 @@ TAILSCALE="$(command -v tailscale || true)"
 # O systemd roda o backup diário com um PATH mínimo; a unit leva o caminho completo do rclone (vazio: procura no PATH).
 RCLONE="$(command -v rclone || true)"
 
-[ -f "$PROJECT/config.json" ] || falha "config.json não encontrado. Copie config.example.json para config.json e configure sua tailnet."
-config() { "$NODE" -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(c[process.argv[2]] ?? "")' "$PROJECT/config.json" "$1"; }
-PORT="$(config port)"; PORT="${PORT:-4173}"
-PUBLIC_PORT="$(config publicPort)"; PUBLIC_PORT="${PUBLIC_PORT:-8443}"
-TAILNET_HOST="$(config tailnetHost)"
-
-versao_local() { "$NODE" -p 'require(process.argv[1]).version' "$PROJECT/package.json"; }
-
-# Pastas temporárias e worktrees de teste somem ao sair, com sucesso ou falha.
-TMP=""
-limpar() {
-  [ -n "$TMP" ] || return 0
-  if [ -d "$TMP/candidata" ]; then git -C "$PROJECT" worktree remove --force "$TMP/candidata" 2>/dev/null || true; fi
-  rm -rf "$TMP"
-}
-trap limpar EXIT
-tmpdir() { [ -n "$TMP" ] || TMP="$(mktemp -d)"; }
+. "$PROJECT/scripts/servico-common.sh"
 
 # Confere tudo o que a implantação precisa, sem mudar nada.
 verificar() {
@@ -163,23 +147,6 @@ sd_quote() {
   s="${s//\"/\\\"}"
   s="${s//%/%%}"
   printf '"%s"' "$s"
-}
-
-validar_env_backup() {
-  if [ -n "${ORELHA_BACKUP_DIR:-}" ]; then
-    case "$ORELHA_BACKUP_DIR" in
-      *$'\n'*|*$'\r'*) falha "ORELHA_BACKUP_DIR não pode conter quebras de linha." ;;
-      /*) ;;
-      *) falha "ORELHA_BACKUP_DIR deve ser um caminho absoluto (começando com '/'): $ORELHA_BACKUP_DIR" ;;
-    esac
-  fi
-  if [ -n "${ORELHA_BACKUP_MANTER:-}" ]; then
-    case "$ORELHA_BACKUP_MANTER" in
-      *[!0-9]*|0) falha "ORELHA_BACKUP_MANTER inválido ($ORELHA_BACKUP_MANTER): informe um número inteiro >= 1." ;;
-      *[1-9]*) ;;
-      *) falha "ORELHA_BACKUP_MANTER inválido ($ORELHA_BACKUP_MANTER): informe um número inteiro >= 1." ;;
-    esac
-  fi
 }
 
 escrever_units() {
@@ -333,44 +300,13 @@ reiniciar() {
 
 backup() { "$NODE" "$PROJECT/scripts/backup.js"; }
 
-# Descobre a(s) porta(s) HTTPS publicada(s) para 127.0.0.1:$PORT a partir de `tailscale serve status --json`.
-# Retorna 0 imprimindo uma porta por linha, 2 se PUBLIC_PORT estiver em uso por outro serviço,
-# ou 3 se não for possível ler/interpretar o status do tailscale serve.
-porta_publicada() {
-  local json="${1-}"
-  if [ "$#" -eq 0 ]; then
-    if ! json="$("$TAILSCALE" serve status --json 2>/dev/null)"; then
-      return 3
-    fi
-  fi
-  printf '%s' "$json" | "$NODE" "$PROJECT/scripts/servico-lib.js" published-port "$PORT" "$PUBLIC_PORT"
-}
-
 remover() {
   systemctl --user disable --now "$UNIT" "$BACKUP_TIMER" 2>/dev/null || true
   rm -f "$UNIT_FILE" "$UNIT_DIR/$BACKUP_UNIT" "$UNIT_DIR/$BACKUP_TIMER"
   systemctl --user daemon-reload
   local publicacao_removida=0
-  if [ -n "$TAILSCALE" ]; then
-    local portas_serve="" status_porta=0
-    portas_serve="$(porta_publicada)" || status_porta=$?
-    if [ "$status_porta" -eq 2 ]; then
-      aviso "Nenhuma publicação HTTPS do Tailscale aponta para http://127.0.0.1:$PORT, e a porta $PUBLIC_PORT está em uso por outro serviço; o tailscale serve não foi alterado. Confira com: tailscale serve status"
-    elif [ "$status_porta" -ne 0 ] || [ -z "$portas_serve" ]; then
-      aviso "Não consegui ler o status do tailscale serve para confirmar qual porta pertence ao Orelha; o tailscale serve não foi alterado. Confira com 'tailscale serve status' e, se a porta $PUBLIC_PORT for do Orelha, desligue manualmente com: tailscale serve --https=$PUBLIC_PORT off"
-    else
-      local porta_serve todas_ok=1
-      while IFS= read -r porta_serve; do
-        [ -n "$porta_serve" ] || continue
-        if "$TAILSCALE" serve --https="$porta_serve" off; then
-          ok "Publicação HTTPS na porta $porta_serve removida do Tailscale"
-        else
-          aviso "Não consegui remover a publicação HTTPS na porta $porta_serve no Tailscale. Desligue manualmente com: tailscale serve --https=$porta_serve off"
-          todas_ok=0
-        fi
-      done <<< "$portas_serve"
-      if [ "$todas_ok" -eq 1 ]; then publicacao_removida=1; fi
-    fi
+  if [ -n "$TAILSCALE" ] && despublicar_tailscale; then
+    publicacao_removida=1
   fi
   if [ "$publicacao_removida" -eq 1 ]; then
     echo "Serviço e publicação removidos. Seus dados continuam em $PROJECT/data. O linger continua ligado (sudo loginctl disable-linger $USER desliga)."

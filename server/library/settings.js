@@ -21,6 +21,7 @@ const FIELDS = {
     key: 'goal',
     parse: (v) => {
       if (v === null) return null;
+      if (typeof v === 'boolean' || (typeof v === 'string' && !v.trim())) throw new HttpError(400, 'Meta inválida.');
       const goal = Number(v);
       if (!Number.isInteger(goal) || goal < 1 || goal > 1000) throw new HttpError(400, 'Meta inválida.');
       return goal;

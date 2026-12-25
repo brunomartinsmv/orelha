@@ -32,7 +32,7 @@ function ManualSheet({ initialTitle, onClose }) {
       <label class="field"><span>Autoria (separe por vírgula)</span><input class="input" value=${form.authors} onInput=${set('authors')} /></label>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <label class="field"><span>Páginas</span><input class="input" type="number" inputmode="numeric" min="1" value=${form.pages} onInput=${set('pages')} /></label>
-        <label class="field"><span>Ano</span><input class="input" type="number" inputmode="numeric" min="0" value=${form.year} onInput=${set('year')} /></label>
+        <label class="field"><span>Ano</span><input class="input" type="number" inputmode="numeric" min="1" value=${form.year} onInput=${set('year')} /></label>
       </div>
       <div class="field">
         <span class="field-label">Onde entra</span>

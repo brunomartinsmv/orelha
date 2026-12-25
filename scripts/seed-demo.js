@@ -110,15 +110,11 @@ async function runCli() {
     'Os Sertões Euclides da Cunha': { title: 'Os Sertões', authors: ['Euclides da Cunha'] },
   };
 
-  const cache = new Map();
-
   async function resolveBook(query) {
-    if (cache.has(query)) return cache.get(query);
     const docs = await searchBooks(query);
     const doc = docs.find((d) => d.cover_id && d.ol_key) || docs[0];
     if (!doc) throw new Error(`Sem resultado para: ${query}`);
     const id = upsertFromOl(doc);
-    cache.set(query, id);
     const fix = CLEANUP[query];
     if (fix) {
       const cur = db.prepare('SELECT user_edited FROM books WHERE id = ?').get(id);

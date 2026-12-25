@@ -1360,21 +1360,35 @@ function isShelfExpectedKind(kind) {
   return kind === 'progress' || kind === 'shelf';
 }
 
-function recalibrateExpectedFromSource(target, source, isServerState) {
+function mutatedShelfFields(item) {
+  if (!item) return [];
+  if (item.kind === 'progress' || item.kind === 'log') return ['status', 'current_page'];
+  if (item.kind === 'shelf') {
+    const fields = [];
+    if (item.payload && 'status' in item.payload) fields.push('status', 'current_page');
+    if (item.payload && 'owned_formats' in item.payload) fields.push('owned_formats');
+    if (fields.length) return fields;
+    if (item.expected) return ['status', 'current_page', 'owned_formats'].filter((k) => k in item.expected);
+  }
+  return [];
+}
+
+function recalibrateExpectedFromSource(target, source, isServerState, allowedFields = null) {
   if (!target?.expected || !source) return null;
   const nextExpected = { ...target.expected };
+  const allow = (k) => !allowedFields || allowedFields.has(k);
   let changed = false;
 
   if (isShelfExpectedKind(target.kind)) {
-    if ('status' in nextExpected && 'status' in source) {
+    if (allow('status') && 'status' in nextExpected && 'status' in source) {
       const val = source.status ?? null;
       if (nextExpected.status !== val) { nextExpected.status = val; changed = true; }
     }
-    if ('current_page' in nextExpected && 'current_page' in source) {
+    if (allow('current_page') && 'current_page' in nextExpected && 'current_page' in source) {
       const val = source.current_page ?? null;
       if (nextExpected.current_page !== val) { nextExpected.current_page = val; changed = true; }
     }
-    if ('owned_formats' in nextExpected && Array.isArray(source.owned_formats)) {
+    if (allow('owned_formats') && 'owned_formats' in nextExpected && Array.isArray(source.owned_formats)) {
       const prev = Array.isArray(nextExpected.owned_formats) ? nextExpected.owned_formats.join(',') : '';
       const next = source.owned_formats.join(',');
       if (prev !== next) { nextExpected.owned_formats = [...source.owned_formats]; changed = true; }
@@ -1414,30 +1428,50 @@ function recalibrateExpectedFromSource(target, source, isServerState) {
   };
 }
 
-function findNextDependent(baseItem, remainingItems) {
+function findNextDependents(baseItem, remainingItems) {
   const key = entityKey(baseItem);
-  for (const candidate of remainingItems) {
-    if (candidate.seq <= baseItem.seq) continue;
-    if (entityKey(candidate) !== key) continue;
-    if (candidate.state !== 'pending' || !candidate.expected) continue;
-    if (isShelfExpectedKind(baseItem.kind) && isShelfExpectedKind(candidate.kind)) return candidate;
-    if (['update_log', 'update_quote'].includes(baseItem.kind) && candidate.kind === baseItem.kind && candidate.target_id === baseItem.target_id) return candidate;
+  if (isShelfExpectedKind(baseItem.kind)) {
+    const tracked = new Set(mutatedShelfFields(baseItem));
+    if (baseItem.expected) {
+      for (const k of ['status', 'current_page', 'owned_formats']) {
+        if (k in baseItem.expected) tracked.add(k);
+      }
+    }
+    const deps = [];
+    for (const candidate of remainingItems) {
+      if (!tracked.size) break;
+      if (candidate.seq <= baseItem.seq) continue;
+      if (entityKey(candidate) !== key) continue;
+      if (candidate.state === 'pending' && candidate.expected && isShelfExpectedKind(candidate.kind)) {
+        const overlap = [...tracked].filter((f) => f in candidate.expected);
+        if (overlap.length) deps.push({ item: candidate, fields: new Set(overlap) });
+      }
+      for (const f of mutatedShelfFields(candidate)) tracked.delete(f);
+    }
+    return deps;
   }
-  return null;
-}
-
-function countRunnable(list) {
-  const blockedKeys = new Set();
-  let runnable = 0;
-  for (const item of list) {
-    const key = entityKey(item);
-    if (item.state !== 'pending') {
-      blockedKeys.add(key);
-    } else if (!blockedKeys.has(key)) {
-      runnable += 1;
+  if (['update_log', 'update_quote'].includes(baseItem.kind)) {
+    for (const candidate of remainingItems) {
+      if (candidate.seq <= baseItem.seq) continue;
+      if (entityKey(candidate) !== key) continue;
+      if (candidate.state !== 'pending' || !candidate.expected) continue;
+      if (candidate.kind === baseItem.kind && candidate.target_id === baseItem.target_id) {
+        return [{ item: candidate, fields: null }];
+      }
     }
   }
-  return runnable;
+  return [];
+}
+
+function sameValue(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => sameValue(v, b[i]));
+  }
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  return ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && sameValue(a[k], b[k]));
 }
 
 function sameItemList(a, b) {
@@ -1453,6 +1487,8 @@ function sameItemList(a, b) {
       || x.error?.status !== y.error?.status
       || x.error?.code !== y.error?.code
       || x.error?.message !== y.error?.message
+      || !sameValue(x.expected, y.expected)
+      || !sameValue(x.error?.current, y.error?.current)
       || x.meta?.recalibrated !== y.meta?.recalibrated
     ) return false;
   }
@@ -1633,11 +1669,12 @@ export function createSyncEngine({
           storeChanged = true;
           let remaining = items.filter((i) => i.seq !== head.seq);
           if (head.force && res.data) {
-            const dep = findNextDependent(head, remaining);
-            const recal = recalibrateExpectedFromSource(dep, res.data, true);
-            if (recal) {
-              await store.put(recal);
-              remaining = remaining.map((i) => (i.seq === recal.seq ? recal : i));
+            for (const { item: dep, fields } of findNextDependents(head, remaining)) {
+              const recal = recalibrateExpectedFromSource(dep, res.data, true, fields);
+              if (recal) {
+                await store.put(recal);
+                remaining = remaining.map((i) => (i.seq === recal.seq ? recal : i));
+              }
             }
           }
           replaceItems(remaining, { forceSnapshot: true });
@@ -1685,7 +1722,7 @@ export function createSyncEngine({
     }
   }
 
-  async function flush({ reason = 'manual' } = {}) {
+  async function flush() {
     if (activeFlush) {
       rerunRequested = true;
       return activeFlush;
@@ -1694,7 +1731,7 @@ export function createSyncEngine({
       try {
         do {
           rerunRequested = false;
-          await lock(() => drainOnce(reason));
+          await lock(() => drainOnce());
         } while (rerunRequested);
       } finally {
         activeFlush = null;
@@ -1731,7 +1768,7 @@ export function createSyncEngine({
     broadcast({ type: 'updated' });
 
     if (waitMs <= 0) {
-      flush({ reason: 'enqueue' }).catch(() => {});
+      flush().catch(() => {});
       return { status: 'queued', item: saved };
     }
 
@@ -1740,7 +1777,7 @@ export function createSyncEngine({
       waiters.set(opId, { resolve, timer });
     });
 
-    flush({ reason: 'enqueue' }).catch(() => {
+    flush().catch(() => {
       settleWaiter(opId, { status: 'queued', item: saved });
     });
 
@@ -1764,7 +1801,7 @@ export function createSyncEngine({
       broadcast({ type: 'updated' });
     });
     if (!found) return getState();
-    return flush({ reason: 'retry' });
+    return flush();
   }
 
   async function discardItem(seq) {
@@ -1778,21 +1815,22 @@ export function createSyncEngine({
       }
       await store.delete(seq);
       let remaining = all.filter((i) => i.seq !== seq);
-      const dep = findNextDependent(removed, remaining);
       const source = removed.error?.current || removed.expected || null;
-      const recal = recalibrateExpectedFromSource(dep, source, !!removed.error?.current);
-      if (recal) {
-        await store.put(recal);
-        remaining = remaining.map((i) => (i.seq === recal.seq ? recal : i));
+      for (const { item: dep, fields } of findNextDependents(removed, remaining)) {
+        const recal = recalibrateExpectedFromSource(dep, source, !!removed.error?.current, fields);
+        if (recal) {
+          await store.put(recal);
+          remaining = remaining.map((i) => (i.seq === recal.seq ? recal : i));
+        }
       }
       replaceItems(remaining, { forceSnapshot: true });
-      shouldFlush = countRunnable(remaining) > 0;
+      shouldFlush = getState().runnableCount > 0;
       notify();
       broadcast({ type: 'updated' });
     });
     await onDrained?.([]);
     if (shouldFlush) {
-      return flush({ reason: 'discard' });
+      return flush();
     }
     return getState();
   }

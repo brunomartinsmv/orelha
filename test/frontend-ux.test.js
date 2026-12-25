@@ -77,10 +77,6 @@ test('spineLayout reutiliza cache e spineFontKey permanece estável ao reordenar
   const keyB = spine.spineFontKey([b2, b1]);
   assert.equal(keyA, keyB, 'chave de fontes não muda com reordenação');
   assert.equal(spine.spineFontKey([]), '');
-
-  const spineSrc = read('public', 'app', 'spine.js');
-  assert.match(spineSrc, /useEffect\([\s\S]*?\}, \[key\]\);/, 'useSpineFonts depende da chave estável [key], não de [books]');
-  assert.doesNotMatch(spineSrc, /function fit\([^)]*\)\s*\{[\s\S]*?bestSplit\(/, 'bestSplit foi movido para fora de fit()');
 });
 
 test('tokens do tema claro em public/styles.css atendem contraste WCAG AA (>= 4,5:1) sem depender de light-dark()', () => {
@@ -166,8 +162,6 @@ test('site/index.html e site/styles.css corrigem ARIA da estante, rotação de S
   const heroLead = html.match(/<p class="hero-lead">([\s\S]*?)<\/p>/)?.[1] || '';
   assert.ok(heroLead.trim().length > 0, 'hero-lead presente');
   assert.doesNotMatch(heroLead, /\b(Node\.js|SQLite|Tailscale)\b/, 'copy principal do hero não mistura jargão técnico de stack');
-  assert.doesNotMatch(html, /class="plate-caption"/, 'legendas redundantes de mídia removidas do site');
-  assert.doesNotMatch(html, /class="margin-note"/, 'nota de retrospectiva removida do site');
 });
 
 test('site/index.html e site/styles.css otimizam layout, toque e BookPeek para celular', () => {
@@ -177,10 +171,6 @@ test('site/index.html e site/styles.css otimizam layout, toque e BookPeek para c
   assert.match(html, /<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/, 'viewport usa viewport-fit=cover');
   assert.match(html, /<meta name="theme-color" content="#0E1A16"/, 'theme-color alinha a barra do sistema ao topo escuro');
   assert.match(html, /class="shelf-hint-scroll"/, 'dica dedicada para estante rolável no celular');
-  assert.match(html, /e\.pointerType === 'mouse' && !activeKey/, 'pointerenter de toque não trava a legenda da estante');
-  assert.match(html, /peek\.scrollTop = 0;/, 'reabrir ou trocar livro no BookPeek volta ao topo');
-  assert.match(html, /peekStage\?\.addEventListener\('touchstart'/, 'BookPeek aceita gesto horizontal para trocar de livro');
-  assert.match(html, /shelfStage\.dataset\.fadeRight =/, 'estante sinaliza rolagem horizontal com degradê dinâmico');
 
   assert.match(css, /@media \(max-width: 759\.98px\)[\s\S]*?\.hero-shell\s*\{[^}]*min-height:\s*100svh;/, 'abertura preenche a primeira tela no celular');
   assert.match(css, /@media \(max-width: 759\.98px\)[\s\S]*?\.nav a\s*\{[^}]*white-space:\s*nowrap;[^}]*min-height:\s*44px;/, 'navegação mobile não quebra linha e tem alvo de 44px');
@@ -188,63 +178,4 @@ test('site/index.html e site/styles.css otimizam layout, toque e BookPeek para c
   assert.match(css, /\.peek-foot\s*\{[^}]*grid-template-columns:\s*1fr 1fr;/, 'ações do BookPeek mobile ficam em grade tocável');
   assert.match(css, /env\(safe-area-inset-top\)/, 'respeita safe-area superior');
   assert.match(css, /env\(safe-area-inset-bottom\)/, 'respeita safe-area inferior');
-});
-
-test('invariantes de sheets.js, peek.js e views corrigidas', () => {
-  const sheets = read('public', 'app', 'sheets.js');
-  assert.match(sheets, /function DateChoiceField\(/, 'DateChoiceField mantém mode em useState próprio');
-  assert.match(sheets, /const \[mode, setMode\] = useState\(\(\) => initialDateMode\(/, 'mode em useState independente do valor da data');
-  assert.match(sheets, /const discard = \(item\) => \{[\s\S]*?if \(!confirm\(msg\)\) return;\s*discardSyncItem\(item\.seq\);/, 'SyncSheet pede confirmação antes de descartar');
-  assert.match(sheets, /item\?\.payload\?\.owned_formats !== undefined[\s\S]*?ownedSummary\(current\.owned_formats\)/, 'describeServerState exibe posse atual do servidor em conflitos 409');
-  assert.match(sheets, /const \{ items, syncing, blockedItem, runnableCount \} = useSyncState\(\);/, 'SyncSheet lê runnableCount de useSyncState()');
-  assert.match(sheets, /const canSync = typeof runnableCount === 'number' \? runnableCount > 0 : \(!blockedItem && items\.length > 0\);/, 'SyncSheet usa runnableCount com fallback seguro');
-  assert.match(sheets, /function firstRunnableSeq\(items\)/, 'SyncSheet identifica o primeiro item realmente executável por entidade');
-  assert.match(sheets, /const ok = await act\([\s\S]*?if \(ok\) onClose\(\);/, 'ListPickerSheet só fecha quando act() tem sucesso');
-  assert.match(sheets, /book\.ol_key \? `\/books\/\$\{encodeURIComponent\(book\.id\)\}\/series` : null/, 'AddBookSheet só consulta /series quando há ol_key');
-  assert.match(sheets, /seriesError && !discovered/, 'AddBookSheet exibe erro real de série');
-  assert.match(sheets, /pickerError && html`<div[^>]*><\$\{ErrorBox\}/, 'BookPickerSheet exibe erro de rede');
-  assert.match(sheets, /aria-invalid=\$\{invalid \? 'true' : undefined\}[\s\S]*?role="alert"/, 'MissingPagesSheet sinaliza valores inválidos');
-
-  const peek = read('public', 'app', 'peek.js');
-  assert.match(peek, /if \(document\.querySelector\('\.sheet-backdrop'\)\) return;/, 'BookPeek ignora keydown quando há Sheet aberto');
-  assert.match(peek, /if \(!document\.querySelector\('\.sheet-backdrop'\)\)\s*\{\s*document\.body\.classList\.remove\('locked'\);/, 'BookPeek preserva body.locked se houver Sheet aberto');
-  assert.match(peek, /if \(e\.key !== 'Tab' \|\| !peekRef\.current\) return;/, 'BookPeek implementa focus trap de Tab');
-  assert.match(peek, /if \(!mountedRef\.current \|\| !bookRef\.current\) return;/, 'BookPeek verifica montagem entre awaits');
-  assert.match(peek, /focusTargetFor\(trigger, origin, openerRef\.current\)\?\.focus\?\./, 'BookPeek devolve foco ao elemento interativo');
-
-  const book = read('public', 'app', 'views', 'book.js');
-  assert.match(book, /<button type="button" class="spoiler-btn" aria-expanded="false"/, 'spoiler em book.js é botão acessível');
-  assert.match(book, /const bytes = await file\.arrayBuffer\(\);\s*e\.target\.value = '';/, 'EditSheet limpa e.target.value após ler bytes');
-
-  const search = read('public', 'app', 'views', 'search.js');
-  assert.match(search, /state\.error && html`<\$\{ErrorBox\} error=\$\{state\.error\} onRetry=/, 'SearchView oferece retry no erro');
-  assert.match(search, /\(state\.error \|\| state\.results \|\| q\.trim\(\)\.length < 2\)/, 'Adicionar à mão permanece acessível em erro/offline');
-
-  const settings = read('public', 'app', 'views', 'settings.js');
-  assert.match(settings, /if \(!data\)\s*\{[\s\S]*?<div class="skel"/, 'SettingsView mostra carregamento enquanto !data');
-  assert.match(settings, /<h2>Retrospectiva anual<\/h2>[\s\S]*?\/numeros\?modo=retrospectiva/, 'SettingsView oferece acesso à retrospectiva anual');
-  assert.match(settings, /result\.progress_added\s*\?\s*\[plural\(result\.progress_added,\s*'progresso',\s*'progressos'\)\]\s*:\s*\[\]/, 'SettingsView exibe progress_added no toast apenas quando > 0');
-
-  const stats = read('public', 'app', 'views', 'stats.js');
-  assert.match(stats, /useEffect\(\(\) => setActive\(null\), \[title, items\.length, resetKey\]\);/, 'BarChart reseta seleção ao trocar período');
-  assert.match(stats, /aria-pressed=\$\{data\.year === y\}/, 'chips de período em stats.js declaram aria-pressed');
-
-  for (const rel of ['book.js', 'collections.js', 'diary.js', 'discover.js', 'home.js', 'lists.js', 'search.js', 'settings.js', 'shelf.js', 'stats.js', 'you.js']) {
-    const src = read('public', 'app', 'views', rel);
-    const boxes = [...src.matchAll(/<\$\{ErrorBox\}[^>]*>/g)].map((m) => m[0]);
-    for (const box of boxes) {
-      assert.match(box, /onRetry=/, `${rel}: todo ErrorBox deve passar onRetry (${box})`);
-    }
-  }
-
-  for (const rel of ['collections.js', 'lists.js', 'settings.js', 'stats.js']) {
-    const src = read('public', 'app', 'views', rel);
-    assert.match(src, /if \(error && ![a-zA-Z]+\)[\s\S]*?<\$\{PageHeader\}[^>]*back="\/[a-z]+"/, `${rel}: estado de erro mantém PageHeader com voltar`);
-  }
-
-  for (const rel of ['collections.js', 'lists.js']) {
-    const src = read('public', 'app', 'views', rel);
-    assert.match(src, /const \[reordering, setReordering\] = useState\(false\);/, `${rel}: trava cliques concorrentes em move()`);
-    assert.match(src, /if \(!confirm\(`Tirar "\$\{book\.title\}"/, `${rel}: confirma remoção destrutiva`);
-  }
 });

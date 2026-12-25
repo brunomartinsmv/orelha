@@ -71,6 +71,30 @@ function makeLiveTransport() {
   };
 }
 
+async function makeControlledEngine(store = createMemoryStore(), { online = false, dropOnce = false } = {}) {
+  let isOnline = online;
+  let shouldDrop = dropOnce;
+  const live = makeLiveTransport();
+  const engine = createSyncEngine({
+    store,
+    transport: async (req) => {
+      if (!isOnline) throw new Error('offline');
+      const res = await live(req);
+      if (shouldDrop) {
+        shouldDrop = false;
+        throw new Error('queda após commit');
+      }
+      return res;
+    },
+  });
+  await engine.init();
+  return {
+    engine,
+    setOnline: (v) => { isOnline = v; },
+    setDropOnce: (v) => { shouldDrop = v; },
+  };
+}
+
 test('persiste offline, projeta UI em todas as telas e sobrevive a recarregamento antes de drenar', async () => {
   const book = await createBook('Grande Sertão Offline', { pages: 500 });
   const initialHome = (await apiJson('GET', '/home')).json;
@@ -264,21 +288,7 @@ test('mantém a fila em 502/HTML e timeout com rede ativa e drena quando o servi
 test('resposta perdida após gravação reenvia com o mesmo op_id sem duplicar nem gerar conflito', async () => {
   const book = await createBook('Resposta Perdida', { pages: 200 });
   const store = createMemoryStore();
-  const live = makeLiveTransport();
-  let dropOnce = true;
-
-  const engine = createSyncEngine({
-    store,
-    transport: async (req) => {
-      const result = await live(req);
-      if (dropOnce) {
-        dropOnce = false;
-        throw new Error('Conexão caiu depois do commit');
-      }
-      return result;
-    },
-  });
-  await engine.init();
+  const { engine, setDropOnce } = await makeControlledEngine(store, { online: true, dropOnce: true });
 
   const r1 = await engine.enqueue({
     kind: 'quote',
@@ -294,7 +304,7 @@ test('resposta perdida após gravação reenvia com o mesmo op_id sem duplicar n
   await engine.flush({ reason: 'retry' });
   assert.equal(engine.getState().pendingCount, 0);
 
-  dropOnce = true;
+  setDropOnce(true);
   const r2 = await engine.enqueue({
     kind: 'progress',
     book,
@@ -841,23 +851,7 @@ test('editar e apagar registros do diário offline trata encadeamento, conflito 
   const initialProfile = (await apiJson('GET', '/profile')).json;
 
   const store = createMemoryStore();
-  let allowNetwork = false;
-  let dropOnce = false;
-  const live = makeLiveTransport();
-
-  const engine = createSyncEngine({
-    store,
-    transport: async (req) => {
-      if (!allowNetwork) throw new Error('offline');
-      const res = await live(req);
-      if (dropOnce) {
-        dropOnce = false;
-        throw new Error('queda após commit');
-      }
-      return res;
-    },
-  });
-  await engine.init();
+  const { engine, setOnline, setDropOnce } = await makeControlledEngine(store);
 
   // Duas edições encadeadas offline no mesmo log (com espaços extras na resenha).
   await engine.enqueue({
@@ -892,7 +886,7 @@ test('editar e apagar registros do diário offline trata encadeamento, conflito 
     waitMs: 0,
   });
 
-  allowNetwork = true;
+  setOnline(true);
   await engine.flush({ reason: 'online' });
   assert.equal(engine.getState().pendingCount, 0);
   let liveBook = (await apiJson('GET', `/books/${book.id}`)).json;
@@ -920,7 +914,7 @@ test('editar e apagar registros do diário offline trata encadeamento, conflito 
   assert.equal(liveBook.logs[0].rating, 9);
 
   // Exclusão offline do único log + resposta perdida pós-commit reenvia sem 404.
-  allowNetwork = false;
+  setOnline(false);
   await engine.enqueue({
     kind: 'delete_log',
     book: liveBook.book,
@@ -948,8 +942,8 @@ test('editar e apagar registros do diário offline trata encadeamento, conflito 
   await engine.flush({ reason: 'offline-drain' });
   assert.equal(engine.getState().pendingCount, 1);
 
-  allowNetwork = true;
-  dropOnce = true;
+  setOnline(true);
+  setDropOnce(true);
   await engine.flush({ reason: 'online' });
   // 1ª tentativa gravou no servidor mas a resposta caiu: item segue na fila.
   assert.equal(engine.getState().pendingCount, 1);
@@ -972,23 +966,7 @@ test('apagar trecho offline projeta remoção imediata e sincroniza com idempot�
   const initialProfile = (await apiJson('GET', '/profile')).json;
 
   const store = createMemoryStore();
-  let allowNetwork = false;
-  let dropOnce = true;
-  const live = makeLiveTransport();
-
-  const engine = createSyncEngine({
-    store,
-    transport: async (req) => {
-      if (!allowNetwork) throw new Error('offline');
-      const res = await live(req);
-      if (dropOnce) {
-        dropOnce = false;
-        throw new Error('queda após commit');
-      }
-      return res;
-    },
-  });
-  await engine.init();
+  const { engine, setOnline } = await makeControlledEngine(store, { dropOnce: true });
 
   await engine.enqueue({
     kind: 'delete_quote',
@@ -1005,7 +983,7 @@ test('apagar trecho offline projeta remoção imediata e sincroniza com idempot�
   await engine.flush({ reason: 'offline-drain' });
   assert.equal(engine.getState().pendingCount, 1);
 
-  allowNetwork = true;
+  setOnline(true);
   await engine.flush({ reason: 'online' });
   assert.equal(engine.getState().pendingCount, 1);
 
@@ -1131,16 +1109,7 @@ test('conflito 409 em um livro isola apenas aquela entidade e drena outro livro 
   await apiJson('POST', `/books/${bookA.id}/progress`, { page: 60, on_day: '2026-11-21' });
 
   const store = createMemoryStore();
-  let offline = true;
-  const live = makeLiveTransport();
-  const engine = createSyncEngine({
-    store,
-    transport: async (req) => {
-      if (offline) throw new Error('offline');
-      return live(req);
-    },
-  });
-  await engine.init();
+  const { engine, setOnline } = await makeControlledEngine(store);
 
   await engine.enqueue({
     kind: 'progress',
@@ -1157,7 +1126,7 @@ test('conflito 409 em um livro isola apenas aquela entidade e drena outro livro 
     waitMs: 0,
   });
 
-  offline = false;
+  setOnline(true);
   await engine.flush({ reason: 'online' });
 
   const state = engine.getState();
@@ -1218,21 +1187,7 @@ test('projeção offline exibe progresso pendente em releitura iniciada no mesmo
 
 test('confirmação perdida de POST /progress não duplica linha no GET, mas dois registros iguais com op_id distintos aparecem ambos', async () => {
   const book = await createBook('Progresso Resposta Perdida', { pages: 300 });
-  const live = makeLiveTransport();
-  let dropResponse = true;
-
-  const engine = createSyncEngine({
-    store: createMemoryStore(),
-    transport: async (req) => {
-      const res = await live(req);
-      if (dropResponse) {
-        dropResponse = false;
-        throw new Error('conexão caiu após commit');
-      }
-      return res;
-    },
-  });
-  await engine.init();
+  const { engine } = await makeControlledEngine(createMemoryStore(), { online: true, dropOnce: true });
 
   const r1 = await engine.enqueue({
     kind: 'progress',
@@ -1320,16 +1275,7 @@ test('delete_log com remaining_logs > 0 usa fallback_rating e other_last_finishe
   await apiJson('DELETE', `/logs/${log.id}`);
 
   const store = createMemoryStore();
-  let online = false;
-  const live = makeLiveTransport();
-  const engine = createSyncEngine({
-    store,
-    transport: async (req) => {
-      if (!online) throw new Error('offline');
-      return live(req);
-    },
-  });
-  await engine.init();
+  const { engine, setOnline } = await makeControlledEngine(store);
 
   await engine.enqueue({
     kind: 'update_log',
@@ -1352,7 +1298,7 @@ test('delete_log com remaining_logs > 0 usa fallback_rating e other_last_finishe
     waitMs: 0,
   });
 
-  online = true;
+  setOnline(true);
   await engine.flush({ reason: 'online' });
 
   // Não descarta a edição em silêncio: marca error com code 'log_deleted' e drena o outro livro.
@@ -1438,4 +1384,125 @@ test('sem mudança real patchConfirmed preserva fromCache=true e applyUpdateLogT
   // No-op em visão filtrada de outro ano mantém a mesma referência.
   const only2024 = { years: [2026, 2025, 2024], entries: [] };
   assert.strictEqual(applyPendingToPath('/diary?year=2024', only2024, [moveOp]), only2024);
+});
+
+test('recalibração ignora ops sem sobreposição de campos em discardItem e retryItem(force) e sameItemList detecta expected/error.current', async () => {
+  // 1) discardItem: conflito em owned_formats seguido de progress e depois outro owned_formats recalibra o 2º owned_formats.
+  const bookA = await createBook('Sobreposição Discard', { pages: 300 });
+  await apiJson('PUT', `/books/${bookA.id}/shelf`, { status: 'reading', owned_formats: ['physical'], on_day: '2026-12-01' });
+  await apiJson('POST', `/books/${bookA.id}/progress`, { page: 20, on_day: '2026-12-01' });
+  const snapA = (await apiJson('GET', `/books/${bookA.id}`)).json.book;
+  // Outro aparelho altera apenas owned_formats para ['physical', 'pdf'].
+  await apiJson('PUT', `/books/${bookA.id}/shelf`, { owned_formats: ['physical', 'pdf'] });
+
+  const { engine: engA, setOnline: setOnlineA } = await makeControlledEngine();
+  await engA.enqueue({
+    kind: 'shelf',
+    book: snapA,
+    payload: { owned_formats: ['physical', 'ebook'], on_day: '2026-12-02' },
+    expected: { owned_formats: ['physical'] },
+    waitMs: 0,
+  });
+  await engA.enqueue({
+    kind: 'progress',
+    book: snapA,
+    payload: { page: 45, on_day: '2026-12-02' },
+    expected: { status: 'reading', current_page: 20 },
+    waitMs: 0,
+  });
+  await engA.enqueue({
+    kind: 'shelf',
+    book: snapA,
+    payload: { owned_formats: ['physical', 'ebook', 'audio'], on_day: '2026-12-02' },
+    expected: { owned_formats: ['physical', 'ebook'] },
+    waitMs: 0,
+  });
+  setOnlineA(true);
+  await engA.flush();
+  assert.equal(engA.getState().blockedItem?.kind, 'shelf');
+
+  await engA.discardItem(engA.getState().blockedItem.seq);
+  assert.equal(engA.getState().pendingCount, 0);
+  const finalA = (await apiJson('GET', `/books/${bookA.id}`)).json.book;
+  assert.equal(finalA.current_page, 45);
+  assert.deepEqual(finalA.owned_formats, ['physical', 'ebook', 'audio']);
+
+  // 2) retryItem(force): conflito em status 'reading' seguido de owned_formats e depois progress recalibra o progress.
+  const bookB = await createBook('Sobreposição Force', { pages: 300 });
+  await apiJson('PUT', `/books/${bookB.id}/shelf`, { status: 'want', owned_formats: ['physical'], on_day: '2026-12-01' });
+  const snapB = (await apiJson('GET', `/books/${bookB.id}`)).json.book;
+  // Outro aparelho coloca em reading na pág. 50 (mantendo owned_formats ['physical']).
+  await apiJson('POST', `/books/${bookB.id}/progress`, { page: 50, on_day: '2026-12-01' });
+
+  const { engine: engB, setOnline: setOnlineB } = await makeControlledEngine();
+  await engB.enqueue({
+    kind: 'shelf',
+    book: snapB,
+    payload: { status: 'reading', on_day: '2026-12-02' },
+    expected: { status: 'want', current_page: null },
+    waitMs: 0,
+  });
+  await engB.enqueue({
+    kind: 'shelf',
+    book: snapB,
+    payload: { owned_formats: ['physical', 'ebook'], on_day: '2026-12-02' },
+    expected: { owned_formats: ['physical'] },
+    waitMs: 0,
+  });
+  await engB.enqueue({
+    kind: 'progress',
+    book: { ...snapB, status: 'reading', current_page: null },
+    payload: { page: 70, on_day: '2026-12-02' },
+    expected: { status: 'reading', current_page: null },
+    waitMs: 0,
+  });
+  setOnlineB(true);
+  await engB.flush();
+  assert.equal(engB.getState().blockedItem?.kind, 'shelf');
+
+  await engB.retryItem(engB.getState().blockedItem.seq, { force: true });
+  assert.equal(engB.getState().pendingCount, 0);
+  const finalB = (await apiJson('GET', `/books/${bookB.id}`)).json.book;
+  assert.equal(finalB.current_page, 70);
+  assert.deepEqual(finalB.owned_formats, ['physical', 'ebook']);
+
+  // 3) reloadFromStore/sameItemList detecta mudanças em expected e error.current mesmo mantendo state/code/recalibrated.
+  const sharedStore = createMemoryStore();
+  const baseOp = {
+    seq: 1,
+    op_id: 'op-cross-tab',
+    kind: 'progress',
+    book_id: bookB.id,
+    book_title: bookB.title,
+    method: 'POST',
+    path: `/books/${bookB.id}/progress`,
+    payload: { page: 90, on_day: '2026-12-03' },
+    expected: { status: 'reading', current_page: 70 },
+    meta: { recalibrated: 'discarded' },
+    state: 'conflict',
+    error: { status: 409, code: 'conflict', message: 'Conflito', current: { status: 'reading', current_page: 75 } },
+    force: false,
+  };
+  await sharedStore.add(baseOp);
+  const tabA = createSyncEngine({ store: sharedStore, transport: makeLiveTransport() });
+  await tabA.init();
+
+  let notifications = 0;
+  tabA.subscribe(() => { notifications += 1; });
+
+  // Outra aba altera apenas expected.current_page mantendo meta.recalibrated === 'discarded'.
+  await sharedStore.put({ ...baseOp, expected: { status: 'reading', current_page: 72 } });
+  await tabA.reloadFromStore();
+  assert.equal(notifications, 1);
+  assert.equal(tabA.getState().items[0].expected.current_page, 72);
+
+  // Outra aba altera apenas error.current.current_page mantendo status/code/message iguais.
+  await sharedStore.put({
+    ...baseOp,
+    expected: { status: 'reading', current_page: 72 },
+    error: { status: 409, code: 'conflict', message: 'Conflito', current: { status: 'reading', current_page: 88 } },
+  });
+  await tabA.reloadFromStore();
+  assert.equal(notifications, 2);
+  assert.equal(tabA.getState().items[0].error.current.current_page, 88);
 });

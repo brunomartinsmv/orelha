@@ -1,5 +1,5 @@
 import { html, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, invalidate, navigate, plural, useFetch, usePageTitle } from '../lib.js';
+import { act, api, authorLine, invalidate, moveOrderItem, navigate, plural, useFetch, usePageTitle } from '../lib.js';
 import { Cover, ErrorBox, Icon, PageHeader, Sheet, Toggle } from '../ui.js';
 import { BookPickerSheet } from '../sheets.js';
 
@@ -84,19 +84,7 @@ export function ListView({ id }) {
       });
     }
   };
-  const move = async (index, delta) => {
-    if (reordering) return;
-    const order = list.books.map((b) => b.id);
-    const target = index + delta;
-    if (target < 0 || target >= order.length) return;
-    [order[index], order[target]] = [order[target], order[index]];
-    setReordering(true);
-    try {
-      await act(() => api(`/lists/${id}`, { method: 'PATCH', body: { order } }));
-    } finally {
-      setReordering(false);
-    }
-  };
+  const move = (index, delta) => moveOrderItem(list.books, index, delta, `/lists/${id}`, reordering, setReordering);
   const destroy = async () => {
     if (!confirm(`Apagar a lista "${list.title}"? Os livros continuam na estante.`)) return;
     const ok = await act(() => api(`/lists/${id}`, { method: 'DELETE' }), 'Lista apagada.');

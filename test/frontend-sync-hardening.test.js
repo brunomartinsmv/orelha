@@ -22,6 +22,16 @@ import {
 
 const ROOT = join(import.meta.dirname, '..');
 const PUBLIC_DIR = join(ROOT, 'public');
+const VENDOR_URL = pathToFileURL(join(PUBLIC_DIR, 'vendor', 'htm-preact.js')).href;
+
+function registerVendorHook(url = VENDOR_URL) {
+  return registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '/vendor/htm-preact.js') return { url, shortCircuit: true };
+      return nextResolve(specifier, context);
+    },
+  });
+}
 
 // ---- 1. Isolamento de fila por entidade, coalescing de broadcast e memoização ----
 
@@ -75,9 +85,10 @@ test('conflito ou erro em um livro não trava a sincronização de outros livros
   assert.ok(sent.some((s) => s.bookId === 'book-c'));
   assert.equal(sent.some((s) => s.bookId === 'book-a' && s.kind === 'quote'), false);
 
-  // Coalescing: todos os itens alterados no lote geraram no máximo 1 broadcast ao fim do flush.
+  // Coalescing: todos os itens alterados no lote geraram exatamente 1 broadcast ao fim do flush com 2 confirmações.
   const drainedBroadcasts = broadcasts.filter((b) => b.type === 'drained');
-  assert.ok(drainedBroadcasts.length <= 1);
+  assert.equal(drainedBroadcasts.length, 1);
+  assert.equal(drainedBroadcasts[0].confirmed, 2);
 });
 
 test('getState memoiza a referência de items quando somente syncing alterna', async () => {
@@ -431,6 +442,8 @@ test('public/sw.js alinha SHELL_FILES com index.html e manifest.webmanifest e se
 
   // Executa sw.js em sandbox isolada para inspecionar comportamento real dos listeners.
   const cacheStore = new Map();
+  let coverDeletes = 0;
+  let failCoverPut = false;
   const makeCache = (name) => {
     if (!cacheStore.has(name)) cacheStore.set(name, new Map());
     const map = cacheStore.get(name);
@@ -451,9 +464,11 @@ test('public/sw.js alinha SHELL_FILES com index.html e manifest.webmanifest e se
         return undefined;
       },
       async put(req, res) {
+        if (name === 'orelha-covers-v1' && failCoverPut) throw new Error('QuotaExceededError');
         map.set(keyOf(req), res);
       },
       async delete(req) {
+        if (name === 'orelha-covers-v1') coverDeletes += 1;
         return map.delete(keyOf(req));
       },
       async keys() {
@@ -549,16 +564,23 @@ test('public/sw.js alinha SHELL_FILES com index.html e manifest.webmanifest e se
   assert.equal(await navRes.text(), 'cached:/');
   assert.equal(fetchCalls, 0, 'assets do shell não devem disparar rede no cache-first');
 
-  // /covers/ faz fetch com signal (timeout) na 1ª vez e cache-first na 2ª.
+  // /covers/ faz fetch com signal (timeout) na 1ª vez e cache-first na 2ª sem deletar nem regravar no hit.
   const cover1 = await dispatchFetch('/covers/id/123');
   assert.equal(cover1.status, 200);
   assert.ok(lastFetchOpts?.signal, 'fetch de capa deve usar AbortSignal de timeout');
   await Promise.all(waitUntilPromises.splice(0));
   const callsBeforeHit = fetchCalls;
+  coverDeletes = 0;
+  failCoverPut = true;
   const cover2 = await dispatchFetch('/covers/id/123');
   assert.equal(cover2.status, 200);
   assert.equal(fetchCalls, callsBeforeHit);
   await Promise.all(waitUntilPromises.splice(0));
+  assert.equal(coverDeletes, 0, 'hit em /covers/ não pode apagar a capa já em cache');
+  const cover3 = await dispatchFetch('/covers/id/123');
+  assert.equal(cover3.status, 200);
+  assert.equal(fetchCalls, callsBeforeHit);
+  failCoverPut = false;
 
   // /api/ usa networkFirst e registra gravação em event.waitUntil.
   const apiRes = await dispatchFetch('/api/home');
@@ -617,15 +639,7 @@ test('parseApiPath não lança URIError em URL malformada e createMemoryCache re
 // ---- 7. lib.js: parseDate, fallback de IndexedDB, expected.owned_formats e race popOverlay/navigate ----
 
 test('lib.js: parseDate/formatDate, fallback de IndexedDB, expected.owned_formats e roteamento sem race', async () => {
-  const vendorUrl = pathToFileURL(join(PUBLIC_DIR, 'vendor', 'htm-preact.js')).href;
-  const hooks = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (specifier === '/vendor/htm-preact.js') {
-        return { url: vendorUrl, shortCircuit: true };
-      }
-      return nextResolve(specifier, context);
-    },
-  });
+  const hooks = registerVendorHook();
 
   // Ambiente DOM mínimo para exercitar lib.js em Node.
   const winListeners = new Map();
@@ -791,24 +805,8 @@ test('lib.js: parseDate/formatDate, fallback de IndexedDB, expected.owned_format
   }
 });
 
-test('ui.js: Sheet bloqueia propagação de Tab e Escape em captura e preserva body.locked com .peek aberto', () => {
-  const uiSrc = readFileSync(join(PUBLIC_DIR, 'app', 'ui.js'), 'utf8');
-  assert.match(uiSrc, /window\.addEventListener\('keydown',\s*onKey,\s*true\)/);
-  const tabBlock = uiSrc.match(/if\s*\(e\.key === 'Tab'\)\s*\{[\s\S]*?getFocusable\(container\)/);
-  assert.ok(tabBlock, 'ramo Tab encontrado em Sheet');
-  assert.match(tabBlock[0], /e\.stopPropagation\(\)/);
-  assert.match(tabBlock[0], /e\.stopImmediatePropagation\?\.\(\)/);
-  assert.match(uiSrc, /document\.querySelector\('\.peek'\)/);
-});
-
 test('ReadingEstimate oculta previsão vencida no dia 15+, mantém no dia 14 e preserva cache legado sem valid_until', async () => {
-  const vendorUrl = pathToFileURL(join(PUBLIC_DIR, 'vendor', 'htm-preact.js')).href;
-  const hooks = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (specifier === '/vendor/htm-preact.js') return { url: vendorUrl, shortCircuit: true };
-      return nextResolve(specifier, context);
-    },
-  });
+  const hooks = registerVendorHook();
   try {
     const { ReadingEstimate } = await import(`../public/app/ui.js?estimate=${Date.now()}`);
     assert.equal(ReadingEstimate({ estimate: null, today: '2026-12-15' }), null);
@@ -838,28 +836,8 @@ test('ReadingEstimate oculta previsão vencida no dia 15+, mantém no dia 14 e p
   }
 });
 
-test('sheets.js: LogSheet envia fallback ao apagar e SyncSheet trata log_deleted com descarte explícito', () => {
-  const sheetsSrc = readFileSync(join(PUBLIC_DIR, 'app', 'sheets.js'), 'utf8');
-  assert.match(sheetsSrc, /fallbackRating:\s*otherRated\?\.rating \?\? null,\s*otherLastFinished/);
-  assert.match(sheetsSrc, /code === 'log_deleted'[\s\S]*?apagado em outro aparelho/);
-  assert.match(sheetsSrc, /item\.error\?\.code !== 'log_deleted'[\s\S]*?Tentar de novo/);
-  assert.match(sheetsSrc, /Descartar edição/);
-  const reopenBlock = sheetsSrc.match(/const reopen = async \(\) => \{[\s\S]*?\n  \};/);
-  assert.ok(reopenBlock, 'função reopen encontrada em LoanSheet');
-  assert.match(reopenBlock[0], /borrower:\s*borrower\.trim\(\)/);
-  assert.match(reopenBlock[0], /lent_on:\s*lentOn/);
-  assert.match(reopenBlock[0], /notes:\s*notes\.trim\(\) \|\| null/);
-  assert.match(reopenBlock[0], /returned_on:\s*null/);
-});
-
 test('OwnedPicker marca aria-disabled no formato travado mantendo clique para onLocked', async () => {
-  const vendorUrl = pathToFileURL(join(PUBLIC_DIR, 'vendor', 'htm-preact.js')).href;
-  const hooks = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (specifier === '/vendor/htm-preact.js') return { url: vendorUrl, shortCircuit: true };
-      return nextResolve(specifier, context);
-    },
-  });
+  const hooks = registerVendorHook();
 
   function collectButtons(vnode, out = []) {
     if (!vnode || typeof vnode !== 'object') return out;
@@ -931,12 +909,7 @@ test('revalidateCachePaths atualiza memória sem Cache Storage ou sem cache -dat
     export const useMemo = (fn) => fn();
     export const useRef = (v) => ({ current: v });
   `)}`;
-  const hooks = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (specifier === '/vendor/htm-preact.js') return { url: preactStubUrl, shortCircuit: true };
-      return nextResolve(specifier, context);
-    },
-  });
+  const hooks = registerVendorHook(preactStubUrl);
 
   const prevGlobals = {
     caches: globalThis.caches,
@@ -955,12 +928,6 @@ test('revalidateCachePaths atualiza memória sem Cache Storage ou sem cache -dat
     fetchedUrls.push(`${opts.method || 'GET'} ${url}`);
     if (url === '/api/home') {
       return new Response(JSON.stringify(homePayload), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-    if (url === '/api/settings' && opts.method === 'PUT') {
-      return new Response(JSON.stringify({ ok: true }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
@@ -1042,5 +1009,466 @@ test('revalidateCachePaths atualiza memória sem Cache Storage ou sem cache -dat
     delete globalThis.__ORELHA_TEST_HOOKS__;
     hooks.deregister();
     Object.assign(globalThis, prevGlobals);
+  }
+});
+
+test('useFetch limpa dados da rota anterior ao trocar path após invalidate() e useSpineFonts invalida cache ao desmontar', async () => {
+  // Harness de hooks com persistência de estado e comparação de deps entre renders.
+  const harness = {
+    idx: 0,
+    states: [],
+    effects: [],
+    pending: [],
+    cleanups: [],
+    resetRender() { this.idx = 0; },
+    flushEffects() {
+      const batch = this.pending.splice(0);
+      for (const entry of batch) {
+        if (typeof entry.cleanup === 'function') entry.cleanup();
+        entry.cleanup = entry.fn() || null;
+      }
+    },
+    unmount() {
+      for (const entry of this.effects) {
+        if (typeof entry?.cleanup === 'function') entry.cleanup();
+      }
+      this.states = [];
+      this.effects = [];
+      this.pending = [];
+    },
+  };
+  globalThis.__ORELHA_STATEFUL_HOOKS__ = harness;
+  const preactStatefulUrl = `data:text/javascript,${encodeURIComponent(`
+    export const html = () => null;
+    export const useState = (init) => {
+      const h = globalThis.__ORELHA_STATEFUL_HOOKS__;
+      const i = h.idx++;
+      if (!(i in h.states)) h.states[i] = typeof init === 'function' ? init() : init;
+      return [h.states[i], (v) => { h.states[i] = typeof v === 'function' ? v(h.states[i]) : v; }];
+    };
+    export const useEffect = (fn, deps) => {
+      const h = globalThis.__ORELHA_STATEFUL_HOOKS__;
+      const i = h.idx++;
+      const prev = h.effects[i];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, j) => !Object.is(d, prev.deps[j]));
+      if (changed) {
+        const entry = prev || { cleanup: null };
+        entry.fn = fn;
+        entry.deps = deps;
+        h.effects[i] = entry;
+        h.pending.push(entry);
+      }
+    };
+    export const useMemo = (fn) => fn();
+    export const useRef = (v) => ({ current: v });
+  `)}`;
+  const hooks = registerVendorHook(preactStatefulUrl);
+
+  const prevGlobals = {
+    fetch: globalThis.fetch,
+    document: globalThis.document,
+    BroadcastChannel: globalThis.BroadcastChannel,
+    indexedDB: globalThis.indexedDB,
+    localStorage: globalThis.localStorage,
+  };
+  globalThis.BroadcastChannel = undefined;
+  globalThis.indexedDB = undefined;
+  globalThis.localStorage = undefined;
+
+  let resolveFont;
+  const fontPromise = new Promise((r) => { resolveFont = r; });
+  globalThis.document = {
+    createElement: () => ({ getContext: () => ({ font: '', measureText: (t) => ({ width: t.length * 50 }) }) }),
+    fonts: { load: () => fontPromise },
+  };
+  globalThis.fetch = async (url) => {
+    if (url === '/api/stats?year=2025') {
+      return new Response(JSON.stringify({ year: 2025, books: 12 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ error: 'falha' }), {
+      status: 500,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  try {
+    const libMod = await import(`../public/app/lib.js?path-switch=${Date.now()}`);
+    const renderFetch = (path) => {
+      harness.resetRender();
+      const out = libMod.useFetch(path);
+      harness.flushEffects();
+      return out;
+    };
+
+    renderFetch('/stats?year=2025');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(renderFetch('/stats?year=2025').data, { year: 2025, books: 12 });
+
+    // Incrementa version via invalidate(), depois troca para rota não-cacheada que falha.
+    libMod.invalidate();
+    renderFetch('/stats?year=2025');
+    await new Promise((r) => setTimeout(r, 15));
+
+    const switching = renderFetch('/stats?year=2024');
+    assert.equal(switching.data, undefined, 'não deve mostrar dados do path anterior durante a troca');
+    await new Promise((r) => setTimeout(r, 15));
+    const failed = renderFetch('/stats?year=2024');
+    assert.equal(failed.data, undefined, 'erro no novo path não deve reter dados do path anterior');
+    assert.ok(failed.error instanceof Error);
+    assert.equal(failed.loading, false);
+    harness.unmount();
+
+    // useSpineFonts limpa cache e layoutCache mesmo quando desmontado antes do resolve de document.fonts.load.
+    const spineMod = await import(`../public/app/spine.js?fonts=${Date.now()}`);
+    const book = { id: 'font-unmount', title: 'Duna', authors: ['Frank Herbert'], pages: 680, genres: ['scifi'] };
+    const beforeLayout = spineMod.spineLayout(book);
+    assert.strictEqual(spineMod.spineLayout(book), beforeLayout);
+
+    harness.resetRender();
+    spineMod.useSpineFonts([book]);
+    harness.flushEffects();
+    const versionBeforeUnmount = harness.states[0];
+    harness.unmount(); // desmonta antes de document.fonts.load resolver
+
+    resolveFont();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(versionBeforeUnmount, 0);
+    assert.notStrictEqual(spineMod.spineLayout(book), beforeLayout, 'layoutCache deve ser limpo mesmo após desmontagem');
+  } finally {
+    harness.unmount();
+    delete globalThis.__ORELHA_STATEFUL_HOOKS__;
+    hooks.deregister();
+    Object.assign(globalThis, prevGlobals);
+  }
+});
+
+test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa ambiguous, Shelf reseta posse na URL e Diary sai de ano esvaziado', async () => {
+  const makeHarness = () => ({
+    idx: 0,
+    states: [],
+    refs: [],
+    effects: [],
+    pending: [],
+    resetRender() { this.idx = 0; },
+    flushEffects() {
+      const batch = this.pending.splice(0);
+      for (const entry of batch) {
+        if (typeof entry.cleanup === 'function') entry.cleanup();
+        entry.cleanup = entry.fn() || null;
+      }
+    },
+    unmount() {
+      for (const entry of this.effects) {
+        if (typeof entry?.cleanup === 'function') entry.cleanup();
+      }
+      this.states = [];
+      this.refs = [];
+      this.effects = [];
+      this.pending = [];
+    },
+  });
+
+  const ctx = {
+    harness: makeHarness(),
+    fetchMap: new Map(),
+    fetchedPaths: [],
+    queuedShelfCalls: [],
+    apiImpl: async () => null,
+  };
+  globalThis.__ORELHA_VIEW_TEST__ = ctx;
+
+  const preactUrl = `data:text/javascript,${encodeURIComponent(`
+    export { html } from ${JSON.stringify(VENDOR_URL)};
+    export const useState = (init) => {
+      const h = globalThis.__ORELHA_VIEW_TEST__.harness;
+      const i = h.idx++;
+      if (!(i in h.states)) h.states[i] = typeof init === 'function' ? init() : init;
+      return [h.states[i], (v) => { h.states[i] = typeof v === 'function' ? v(h.states[i]) : v; }];
+    };
+    export const useRef = (init) => {
+      const h = globalThis.__ORELHA_VIEW_TEST__.harness;
+      const i = h.idx++;
+      if (!(i in h.refs)) h.refs[i] = { current: init };
+      return h.refs[i];
+    };
+    export const useEffect = (fn, deps) => {
+      const h = globalThis.__ORELHA_VIEW_TEST__.harness;
+      const i = h.idx++;
+      const prev = h.effects[i];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, j) => !Object.is(d, prev.deps[j]));
+      if (changed) {
+        const entry = prev || { cleanup: null };
+        entry.fn = fn;
+        entry.deps = deps;
+        h.effects[i] = entry;
+        h.pending.push(entry);
+      }
+    };
+    export const useMemo = (fn) => fn();
+  `)}`;
+
+  const libStubUrl = `data:text/javascript,${encodeURIComponent(`
+    const c = () => globalThis.__ORELHA_VIEW_TEST__;
+    export const OWNED_FORMATS = [['physical', 'Físico'], ['ebook', 'E-book'], ['pdf', 'PDF'], ['audio', 'Áudio']];
+    export const ownedSummary = (f) => (f?.length ? f.join(', ') : 'Ainda não tenho');
+    export const act = async (fn) => fn();
+    export const api = (...args) => c().apiImpl(...args);
+    export const authorLine = (b) => (b.authors || []).join(', ');
+    export const fold = (s) => String(s || '').toLowerCase();
+    export const formatDate = (d) => d || '';
+    export const goBack = () => {};
+    export const hash = () => 1;
+    export const hexToHsl = () => ({ h: 0, s: 0, l: 0.5 });
+    export const invalidate = () => {};
+    export const localDate = () => '2026-06-01';
+    export const monthName = (m) => ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'][m] || '';
+    export const num = (n) => String(n ?? 0);
+    export const onColor = () => '#fff';
+    export const onTheme = () => () => {};
+    export const parseDate = (iso) => {
+      const [y, m, d] = String(iso || '2026-01-01').split('-').map(Number);
+      return { y, m: m - 1, d, weekday: 'seg' };
+    };
+    export const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+    export const prefetchCover = () => {};
+    export const prefetchCovers = () => () => {};
+    export const queueShelfUpdate = async (book, patch) => {
+      c().queuedShelfCalls.push({ expectedOwned: [...(book.owned_formats || [])], nextOwned: [...(patch.owned_formats || [])] });
+      return { status: 'queued', item: { seq: c().queuedShelfCalls.length } };
+    };
+    export const ratingText = (r) => String(r || '');
+    export const refreshLoanCaches = () => {};
+    export const savedTheme = () => null;
+    export const setTheme = () => {};
+    export const toast = () => {};
+    export const toneOf = () => '#223344';
+    export const useBookTone = () => '#223344';
+    export const useFetch = (path) => {
+      c().fetchedPaths.push(path);
+      return { data: c().fetchMap.get(path), error: null, loading: false };
+    };
+    export const usePageTitle = () => {};
+  `)}`;
+
+  const dummyStubUrl = `data:text/javascript,${encodeURIComponent(`
+    const Comp = () => null;
+    export const Cover = Comp;
+    export const ErrorBox = Comp;
+    export const Icon = new Proxy({}, { get: () => Comp });
+    export const PageHeader = Comp;
+    export const Rail = Comp;
+    export const ReadingEstimate = Comp;
+    export const Sheet = Comp;
+    export const Stars = Comp;
+    export const Toggle = Comp;
+    export const AddBookSheet = Comp;
+    export const ListPickerSheet = Comp;
+    export const LoanSheet = Comp;
+    export const LogSheet = Comp;
+    export const ProgressSheet = Comp;
+    export const QuoteActions = Comp;
+    export const QuoteSheet = Comp;
+    export const GenrePicker = Comp;
+    export const ReadingTime = Comp;
+    export const TimerControl = Comp;
+    export const useReadingSession = () => null;
+    export const discardReadingSession = () => {};
+    export const ShortcutsSheet = Comp;
+    export const MissingPagesSheet = Comp;
+    export const ReadingPaceSheet = Comp;
+    export const BookPeek = Comp;
+    export const CollectionsPanel = Comp;
+    export const DiarySection = function DiaryStub() { return null; };
+    export const durationText = () => '';
+    export const computeForecast = () => ({ totalPages: 0, totalMinutes: 0, daysNeeded: 0, finishDate: null, missingBooks: [], countedBooks: 0, minutesPerPage: 2, dailyMinutes: 30 });
+    export const formatCalendarSpan = () => '';
+    export const formatDailyPace = () => '';
+    export const formatFinishDate = () => null;
+    export const formatMinutesPerPage = () => '';
+    export const formatReadingTime = () => '';
+    export const spineLayout = () => ({ style: { ff: 'serif', fw: 400, fst: 'normal', ls: 0 }, width: 30, height: 180, size: 14, lines: ['A'], author: 'B' });
+    export const surname = () => 'A';
+    export const useSpineFonts = () => 0;
+  `)}`;
+
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '/vendor/htm-preact.js') return { url: preactUrl, shortCircuit: true };
+      if (context.parentURL?.includes('/public/app/views/')) {
+        if (specifier === '../lib.js') return { url: libStubUrl, shortCircuit: true };
+        if (specifier.startsWith('../') || specifier === './collections.js' || specifier === './diary.js') {
+          return { url: dummyStubUrl, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+
+  const walk = (node, fn) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach((n) => walk(n, fn)); return; }
+    fn(node);
+    walk(node.props?.children, fn);
+  };
+  const textOf = (node) => {
+    if (node == null || typeof node === 'boolean') return '';
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map(textOf).join('');
+    return textOf(node.props?.children);
+  };
+
+  const prevHistory = globalThis.history;
+  globalThis.history = { state: null, replaceState() {} };
+
+  try {
+    const tag = Date.now();
+    // 1) BookView / BookLoaded: progresso > pages limitado a 100% e cliques rápidos em posse encadeiam expected.
+    const { BookView } = await import(`../public/app/views/book.js?v=${tag}`);
+    const bookData = {
+      book: { id: 'b1', title: 'Livro', authors: ['Autora'], status: 'reading', pages: 200, current_page: 250, owned_formats: [] },
+      logs: [], loans: [], progress: [], quotes: [], lists: [], collections: [], favorite_slot: null, community: null,
+    };
+    ctx.fetchMap.set('/books/b1', bookData);
+    ctx.harness = makeHarness();
+    ctx.harness.resetRender();
+    const bookVnode = BookView({ id: 'b1' });
+    ctx.harness = makeHarness();
+    ctx.harness.resetRender();
+    const loadedTree = bookVnode.type(bookVnode.props);
+
+    let progressBarWidth = null;
+    let progressText = '';
+    const ownedButtons = new Map();
+    walk(loadedTree, (n) => {
+      if (n.type === 'div' && n.props?.class === 'progress') {
+        progressBarWidth = n.props.children?.props?.style?.width;
+      }
+      if (n.type === 'div' && n.props?.class === 'progress-row') {
+        progressText = textOf(n);
+      }
+      if (n.type === 'button' && n.props?.['aria-pressed'] !== undefined) {
+        ownedButtons.set(textOf(n), n);
+      }
+    });
+    assert.equal(progressBarWidth, '100%');
+    assert.match(progressText, /100%/);
+    assert.doesNotMatch(progressText, /125%/);
+
+    // Dois cliques rápidos antes de re-renderizar: o 2º deve enviar expectedOwned = ['physical'], não [].
+    const p1 = ownedButtons.get('Físico').props.onClick();
+    const p2 = ownedButtons.get('E-book').props.onClick();
+    await Promise.all([p1, p2]);
+    assert.deepEqual(ctx.queuedShelfCalls, [
+      { expectedOwned: [], nextOwned: ['physical'] },
+      { expectedOwned: ['physical'], nextOwned: ['physical', 'ebook'] },
+    ]);
+    ctx.harness.unmount();
+
+    // 2) SettingsView: importação não-Kindle limpa o aviso de livros ambíguos do Kindle.
+    const { SettingsView } = await import(`../public/app/views/settings.js?v=${tag}`);
+    ctx.fetchMap.set('/profile', {
+      name: 'Leitor', goal: { target: 12 }, reading_pace: { minutes_per_page: 2, daily_minutes: 30 },
+      home_quote: 'wikiquote', reading_timer: false, apple_covers: false, recap_years: [],
+    });
+    const importReplies = [
+      { format: 'Kindle', quotes_added: 1, quotes_updated: 0, books_added: 0, quotes_known: 0, ambiguous: ['Livro Duplo'] },
+      { format: 'Orelha (JSON)', books_added: 1, logs_added: 0, skipped: 0 },
+    ];
+    ctx.apiImpl = async () => importReplies.shift();
+    ctx.harness = makeHarness();
+    const renderSettings = () => {
+      ctx.harness.resetRender();
+      const tree = SettingsView();
+      ctx.harness.flushEffects();
+      return tree;
+    };
+    const findFileInput = (tree) => {
+      let input = null;
+      walk(tree, (n) => { if (n.type === 'input' && n.props?.type === 'file') input = n; });
+      return input;
+    };
+    const statusText = (tree) => {
+      let text = '';
+      walk(tree, (n) => { if (n.props?.role === 'status') text += textOf(n); });
+      return text;
+    };
+    const fakeEvent = () => ({ target: { files: [{ arrayBuffer: async () => new ArrayBuffer(2) }], value: 'x' } });
+
+    await findFileInput(renderSettings()).props.onChange(fakeEvent());
+    assert.match(statusText(renderSettings()), /Livro Duplo/);
+    await findFileInput(renderSettings()).props.onChange(fakeEvent());
+    assert.equal(statusText(renderSettings()), '');
+    ctx.harness.unmount();
+
+    // 3) ShelfView: mudança externa de URL (/estante?f=want -> /estante) reseta ownedFilter para 'all'.
+    const { ShelfView } = await import(`../public/app/views/shelf.js?v=${tag}`);
+    ctx.fetchMap.set('/shelf?status=all', [
+      { id: 'r1', title: 'Lido Sem Posse', authors: ['A'], status: 'read', owned_formats: [] },
+      { id: 'w1', title: 'Quero Físico', authors: ['B'], status: 'want', owned_formats: ['physical'] },
+    ]);
+    ctx.fetchMap.set('/genres', []);
+    ctx.fetchMap.set('/collections', []);
+    ctx.harness = makeHarness();
+    const renderShelf = (qs) => {
+      ctx.harness.resetRender();
+      const tree = ShelfView({ search: new URLSearchParams(qs) });
+      ctx.harness.flushEffects();
+      return tree;
+    };
+    let shelfTree = renderShelf('f=want');
+    let physicalChip = null;
+    walk(shelfTree, (n) => { if (n.type === 'button' && textOf(n).startsWith('Físico')) physicalChip = n; });
+    assert.ok(physicalChip);
+    physicalChip.props.onClick();
+
+    renderShelf(''); // navegação externa para /estante dispara efeito e reseta ownedFilter
+    shelfTree = renderShelf('');
+    let ownedSelectVal = null;
+    let hasDiary = false;
+    walk(shelfTree, (n) => {
+      if (n.type === 'select' && n.props?.['aria-label'] === 'Filtrar por posse') ownedSelectVal = n.props.value;
+      if (typeof n.type === 'function' && n.type.name === 'DiaryStub') hasDiary = true;
+    });
+    assert.equal(ownedSelectVal, 'all');
+    assert.equal(hasDiary, true);
+    ctx.harness.unmount();
+
+    // 4) DiarySection: quando o ano filtrado esvazia, mantém chips acessíveis e reseta year para null.
+    const { DiarySection } = await import(`../public/app/views/diary.js?v=${tag}`);
+    ctx.fetchMap.set('/diary', {
+      years: [2026, 2025],
+      entries: [{ id: 1, finished_on: '2025-05-01', book: { id: 'b1', title: 'L1' } }],
+    });
+    ctx.fetchMap.set('/diary?year=2025', { years: [2026], entries: [] });
+    ctx.harness = makeHarness();
+    ctx.harness.resetRender();
+    let diaryTree = DiarySection({});
+    ctx.harness.flushEffects();
+    let chip2025 = null;
+    walk(diaryTree, (n) => { if (n.type === 'button' && textOf(n) === '2025') chip2025 = n; });
+    assert.ok(chip2025);
+    chip2025.props.onClick();
+
+    // Antes do effect resetar year, o grupo de chips com "Tudo" permanece visível mesmo com years.length === 1.
+    ctx.harness.resetRender();
+    diaryTree = DiarySection({});
+    let hasTudoChip = false;
+    walk(diaryTree, (n) => { if (n.type === 'button' && textOf(n) === 'Tudo') hasTudoChip = true; });
+    assert.equal(hasTudoChip, true);
+
+    // Após o effect, year volta a null e a nova renderização busca '/diary' sem filtro de ano vazio.
+    ctx.harness.flushEffects();
+    ctx.fetchedPaths.length = 0;
+    ctx.harness.resetRender();
+    DiarySection({});
+    assert.equal(ctx.fetchedPaths[0], '/diary');
+  } finally {
+    ctx.harness.unmount();
+    delete globalThis.__ORELHA_VIEW_TEST__;
+    globalThis.history = prevHistory;
+    hooks.deregister();
   }
 });

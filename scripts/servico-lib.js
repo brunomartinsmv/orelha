@@ -57,6 +57,26 @@ export function validateAllowedDevices(allowedDevices) {
   return { ok: true, count };
 }
 
+export function validateBackupEnv(env = process.env) {
+  const dir = env.ORELHA_BACKUP_DIR;
+  if (dir) {
+    if (/[\r\n]/.test(dir)) {
+      return { ok: false, error: 'ORELHA_BACKUP_DIR não pode conter quebras de linha.' };
+    }
+    if (!dir.startsWith('/')) {
+      return { ok: false, error: `ORELHA_BACKUP_DIR deve ser um caminho absoluto (começando com '/'): ${dir}` };
+    }
+  }
+  const rawManter = env.ORELHA_BACKUP_MANTER;
+  if (rawManter !== undefined && rawManter !== '') {
+    const manter = /^\d+$/.test(rawManter) ? Number(rawManter) : NaN;
+    if (!Number.isSafeInteger(manter) || manter < 1) {
+      return { ok: false, error: `ORELHA_BACKUP_MANTER inválido (${rawManter}): informe um número inteiro >= 1.` };
+    }
+  }
+  return { ok: true };
+}
+
 function normalizePort(value) {
   const s = String(value ?? '').trim();
   return /^\d+$/.test(s) ? s : '';
@@ -198,8 +218,14 @@ if (isDirectRun()) {
       process.exit(3);
     }
     if (result.ports.length > 0) console.log(result.ports.join('\n'));
+  } else if (cmd === 'validate-backup-env') {
+    const result = validateBackupEnv(process.env);
+    if (!result.ok) {
+      console.error(`✗ ${result.error}`);
+      process.exit(1);
+    }
   } else {
-    console.error('Uso: node scripts/servico-lib.js validate-devices <config.json> | published-port <porta-local> <porta-publica>');
+    console.error('Uso: node scripts/servico-lib.js validate-devices <config.json> | published-port <porta-local> <porta-publica> | validate-backup-env');
     process.exit(1);
   }
 }

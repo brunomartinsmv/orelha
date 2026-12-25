@@ -18,6 +18,17 @@ import {
   titlePrefixKey as titlePrefixShared,
 } from './text.js';
 
+function mergeOwnedFormats(bookId, formats) {
+  db.prepare('INSERT INTO shelf (book_id) VALUES (?) ON CONFLICT(book_id) DO NOTHING').run(bookId);
+  const curShelf = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
+  const existing = parseOwnedFormats(curShelf?.owned_formats);
+  const merged = OWNED_FORMATS.filter((f) => existing.includes(f) || formats.includes(f));
+  const next = JSON.stringify(merged);
+  if (next !== curShelf?.owned_formats) {
+    db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(next, bookId);
+  }
+}
+
 function detectDelimiter(input) {
   let commas = 0, semis = 0, quoted = false, atStart = true;
   for (let i = 0; i < input.length; i++) {
@@ -455,12 +466,7 @@ export function importCsv(text) {
         result.books_added++;
       }
       db.prepare('INSERT INTO shelf (book_id) VALUES (?) ON CONFLICT(book_id) DO NOTHING').run(bookId);
-      if (item.owned_formats?.length) {
-        const curShelf = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
-        const existingOwned = parseOwnedFormats(curShelf?.owned_formats);
-        const merged = OWNED_FORMATS.filter((f) => existingOwned.includes(f) || item.owned_formats.includes(f));
-        db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(merged), bookId);
-      }
+      if (item.owned_formats?.length) mergeOwnedFormats(bookId, item.owned_formats);
       const loanBorrower = item.loan_borrower ? item.loan_borrower.trim().slice(0, 120) : null;
       if (loanBorrower) {
         const existingActive = db.prepare('SELECT id FROM loans WHERE book_id = ? AND returned_on IS NULL LIMIT 1').get(bookId);
@@ -469,12 +475,7 @@ export function importCsv(text) {
               .get(bookId, loanBorrower, item.loan_lent_on)
           : null;
         if (!existingActive && !alreadyReturned) {
-          const curShelf = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
-          const existingOwned = parseOwnedFormats(curShelf?.owned_formats);
-          if (!existingOwned.includes('physical')) {
-            const nextOwned = OWNED_FORMATS.filter((f) => f === 'physical' || existingOwned.includes(f));
-            db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(nextOwned), bookId);
-          }
+          mergeOwnedFormats(bookId, ['physical']);
           const lentOn = item.loan_lent_on || new Date().toLocaleDateString('en-CA');
           const loanNotes = item.loan_notes ? item.loan_notes.trim().slice(0, 500) : null;
           db.prepare('INSERT INTO loans (book_id, borrower, lent_on, notes) VALUES (?, ?, ?, ?)')
@@ -1132,15 +1133,7 @@ export function importOrelhaJson(data) {
 
     // Backups antigos (sem a coluna `owned_formats` em `shelf`): aplica posse física aos livros importados na lista "Em casa".
     if (!backupHasOwnedFormats && emCasaImportedBookIds.size > 0) {
-      for (const bookId of emCasaImportedBookIds) {
-        db.prepare('INSERT INTO shelf (book_id) VALUES (?) ON CONFLICT(book_id) DO NOTHING').run(bookId);
-        const cur = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
-        const owned = parseOwnedFormats(cur?.owned_formats);
-        if (!owned.includes('physical')) {
-          const next = OWNED_FORMATS.filter((f) => f === 'physical' || owned.includes(f));
-          db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(next), bookId);
-        }
-      }
+      for (const bookId of emCasaImportedBookIds) mergeOwnedFormats(bookId, ['physical']);
     }
 
     for (const f of Array.isArray(data.favorites) ? data.favorites : []) {
@@ -1318,13 +1311,7 @@ export function importOrelhaJson(data) {
           result.skipped++;
           continue;
         }
-        db.prepare('INSERT INTO shelf (book_id) VALUES (?) ON CONFLICT(book_id) DO NOTHING').run(item.bookId);
-        const curShelf = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(item.bookId);
-        const curOwned = parseOwnedFormats(curShelf?.owned_formats);
-        if (!curOwned.includes('physical')) {
-          const nextOwned = OWNED_FORMATS.filter((f) => f === 'physical' || curOwned.includes(f));
-          db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(JSON.stringify(nextOwned), item.bookId);
-        }
+        mergeOwnedFormats(item.bookId, ['physical']);
       }
       db.prepare(`INSERT INTO loans (book_id, borrower, lent_on, returned_on, notes, demo, created_at)
         VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`)

@@ -20,12 +20,36 @@ export function importHomeCatalogue(catalogue) {
   }
   const result = transaction(() => {
     const existing = db.prepare('SELECT id, title, authors FROM books').all();
-    const existingByKey = new Map();
+    const existingByExact = new Map();
+    const existingByFirst = new Map();
+    const push = (map, key, row) => {
+      let list = map.get(key);
+      if (!list) { list = []; map.set(key, list); }
+      list.push(row);
+    };
     for (const b of existing) {
       let authors = [];
       try { authors = JSON.parse(b.authors || '[]'); } catch { authors = []; }
-      const key = `${norm(b.title)}|${norm(authors[0] || '')}`;
-      if (!existingByKey.has(key)) existingByKey.set(key, b);
+      push(existingByExact, `${norm(b.title)}|${authors.map(norm).join('|')}`, b);
+      push(existingByFirst, `${norm(b.title)}|${norm(authors[0] || '')}`, b);
+    }
+    const claimedIds = new Set();
+    const resolvedIds = new Array(catalogue.books.length).fill(null);
+    for (const [i, item] of catalogue.books.entries()) {
+      const exactKey = `${norm(item.title)}|${item.authors.map(norm).join('|')}`;
+      const hit = (existingByExact.get(exactKey) || []).find((b) => !claimedIds.has(b.id));
+      if (hit) {
+        resolvedIds[i] = hit.id;
+        claimedIds.add(hit.id);
+      }
+    }
+    for (const [i, item] of catalogue.books.entries()) {
+      if (resolvedIds[i]) continue;
+      const firstKey = `${norm(item.title)}|${norm(item.authors[0])}`;
+      const hit = (existingByFirst.get(firstKey) || []).find((b) => !claimedIds.has(b.id));
+      const id = hit?.id || `c_${createHash('sha256').update(`${norm(item.title)}|${item.authors.map(norm).join('|')}`).digest('hex').slice(0, 16)}`;
+      resolvedIds[i] = id;
+      claimedIds.add(id);
     }
     const createList = (title, description) => {
       const found = db.prepare('SELECT id FROM lists WHERE title = ? AND description = ? AND demo = 0').get(title, description);
@@ -35,12 +59,19 @@ export function importHomeCatalogue(catalogue) {
     const filed = createList('Fichados', 'Livros marcados como fichados na planilha.');
     const imported = [];
     for (const [position, item] of catalogue.books.entries()) {
-      const found = existingByKey.get(`${norm(item.title)}|${norm(item.authors[0])}`);
-      const id = found?.id || `c_${createHash('sha256').update(`${norm(item.title)}|${item.authors.map(norm).join('|')}`).digest('hex').slice(0, 16)}`;
+      const id = resolvedIds[position];
+      const bookRow = db.prepare('SELECT user_edited FROM books WHERE id = ?').get(id);
       const shelf = db.prepare('SELECT * FROM shelf WHERE book_id = ?').get(id);
       const hasPersonalLog = !!db.prepare('SELECT 1 FROM logs WHERE book_id = ? AND demo = 0 LIMIT 1').get(id);
       const hasPersonalLoan = !!db.prepare('SELECT 1 FROM loans WHERE book_id = ? AND demo = 0 LIMIT 1').get(id);
-      const personal = (shelf && !shelf.demo) || hasPersonalLog || hasPersonalLoan;
+      const hasPersonalRecord = hasPersonalLog || hasPersonalLoan
+        || !!db.prepare('SELECT 1 FROM quotes WHERE book_id = ? AND demo = 0 LIMIT 1').get(id)
+        || !!db.prepare('SELECT 1 FROM favorites WHERE book_id = ? AND demo = 0 LIMIT 1').get(id)
+        || !!db.prepare('SELECT 1 FROM progress WHERE book_id = ? AND demo = 0 LIMIT 1').get(id)
+        || !!db.prepare('SELECT 1 FROM drops WHERE book_id = ? AND demo = 0 LIMIT 1').get(id)
+        || !!db.prepare('SELECT 1 FROM list_items li JOIN lists l ON l.id = li.list_id WHERE li.book_id = ? AND l.demo = 0 LIMIT 1').get(id)
+        || !!db.prepare('SELECT 1 FROM collection_items ci JOIN collections c ON c.id = ci.collection_id WHERE ci.book_id = ? AND c.demo = 0 LIMIT 1').get(id);
+      const personal = !!(bookRow?.user_edited || (shelf && !shelf.demo) || hasPersonalRecord);
       if (personal) {
         db.prepare(`INSERT INTO books (id, title, title_is_pt, authors, subjects, source, user_edited)
           VALUES (?, ?, 1, ?, ?, 'catalogue', 1)

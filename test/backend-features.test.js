@@ -14,7 +14,7 @@ const { upsertFromOl, getBookRow, presentBook } = await import('../server/librar
 const seriesApi = await import('../server/series.js');
 const rec = await import('../server/recommend.js');
 const { extractQuotes, dailyQuote } = await import('../server/quotations.js');
-const { isbn10To13, isbnCanonicalKey, safeOlWorkKey } = await import('../server/text.js');
+const { authorsMatch, isbn10To13, isbnCanonicalKey, safeOlWorkKey } = await import('../server/text.js');
 
 after(() => {
   db.close();
@@ -226,11 +226,11 @@ test('enrichImported valida título/autor, aproveita BrasilAPI e protege ol_key 
 });
 
 test('series.js: authorsMatch trata nomes invertidos e sufixos, e reaproveita cache /works/:id.json', async () => {
-  assert.equal(seriesApi.authorsMatch(['Márquez, Gabriel García'], ['Gabriel García Márquez']), true);
-  assert.equal(seriesApi.authorsMatch(['Itamar Vieira Júnior'], ['Itamar Vieira Junior']), true);
-  assert.equal(seriesApi.authorsMatch(['José Carlos Júnior'], ['Itamar Vieira Junior']), false);
-  assert.equal(seriesApi.authorsMatch(['Martin Luther King, Jr.'], ['Stephen King']), false);
-  assert.equal(seriesApi.authorsMatch(['Tolkien, J.R.R.'], ['John Ronald Reuel Tolkien']), true);
+  assert.equal(authorsMatch(['Márquez, Gabriel García'], ['Gabriel García Márquez']), true);
+  assert.equal(authorsMatch(['Itamar Vieira Júnior'], ['Itamar Vieira Junior']), true);
+  assert.equal(authorsMatch(['José Carlos Júnior'], ['Itamar Vieira Junior']), false);
+  assert.equal(authorsMatch(['Martin Luther King, Jr.'], ['Stephen King']), false);
+  assert.equal(authorsMatch(['Tolkien, J.R.R.'], ['John Ronald Reuel Tolkien']), true);
 
   resetDb();
   // Pré-popula api_cache na chave compartilhada com openlibrary.js (sem prefixo series:).
@@ -349,12 +349,10 @@ test('quotations.js trata continue sem cache negativo, protege "|", limpa <br>/<
   const now = Date.UTC(2026, 11, 1);
   const bookA = { id: 'qa', title: 'Obra A', authors: ['Autor A'], status: 'reading' };
   const bookPipe = { id: 'qp', title: 'Obra | Com Pipe', authors: ['Autor B'], status: 'reading' };
-  const seenTitles = [];
   await dailyQuote([bookA, bookPipe], {
     now,
     fetchImpl: async (url) => {
       const titlesParam = url.searchParams.get('titles');
-      seenTitles.push(titlesParam);
       assert.ok(!titlesParam.includes('Com Pipe'), 'título com "|" não pode ir para o lote');
       return new Response(JSON.stringify({
         continue: { rvcontinue: '123|456' },

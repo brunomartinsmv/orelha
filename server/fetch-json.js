@@ -6,7 +6,7 @@ const RETRY_STATUSES = new Set([429, 503]);
 const RETRY_DELAYS_MS = [250, 600];
 const inFlight = new Map();
 
-const sleep = (ms) => new Promise((resolve) => {
+export const sleep = (ms) => new Promise((resolve) => {
   const timer = setTimeout(resolve, ms);
   timer.unref?.();
 });
@@ -20,18 +20,31 @@ function retryDelayMs(res, attempt) {
   return RETRY_DELAYS_MS[attempt] ?? 600;
 }
 
-export async function fetchJson(url, ttlMs, { timeoutMs = 12_000, retries = RETRY_DELAYS_MS.length, beforeFetch } = {}) {
-  const cached = db.prepare('SELECT value, expires_at FROM api_cache WHERE key = ?').get(url);
-  if (cached && cached.expires_at > Date.now()) return JSON.parse(cached.value);
-  if (inFlight.has(url)) return inFlight.get(url);
+export async function fetchJson(url, ttlMs, {
+  timeoutMs = 12_000,
+  retries = RETRY_DELAYS_MS.length,
+  beforeFetch,
+  cacheKey = url,
+  forceRefresh = false,
+  headers = {},
+  fetchImpl = globalThis.fetch,
+  returnNullOnError = false,
+} = {}) {
+  const cached = db.prepare('SELECT value, expires_at FROM api_cache WHERE key = ?').get(cacheKey);
+  if (!forceRefresh && cached && cached.expires_at > Date.now()) return JSON.parse(cached.value);
+  const canCoalesce = fetchImpl === globalThis.fetch && !forceRefresh;
+  if (canCoalesce && inFlight.has(cacheKey)) {
+    const existing = inFlight.get(cacheKey);
+    return returnNullOnError ? existing.catch(() => null) : existing;
+  }
 
   const task = (async () => {
     try {
       await beforeFetch?.(); // só quando a resposta não está no cache
       let res;
       for (let attempt = 0; ; attempt++) {
-        res = await globalThis.fetch(url, {
-          headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+        res = await fetchImpl(url, {
+          headers: { 'User-Agent': USER_AGENT, Accept: 'application/json', ...headers },
           signal: AbortSignal.timeout(timeoutMs),
         });
         if (RETRY_STATUSES.has(res.status) && attempt < retries) {
@@ -45,17 +58,17 @@ export async function fetchJson(url, ttlMs, { timeoutMs = 12_000, retries = RETR
       const data = await res.json();
       db.prepare(`INSERT INTO api_cache (key, value, expires_at) VALUES (?, ?, ?)
                   ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`)
-        .run(url, JSON.stringify(data), Date.now() + ttlMs);
+        .run(cacheKey, JSON.stringify(data), Date.now() + ttlMs);
       return data;
     } catch (err) {
-      if (cached) return JSON.parse(cached.value); // antes velho do que nada
+      if (!forceRefresh && cached) return JSON.parse(cached.value); // antes velho do que nada
       err.upstream = true;
       throw err;
     } finally {
-      inFlight.delete(url);
+      if (canCoalesce) inFlight.delete(cacheKey);
     }
   })();
 
-  inFlight.set(url, task);
-  return task;
+  if (canCoalesce) inFlight.set(cacheKey, task);
+  return returnNullOnError ? task.catch(() => null) : task;
 }

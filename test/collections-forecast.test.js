@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createApiCaller } from './api-caller.js';
 import { freePort } from './free-port.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'orelha-col-'));
@@ -15,16 +16,18 @@ const { createApp } = await import('../server/app.js');
 const lib = await import('../server/library.js');
 const { importData } = await import('../server/importers.js');
 const seriesApi = await import('../server/series.js');
+const { foldText } = await import('../server/text.js');
 const forecast = await import('../public/app/forecast.js');
 const syncMod = await import('../public/app/sync.js');
 
-let server, base;
+let server, base, call;
 
 before(async () => {
   const port = await freePort();
   server = createApp({ port, publicPort: 8443, tailnetHost: 'test.ts.net', allowedDevices: { mac: ['100.64.0.10'] } });
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${port}`;
+  call = createApiCaller(`${base}/api`);
 });
 
 after(() => new Promise((resolve) => {
@@ -34,18 +37,6 @@ after(() => new Promise((resolve) => {
     resolve();
   });
 }));
-
-async function call(method, path, body) {
-  const res = await fetch(`${base}/api${path}`, {
-    method,
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-    body: body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
-  });
-  const text = await res.text();
-  let json = null;
-  try { json = JSON.parse(text); } catch { /* não JSON */ }
-  return { status: res.status, json, text };
-}
 
 async function newBook(title, extra = {}) {
   const { status, json } = await call('POST', '/books', { title, authors: 'Autora Teste', ...extra });
@@ -456,7 +447,6 @@ test('inputs de ritmo em sheets.js e settings.js aceitam o padrão 2 min/pág. e
 test('refreshCollection falha com 502 offline (sem usar cache antigo) e não traz volumes dispensados nem duplica provisórios', async () => {
   let failNetwork = false;
   let olAvailable = false;
-  let includeVol3 = true;
 
   const mockFetch = async (url) => {
     if (failNetwork) throw new Error('offline');
@@ -485,9 +475,7 @@ test('refreshCollection falha com 502 offline (sem usar cache antigo) e não tra
           pubYear: { value: '2021' },
           authorLabel: { value: 'Autor Refresh' },
         },
-      ];
-      if (includeVol3) {
-        bindings.push({
+        {
           series: { value: 'http://www.wikidata.org/entity/Q777001' },
           seriesLabel: { value: 'Série Refresh' },
           item: { value: 'http://www.wikidata.org/entity/Q703' },
@@ -497,8 +485,8 @@ test('refreshCollection falha com 502 offline (sem usar cache antigo) e não tra
           ol: { value: 'OL700003W' },
           pubYear: { value: '2022' },
           authorLabel: { value: 'Autor Refresh' },
-        });
-      }
+        },
+      ];
       return new Response(JSON.stringify({ results: { bindings } }), { status: 200 });
     }
     return new Response('{}', { status: 404 });
@@ -582,8 +570,8 @@ test('série reaproveita livro local sem ol_key, exige autor compatível, preser
   await call('POST', `/books/${localRead.id}/logs`, { rating: 10, finished_on: '2025-01-10' });
   await call('PUT', `/books/${localRead.id}/shelf`, { owned_formats: ['physical'] });
 
-  // Título não latino não pode virar string vazia no foldTitle
-  assert.ok(seriesApi.foldTitle('進撃の巨人').length > 0);
+  // Título não latino não pode virar string vazia no foldText
+  assert.ok(foldText('進撃の巨人').length > 0);
 
   const raw = {
     title: 'Saga Local',
@@ -626,8 +614,9 @@ test('série reaproveita livro local sem ol_key, exige autor compatível, preser
   assert.equal(lib.searchLocal('Homônimo').length, 0);
   const manualOnly = await newBook('Livro Só Cadastrado Busca', { authors: 'Autora Manual' });
   assert.ok(lib.searchLocal('Livro Só Cadastrado Busca').some((b) => b.id === manualOnly.id));
-  await call('PUT', '/favorites/1', { book_id: manualOnly.id });
-  assert.ok(lib.searchLocal('Livro Só Cadastrado Busca').some((b) => b.id === manualOnly.id));
+  assert.equal(lib.searchLocal('進撃の巨人').length, 0);
+  await call('PUT', '/favorites/1', { book_id: resolved.books[2].id });
+  assert.ok(lib.searchLocal('進撃の巨人').some((b) => b.id === resolved.books[2].id));
   await call('POST', `/books/${resolved.books[1].id}/quotes`, { text: 'Trecho de teste em provisório' });
   assert.ok(lib.searchLocal('Homônimo').some((b) => b.id === resolved.books[1].id));
 });
@@ -1079,13 +1068,6 @@ test('repetir salvamento após falha na coleção não gera conflito 409 nem tra
   assert.equal(offEngine.getState().blockedItem, null);
   assert.equal(offEngine.getState().pendingCount, 0);
   assert.equal(lib.presentBook(lib.getBookRow(bOffline.id)).status, 'reading');
-
-  // Garante que sheets.js e search.js propagam current_page nos caminhos de salvamento
-  const sheetsSrc = readFileSync(join(import.meta.dirname, '..', 'public', 'app', 'sheets.js'), 'utf8');
-  const searchSrc = readFileSync(join(import.meta.dirname, '..', 'public', 'app', 'views', 'search.js'), 'utf8');
-  assert.match(sheetsSrc, /current_page:\s*bookRef\.current\.current_page \?\? null/);
-  assert.match(sheetsSrc, /current_page:\s*\(targetStatus === 'reading' \|\| targetStatus === 'dropped'\)/);
-  assert.match(searchSrc, /current_page:\s*refreshed\.current_page \?\? null/);
 });
 
 test('chaves OL redirecionadas offline preservam livro lido, provisório substituído não duplica na coleção e títulos repetidos na OL não dão 500', async () => {

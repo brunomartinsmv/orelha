@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createApiCaller } from './api-caller.js';
 import { freePort } from './free-port.js';
 
 const dataDir = mkdtempSync(join(tmpdir(), 'orelha-quotes-'));
@@ -17,13 +18,14 @@ const {
   affectedPathsForOp, applyPendingToPath, classifyHttpResponse, createMemoryStore, createSyncEngine, patchDataWithConfirmed,
 } = await import('../public/app/sync.js');
 
-let server, base;
+let server, base, call;
 
 before(async () => {
   const port = await freePort();
   server = createApp({ port, publicPort: 8443, tailnetHost: '', allowedDevices: {} });
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${port}/api`;
+  call = createApiCaller(base);
 });
 
 after(() => {
@@ -31,15 +33,6 @@ after(() => {
   db.close();
   rmSync(dataDir, { recursive: true, force: true });
 });
-
-async function call(method, path, body) {
-  const res = await fetch(`${base}${path}`, {
-    method,
-    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  return { status: res.status, json: await res.json() };
-}
 
 async function bookWithQuote(title, text = 'Trecho original.', page = 10) {
   const book = (await call('POST', '/books', { title, authors: 'Autora' })).json;

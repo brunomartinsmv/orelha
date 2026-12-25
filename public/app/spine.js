@@ -95,7 +95,6 @@ function computeSplits(words, style) {
 function fit(splits, style, width, height, reserve) {
   const thick = width - 8;
   const room = height - PAD - reserve;
-  if (!splits.length) return { lines: [''], longest: 1, size: MIN_SIZE };
   let best = null;
   for (const split of splits) {
     const { n, lines, longest } = split;
@@ -177,10 +176,10 @@ export function useSpineFonts(books) {
       loadedAny = true;
     }));
     Promise.allSettled(loads).then(() => {
-      if (alive && loadedAny) {
+      if (loadedAny) {
         cache.clear();
         layoutCache.clear();
-        setVersion((v) => v + 1);
+        if (alive) setVersion((v) => v + 1);
       }
     });
     return () => { alive = false; };

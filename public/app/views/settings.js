@@ -112,6 +112,7 @@ export function SettingsView() {
       ];
       const suffix = result.books_added > 0 && !result.format.includes('JSON') ? ' As capas chegam aos poucos.' : '';
       toast(`${result.format}: ${parts.join(', ')}.${suffix}`);
+      setAmbiguous([]);
     }
   };
 

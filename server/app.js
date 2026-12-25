@@ -150,11 +150,12 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
     return lib.exportAll();
   });
   route('GET', '/api/export.csv', ({ res }) => {
+    const csv = lib.exportCsv();
     res.writeHead(200, {
       'Content-Type': 'text/csv; charset=utf-8',
       'Content-Disposition': `attachment; filename="orelha-${new Date().toISOString().slice(0, 10)}.csv"`,
     });
-    res.end(`﻿${lib.exportCsv()}`);
+    res.end(`\uFEFF${csv}`);
     return undefined;
   });
 

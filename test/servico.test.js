@@ -5,11 +5,12 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { freePort } from './free-port.js';
-import { isValidAllowedIp, normalizeIp, selectPublishedPort, validateAllowedDevices } from '../scripts/servico-lib.js';
+import { isValidAllowedIp, normalizeIp, selectPublishedPort, validateAllowedDevices, validateBackupEnv } from '../scripts/servico-lib.js';
 
 const ROOT = join(import.meta.dirname, '..');
 const LINUX_SCRIPT = join(ROOT, 'scripts', 'servico-linux.sh');
 const MAC_SCRIPT = join(ROOT, 'scripts', 'servico.sh');
+const COMMON_SCRIPT = join(ROOT, 'scripts', 'servico-common.sh');
 const LIB_SCRIPT = join(ROOT, 'scripts', 'servico-lib.js');
 
 const dataDir = mkdtempSync(join(tmpdir(), 'orelha-servico-app-'));
@@ -48,6 +49,7 @@ function createSandboxProject({ config, mocks = {}, macScript = false }) {
   writeFileSync(join(proj, 'package.json'), JSON.stringify({ name: 'orelha', version: '1.4.0', type: 'module' }));
   writeFileSync(join(proj, 'config.json'), JSON.stringify(config, null, 2));
   copyFileSync(LIB_SCRIPT, join(proj, 'scripts', 'servico-lib.js'));
+  copyFileSync(COMMON_SCRIPT, join(proj, 'scripts', 'servico-common.sh'));
   copyFileSync(LINUX_SCRIPT, join(proj, 'scripts', 'servico-linux.sh'));
   chmodSync(join(proj, 'scripts', 'servico-linux.sh'), 0o755);
 
@@ -688,7 +690,26 @@ test('escrever_plists() mantém plist idêntico sem variáveis e inclui ORELHA_B
   }
 });
 
-test('sintaxe de scripts/servico-linux.sh e scripts/servico.sh passa em bash -n', () => {
+test('validateBackupEnv valida ORELHA_BACKUP_DIR e ORELHA_BACKUP_MANTER', () => {
+  assert.deepEqual(validateBackupEnv({}), { ok: true });
+  assert.deepEqual(validateBackupEnv({ ORELHA_BACKUP_DIR: '/var/backups/orelha', ORELHA_BACKUP_MANTER: '30' }), { ok: true });
+  for (const bad of [
+    { ORELHA_BACKUP_DIR: 'relativo/dir' },
+    { ORELHA_BACKUP_DIR: '/ok\nExecStart=/bin/sh' },
+    { ORELHA_BACKUP_DIR: '/ok\rExecStart=/bin/sh' },
+    { ORELHA_BACKUP_MANTER: '0' },
+    { ORELHA_BACKUP_MANTER: '00' },
+    { ORELHA_BACKUP_MANTER: '-1' },
+    { ORELHA_BACKUP_MANTER: '1.5' },
+    { ORELHA_BACKUP_MANTER: 'abc' },
+    { ORELHA_BACKUP_MANTER: '999999999999999999999' },
+  ]) {
+    assert.equal(validateBackupEnv(bad).ok, false, `deveria rejeitar ${JSON.stringify(bad)}`);
+  }
+});
+
+test('sintaxe de scripts/servico-common.sh, scripts/servico-linux.sh e scripts/servico.sh passa em bash -n', () => {
+  execFileSync('bash', ['-n', COMMON_SCRIPT]);
   execFileSync('bash', ['-n', LINUX_SCRIPT]);
   execFileSync('bash', ['-n', MAC_SCRIPT]);
 });

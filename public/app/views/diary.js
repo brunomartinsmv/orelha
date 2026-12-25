@@ -89,6 +89,10 @@ export function DiarySection({ onOpen, focus }) {
     setDiary(next);
   };
 
+  useEffect(() => {
+    if (data && year !== null && !data.years?.includes(year)) setYear(null);
+  }, [data, year]);
+
   // Quem chega por /diario cai direto aqui.
   useEffect(() => {
     if (!focus || !ready || focused.current) return;
@@ -123,9 +127,9 @@ export function DiarySection({ onOpen, focus }) {
       <button class=${`chip ${calendar ? 'on' : ''}`} aria-pressed=${calendar} onClick=${() => updateDiary({ calendar: true, month })}>Calendário</button>
     </div>
     ${calendar ? html`<${DiaryCalendar} month=${month} setMonth=${(next) => updateDiary({ calendar: true, month: next })} open=${open} />` : html`
-      ${data?.years?.length > 1 && html`<div class="chips" role="group" aria-label="Ano">
+      ${(data?.years?.length > 1 || year !== null) && html`<div class="chips" role="group" aria-label="Ano">
         <button class=${`chip ${!year ? 'on' : ''}`} aria-pressed=${!year} onClick=${() => setYear(null)}>Tudo</button>
-        ${data.years.map((y) => html`<button key=${y} class=${`chip ${year === y ? 'on' : ''}`} aria-pressed=${year === y} onClick=${() => setYear(y)}>${y}</button>`)}
+        ${(data?.years || []).map((y) => html`<button key=${y} class=${`chip ${year === y ? 'on' : ''}`} aria-pressed=${year === y} onClick=${() => setYear(y)}>${y}</button>`)}
       </div>`}
 
       ${error && !data && html`<${ErrorBox} error=${error} onRetry=${invalidate} />`}

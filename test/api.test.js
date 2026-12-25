@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createApiCaller } from './api-caller.js';
 import { freePort } from './free-port.js';
 
 const dataDir = mkdtempSync(join(tmpdir(), 'orelha-test-'));
@@ -20,7 +21,7 @@ const IPHONE_V6 = 'fd7a:115c:a1e0::10';
 const OTHER_DEVICE = '100.64.0.99';
 const HOST = 'mac.example.ts.net';
 
-let server, base, port;
+let server, base, port, call;
 
 before(async () => {
   // A porta precisa ser conhecida antes, porque entra na lista de hosts permitidos.
@@ -33,6 +34,7 @@ before(async () => {
   });
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${port}`;
+  call = createApiCaller(`${base}/api`);
 });
 
 after(() => {
@@ -40,18 +42,6 @@ after(() => {
   db.close();
   rmSync(dataDir, { recursive: true, force: true });
 });
-
-async function call(method, path, body, headers = {}) {
-  const res = await fetch(`${base}/api${path}`, {
-    method,
-    headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
-    body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
-  });
-  const text = await res.text();
-  let json = null;
-  try { json = JSON.parse(text); } catch { /* HTML */ }
-  return { status: res.status, json, text };
-}
 
 const newBook = async (title = 'Livro', extra = {}) =>
   (await call('POST', '/books', { title, authors: 'Fulana de Tal', pages: 300, ...extra })).json;
@@ -796,16 +786,7 @@ test('reimporta o próprio CSV do Orelha e restaura backup JSON completo de form
   const exportedCsv = (await call('GET', '/export.csv')).text;
 
   // Limpa as tabelas para simular restauração num banco zerado.
-  db.exec(`
-    DELETE FROM favorites;
-    DELETE FROM list_items;
-    DELETE FROM lists;
-    DELETE FROM quotes;
-    DELETE FROM progress;
-    DELETE FROM logs;
-    DELETE FROM shelf;
-    DELETE FROM books;
-  `);
+  db.exec('DELETE FROM lists; DELETE FROM books;');
 
   const restored = (await call('POST', '/import', JSON.stringify(exportedJson))).json;
   assert.equal(restored.format, 'Orelha (JSON)');
@@ -910,10 +891,7 @@ test('CSV malformado rejeita aspas abertas; datas BR e reimportação de leitura
 });
 
 test('restauração JSON preserva identidades distintas, favoritos sem estante, cronologia, demo e user_edited', async () => {
-  db.exec(`
-    DELETE FROM favorites; DELETE FROM list_items; DELETE FROM lists;
-    DELETE FROM quotes; DELETE FROM progress; DELETE FROM logs; DELETE FROM shelf; DELETE FROM books;
-  `);
+  db.exec('DELETE FROM lists; DELETE FROM books;');
 
   // Dois volumes com mesmo prefixo antes de ":", dois logs idênticos sem data, duas listas homônimas,
   // livro favoritado sem estante, cronologia de notas sem finished_on, e um livro demo.
@@ -949,10 +927,7 @@ test('restauração JSON preserva identidades distintas, favoritos sem estante, 
   assert.ok(backup.books.some((b) => b.id === favOnly.id), 'livro só em favorites entra no export');
 
   // Limpa banco e coloca apenas o cache não-editado da OL para OL777777W.
-  db.exec(`
-    DELETE FROM favorites; DELETE FROM list_items; DELETE FROM lists;
-    DELETE FROM quotes; DELETE FROM progress; DELETE FROM logs; DELETE FROM shelf; DELETE FROM books;
-  `);
+  db.exec('DELETE FROM lists; DELETE FROM books;');
   upsertFromOl({
     ol_key: 'OL777777W', title: 'Original OL', title_is_pt: 0, original_title: null, subtitle: null,
     authors: ['Autor'], year: 2000, pages: 150, isbn: null, cover_id: 99, subjects: ['Fantasy'],
@@ -1015,16 +990,15 @@ test('restauração JSON preserva identidades distintas, favoritos sem estante, 
   } finally {
     process.env.ORELHA_NO_ENRICH = '1';
   }
-  const enrichedRow = db.prepare('SELECT subjects, cover_id FROM books WHERE id = ?').get(imp.id);
+  const enrichedRow = db.prepare('SELECT ol_key, subjects, cover_id, details_at FROM books WHERE id = ?').get(imp.id);
+  assert.equal(enrichedRow.ol_key, null);
   assert.deepEqual(JSON.parse(enrichedRow.subjects), ['Terror']);
   assert.equal(enrichedRow.cover_id, 55);
+  assert.ok(enrichedRow.details_at);
 });
 
 test('reserva IDs do backup no fallback por ISBN, preserva títulos não latinos, edições pós-CSV, releitura e 13+ autores', async () => {
-  db.exec(`
-    DELETE FROM favorites; DELETE FROM list_items; DELETE FROM lists;
-    DELETE FROM quotes; DELETE FROM progress; DELETE FROM logs; DELETE FROM shelf; DELETE FROM books;
-  `);
+  db.exec('DELETE FROM lists; DELETE FROM books;');
 
   // 1) Dois livros no backup com o mesmo ISBN, sendo que só o segundo (B) existe no destino.
   const bookA = await newBook('Edição A', { authors: 'Autora A', isbn: '9788500000601' });
@@ -1195,10 +1169,7 @@ Mesmo Título,Autora X,9788500000702,2025/05/10,read,5,Resenha Ed2
 });
 
 test('números agregam gêneros, formatos, páginas, releituras, favoritos do período e abandonos por ano e Sempre', async () => {
-  db.exec(`
-    DELETE FROM favorites; DELETE FROM list_items; DELETE FROM lists;
-    DELETE FROM quotes; DELETE FROM progress; DELETE FROM drops; DELETE FROM logs; DELETE FROM shelf; DELETE FROM books;
-  `);
+  db.exec('DELETE FROM lists; DELETE FROM books;');
 
   // Livro com múltiplos gêneros (Literatura brasileira + Realismo mágico), relido em outro ano com outra nota.
   const multi = await newBook('Sertão Mágico', {
@@ -1890,6 +1861,12 @@ test('empréstimos: livro só no acervo, exportação/restauração JSON e CSV s
   assert.deepEqual(kept.book.owned_formats, ['physical']);
 });
 
+const LEGACY_BOOKS_DDL = `CREATE TABLE books (id TEXT PRIMARY KEY, ol_key TEXT UNIQUE, title TEXT NOT NULL, title_is_pt INTEGER NOT NULL DEFAULT 0,
+  original_title TEXT, subtitle TEXT, authors TEXT NOT NULL DEFAULT '[]', year INTEGER, pages INTEGER, isbn TEXT, cover_id INTEGER,
+  cover_isbn TEXT, cover_file TEXT, color TEXT, description TEXT, subjects TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL DEFAULT 'openlibrary', user_edited INTEGER NOT NULL DEFAULT 0, details_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));`;
+
 test('migração automática cria tabela loans em banco existente sem perder dados', async () => {
   const { execFileSync } = await import('node:child_process');
   const { DatabaseSync } = await import('node:sqlite');
@@ -1897,28 +1874,7 @@ test('migração automática cria tabela loans em banco existente sem perder dad
   try {
     const legacyDb = new DatabaseSync(join(legacyDir, 'orelha.sqlite'));
     legacyDb.exec(`
-      CREATE TABLE books (
-        id TEXT PRIMARY KEY,
-        ol_key TEXT UNIQUE,
-        title TEXT NOT NULL,
-        title_is_pt INTEGER NOT NULL DEFAULT 0,
-        original_title TEXT,
-        subtitle TEXT,
-        authors TEXT NOT NULL DEFAULT '[]',
-        year INTEGER,
-        pages INTEGER,
-        isbn TEXT,
-        cover_id INTEGER,
-        cover_isbn TEXT,
-        cover_file TEXT,
-        color TEXT,
-        description TEXT,
-        subjects TEXT NOT NULL DEFAULT '[]',
-        source TEXT NOT NULL DEFAULT 'openlibrary',
-        user_edited INTEGER NOT NULL DEFAULT 0,
-        details_at TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      );
+      ${LEGACY_BOOKS_DDL}
       CREATE TABLE shelf (
         book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
         status TEXT CHECK (status IN ('want','reading','read','dropped')),
@@ -1999,11 +1955,7 @@ test('migração v3 adiciona progress.created_at em banco da 1.4.0 e banco antig
   try {
     const db140 = new DatabaseSync(join(dir140, 'orelha.sqlite'));
     db140.exec(`
-      CREATE TABLE books (id TEXT PRIMARY KEY, ol_key TEXT UNIQUE, title TEXT NOT NULL, title_is_pt INTEGER NOT NULL DEFAULT 0,
-        original_title TEXT, subtitle TEXT, authors TEXT NOT NULL DEFAULT '[]', year INTEGER, pages INTEGER, isbn TEXT, cover_id INTEGER,
-        cover_isbn TEXT, cover_file TEXT, color TEXT, description TEXT, subjects TEXT NOT NULL DEFAULT '[]',
-        source TEXT NOT NULL DEFAULT 'openlibrary', user_edited INTEGER NOT NULL DEFAULT 0, details_at TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')));
+      ${LEGACY_BOOKS_DDL}
       CREATE TABLE shelf (book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE, status TEXT, liked INTEGER NOT NULL DEFAULT 0,
         current_page INTEGER, started_on TEXT, owned_formats TEXT NOT NULL DEFAULT '[]', demo INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL DEFAULT (datetime('now')));
@@ -2042,11 +1994,7 @@ test('migração v3 adiciona progress.created_at em banco da 1.4.0 e banco antig
   try {
     const dbOld = new DatabaseSync(join(dirOld, 'orelha.sqlite'));
     dbOld.exec(`
-      CREATE TABLE books (id TEXT PRIMARY KEY, ol_key TEXT UNIQUE, title TEXT NOT NULL, title_is_pt INTEGER NOT NULL DEFAULT 0,
-        original_title TEXT, subtitle TEXT, authors TEXT NOT NULL DEFAULT '[]', year INTEGER, pages INTEGER, isbn TEXT, cover_id INTEGER,
-        cover_isbn TEXT, cover_file TEXT, color TEXT, description TEXT, subjects TEXT NOT NULL DEFAULT '[]',
-        source TEXT NOT NULL DEFAULT 'openlibrary', user_edited INTEGER NOT NULL DEFAULT 0, details_at TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')));
+      ${LEGACY_BOOKS_DDL}
       CREATE TABLE shelf (book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE, status TEXT, liked INTEGER NOT NULL DEFAULT 0,
         current_page INTEGER, started_on TEXT, demo INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
       CREATE TABLE progress (id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
@@ -2071,11 +2019,7 @@ test('migração v3 adiciona progress.created_at em banco da 1.4.0 e banco antig
   try {
     const dbRace = new DatabaseSync(join(dirRace, 'orelha.sqlite'));
     dbRace.exec(`
-      CREATE TABLE books (id TEXT PRIMARY KEY, ol_key TEXT UNIQUE, title TEXT NOT NULL, title_is_pt INTEGER NOT NULL DEFAULT 0,
-        original_title TEXT, subtitle TEXT, authors TEXT NOT NULL DEFAULT '[]', year INTEGER, pages INTEGER, isbn TEXT, cover_id INTEGER,
-        cover_isbn TEXT, cover_file TEXT, color TEXT, description TEXT, subjects TEXT NOT NULL DEFAULT '[]',
-        source TEXT NOT NULL DEFAULT 'openlibrary', user_edited INTEGER NOT NULL DEFAULT 0, details_at TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')));
+      ${LEGACY_BOOKS_DDL}
       CREATE TABLE progress (id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
         page INTEGER NOT NULL, on_day TEXT NOT NULL, start_page INTEGER, duration_seconds INTEGER, demo INTEGER NOT NULL DEFAULT 0);
       INSERT INTO books (id, title) VALUES ('b1', 'Corrida v2');
@@ -2349,6 +2293,26 @@ test('restauração JSON deduplica empréstimo editado/devolvido por created_at,
   assert.equal(afterTie.loans.length, 2);
   assert.equal(afterTie.book.active_loan, null);
 
+  // Desempate observável: 1 empréstimo devolvido local + 2 no backup com mesmo created_at (um novo ativo antes do já existente).
+  const tieOrderBook = await newBook('Desempate Ordem Empréstimo', { pages: 180 });
+  await call('PUT', `/books/${tieOrderBook.id}/shelf`, { owned_formats: ['physical'] });
+  const existingReturned = (await call('POST', `/books/${tieOrderBook.id}/loans`, { borrower: 'Diana', lent_on: '2026-07-01' })).json;
+  await call('POST', `/loans/${existingReturned.id}/return`, { returned_on: '2026-07-05' });
+  db.prepare('UPDATE loans SET created_at = ? WHERE id = ?').run('2026-07-06 11:00:00', existingReturned.id);
+  const tieOrderBackup = {
+    app: 'orelha',
+    books: [tieOrderBook],
+    shelf: [{ book_id: tieOrderBook.id, status: null, owned_formats: '["physical"]' }],
+    loans: [
+      { book_id: tieOrderBook.id, borrower: 'Carlos', lent_on: '2026-07-06', returned_on: null, created_at: '2026-07-06 11:00:00' },
+      { book_id: tieOrderBook.id, borrower: 'Diana', lent_on: '2026-07-01', returned_on: '2026-07-05', created_at: '2026-07-06 11:00:00' },
+    ],
+  };
+  assert.equal((await call('POST', '/import', JSON.stringify(tieOrderBackup))).status, 200);
+  const afterTieOrder = (await call('GET', `/books/${tieOrderBook.id}`)).json;
+  assert.equal(afterTieOrder.loans.length, 2);
+  assert.equal(afterTieOrder.book.active_loan?.borrower, 'Carlos');
+
   // Backup sem created_at continua casando por borrower + lent_on.
   const noCreatedBackup = {
     app: 'orelha',
@@ -2362,4 +2326,48 @@ test('restauração JSON deduplica empréstimo editado/devolvido por created_at,
   const afterNoCreated = (await call('GET', `/books/${book.id}`)).json;
   assert.equal(afterNoCreated.loans.length, 2);
   assert.equal(afterNoCreated.book.active_loan, null);
+});
+
+test('export.csv falha com 500 JSON antes de enviar cabeçalhos, goal rejeita booleano e clearDemoData preserva estante editada ou ligada a dados pessoais', async () => {
+  // 1) goal: true não pode ser convertido para 1.
+  await call('PUT', '/settings', { goal: 20 });
+  assert.equal((await call('PUT', '/settings', { goal: true })).status, 400);
+  assert.equal((await call('PUT', '/settings', { goal: false })).status, 400);
+  assert.equal((await call('PUT', '/settings', { goal: '   ' })).status, 400);
+  assert.equal((await call('GET', '/profile')).json.goal.target, 20);
+
+  // 2) clearDemoData preserva shelf demo editada pelo usuário ou ligada a progress/quotes/favorites/drops pessoais.
+  const demoUntouched = await newBook('Demo Intocado');
+  const demoOwned = await newBook('Demo Posse Editada');
+  const demoProgress = await newBook('Demo Com Progresso Real');
+  const demoQuote = await newBook('Demo Com Trecho Real');
+  const demoFav = await newBook('Demo Favoritado Real');
+  const demoDrop = await newBook('Demo Com Abandono Real');
+  for (const b of [demoUntouched, demoOwned, demoProgress, demoQuote, demoFav, demoDrop]) {
+    db.prepare(`INSERT INTO shelf (book_id, status, demo) VALUES (?, 'want', 1)`).run(b.id);
+  }
+  await call('PUT', `/books/${demoOwned.id}/shelf`, { owned_formats: ['physical'] });
+  await call('POST', `/books/${demoProgress.id}/progress`, { page: 42, on_day: '2026-06-10' });
+  await call('POST', `/books/${demoQuote.id}/quotes`, { text: 'Trecho pessoal em livro demo' });
+  await call('PUT', '/favorites/4', { book_id: demoFav.id });
+  db.prepare(`INSERT INTO drops (book_id, dropped_on, demo) VALUES (?, '2026-06-11', 0)`).run(demoDrop.id);
+
+  assert.equal((await call('POST', '/demo/clear')).status, 200);
+  assert.equal((await call('GET', `/books/${demoUntouched.id}`)).json.book.status, null);
+  assert.deepEqual((await call('GET', `/books/${demoOwned.id}`)).json.book.owned_formats, ['physical']);
+  assert.equal((await call('GET', `/books/${demoProgress.id}`)).json.book.current_page, 42);
+  assert.equal((await call('GET', `/books/${demoQuote.id}`)).json.book.status, 'want');
+  assert.equal((await call('GET', `/books/${demoFav.id}`)).json.book.status, 'want');
+  assert.equal((await call('GET', `/books/${demoDrop.id}`)).json.book.status, 'want');
+
+  // 3) Erro síncrono dentro de exportCsv devolve 500 JSON (não 200 text/csv vazio).
+  const bad = await newBook('Autores Corrompidos CSV', { status: 'want' });
+  db.prepare('UPDATE books SET authors = ? WHERE id = ?').run('{json-invalido', bad.id);
+  try {
+    const csvErr = await call('GET', '/export.csv');
+    assert.equal(csvErr.status, 500);
+    assert.ok(csvErr.json?.error);
+  } finally {
+    db.prepare('DELETE FROM books WHERE id = ?').run(bad.id);
+  }
 });

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createApiCaller } from './api-caller.js';
 import { freePort } from './free-port.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'orelha-subjects-patch-'));
@@ -27,7 +28,6 @@ const noopStub = stubModule(`
   export const num = (n) => String(n);
   export const OWNED_FORMATS = [];
   export const plural = () => '';
-  export const queueShelfStatus = async () => ({});
   export const queueShelfUpdate = async () => ({});
   export const ratingText = () => '';
   export const refreshLoanCaches = () => {};
@@ -74,6 +74,7 @@ const { rebuildSubjects, visibleBookSubjects } = await import('../public/app/vie
 
 let server;
 let base;
+let call;
 
 before(async () => {
   const port = await freePort();
@@ -83,6 +84,7 @@ before(async () => {
   );
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${port}`;
+  call = createApiCaller(`${base}/api`);
 });
 
 after(() => {
@@ -90,15 +92,6 @@ after(() => {
   db.close();
   rmSync(dir, { recursive: true, force: true });
 });
-
-async function call(method, path, body) {
-  const res = await fetch(`${base}/api${path}`, {
-    method,
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  return { status: res.status, json: await res.json() };
-}
 
 test('ida e volta do PATCH preserva etiquetas técnicas ocultas de other_subjects e evita duplicação', async () => {
   const created = await call('POST', '/books', {

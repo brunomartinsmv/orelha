@@ -9,7 +9,6 @@ export const Icon = {
   home: () => svg(html`<path d="M4 11l8-7 8 7"/><path d="M6 9.5V20h12V9.5"/>`),
   shelf: () => svg(html`<path d="M3 21h18"/><path d="M5 21V6h4v15"/><path d="M9 21V3h4v18"/><path d="M14.2 7l3.8-1 3 14-3.8 1z"/>`),
   plus: () => svg(html`<path d="M12 5v14M5 12h14"/>`),
-  diary: () => svg(html`<rect x="4" y="5" width="16" height="16" rx="2"/><path d="M4 10h16M8 3v4M16 3v4"/>`),
   compass: () => svg(html`<circle cx="12" cy="12" r="9"/><path d="M15.500 8.500l-2 5-5 2 2-5z"/>`),
   you: () => svg(html`<circle cx="12" cy="8" r="4"/><path d="M4.5 21c1-4 4-6 7.5-6s6.500 2 7.500 6"/>`),
   search: () => svg(html`<circle cx="11" cy="11" r="7"/><path d="M20.500 20.500L16 16"/>`),
