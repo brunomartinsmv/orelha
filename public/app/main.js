@@ -12,6 +12,7 @@ import {
   syncNow,
   useRoute,
   useSyncState,
+  useFetch,
 } from './lib.js';
 import { ShortcutsSheet, SyncSheet } from './sheets.js';
 import { createShortcuts, singleKeysEnabled } from './shortcuts.js';
@@ -25,6 +26,7 @@ import { YouView, QuotesView } from './views/you.js';
 import { StatsView } from './views/stats.js';
 import { ListsView, ListView } from './views/lists.js';
 import { CollectionsView, CollectionView } from './views/collections.js';
+import { ComicsView, ComicGuideView } from './views/comics.js';
 import { SettingsView } from './views/settings.js';
 
 function safeDecode(value) {
@@ -51,6 +53,8 @@ function match(path) {
   if ((r = m(/^\/listas\/(\d+)$/))) return { view: ListView, title: 'Lista', props: { id: r[1] }, tab: 'you', key: r[1] };
   if (path === '/colecoes') return { view: CollectionsView, title: 'Coleções', tab: 'shelf' };
   if ((r = m(/^\/colecoes\/(\d+)$/))) return { view: CollectionView, title: 'Coleção', props: { id: r[1] }, tab: 'shelf', key: `col:${r[1]}` };
+  if (path === '/quadrinhos') return { view: ComicsView, title: 'Quadrinhos', tab: 'comics' };
+  if ((r = m(/^\/quadrinhos\/guia\/(\d+)$/))) return { view: ComicGuideView, title: 'Guia de leitura', props: { id: r[1] }, tab: 'comics', key: `guide:${r[1]}` };
   if (path === '/ajustes') return { view: SettingsView, title: 'Ajustes', tab: 'you' };
   return { view: NotFound, title: 'Página não encontrada' };
 }
@@ -90,13 +94,14 @@ class ErrorBoundary extends Component {
   }
 }
 
-function TabBar({ tab }) {
+function TabBar({ tab, comicMode = false }) {
   const item = (id, href, label, icon) => html`<a class=${`tab ${tab === id ? 'active' : ''}`} href=${href} aria-current=${tab === id ? 'page' : undefined}>${icon}<span>${label}</span></a>`;
   const isSearch = tab === 'search';
   return html`<nav class="tabbar" aria-label="Principal">
     <a class="logo desktop-logo" href="/"><${Icon.logo} /> orelha</a>
     ${item('home', '/', 'Início', html`<${Icon.home} />`)}
     ${item('shelf', '/estante', 'Livros', html`<${Icon.shelf} />`)}
+    ${comicMode && html`<a class=${`tab desktop-only-tab ${tab === 'comics' ? 'active' : ''}`} href="/quadrinhos" aria-current=${tab === 'comics' ? 'page' : undefined}><${Icon.comic} /><span>Quadrinhos</span></a>`}
     <a class=${`tab-add ${isSearch ? 'active' : ''}`} href="/buscar" aria-label="Buscar e registrar um livro" aria-current=${isSearch ? 'page' : undefined}><${Icon.plus} /><span>Registrar</span></a>
     ${item('discover', '/descobrir', 'Descobrir', html`<${Icon.compass} />`)}
     ${item('you', '/voce', 'Você', html`<${Icon.you} />`)}
@@ -176,6 +181,8 @@ function openSearch() {
 
 function App() {
   const { path, search } = useRoute();
+  const { data: profile } = useFetch('/profile');
+  const comicMode = !!profile?.comic_mode;
   const [offline, setOffline] = useState(() => isOffline);
   const [memoryFallback, setMemoryFallback] = useState(() => isMemoryFallback);
   const [syncOpen, setSyncOpen] = useState(false);
@@ -209,6 +216,7 @@ function App() {
     const resolve = createShortcuts({
       singleKeys: singleKeysEnabled,
       blocked: () => document.body.classList.contains('locked'),
+      comicMode: () => comicMode,
     });
     const onKey = (event) => {
       const action = resolve(event);
@@ -220,14 +228,14 @@ function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [comicMode]);
   const { view: View, title, props, tab, key } = match(path);
   // Antes dos efeitos da tela, que podem trocar pelo nome do livro, da lista ou da coleção.
   useLayoutEffect(() => setPageTitle(title), [path]);
   return html`<div class="app">
     <${SyncStatusPill} offline=${offline} memoryFallback=${memoryFallback} onOpen=${() => setSyncOpen(true)} />
     <${View} key=${key || path} search=${search} ...${props} />
-    <${TabBar} tab=${tab} />
+    <${TabBar} tab=${tab} comicMode=${comicMode} />
     ${syncOpen && html`<${SyncSheet} onClose=${() => setSyncOpen(false)} />`}
     ${helpOpen && html`<${ShortcutsSheet} onClose=${() => setHelpOpen(false)} />`}
     <${Toaster} />

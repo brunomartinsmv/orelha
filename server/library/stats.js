@@ -10,7 +10,8 @@ import {
   presentBook,
   requireBook,
 } from './shared.js';
-import { appleCoversEnabled, exportSettings, homeQuoteSource, readingTimerEnabled } from './settings.js';
+import { appleCoversEnabled, comicModeEnabled, exportSettings, homeQuoteSource, readingTimerEnabled } from './settings.js';
+import { comicCounts } from './comics.js';
 
 export function setFavorite(slot, bookId) {
   if (![1, 2, 3, 4].includes(slot)) throw new HttpError(400, 'Espaço inválido.');
@@ -37,7 +38,8 @@ export function favorites() {
 export function goal() {
   const year = new Date().getFullYear();
   const target = Number(getSetting('goal', 0)) || null;
-  const done = db.prepare(`SELECT COUNT(*) AS n FROM logs WHERE substr(finished_on, 1, 4) = ?`).get(String(year)).n;
+  const done = db.prepare(`SELECT COUNT(*) AS n FROM logs l JOIN books b ON b.id = l.book_id
+    WHERE b.media_type = 'book' AND substr(l.finished_on, 1, 4) = ?`).get(String(year)).n;
   return { year, target, done };
 }
 
@@ -52,17 +54,23 @@ export function readingPace() {
 
 export function profile() {
   const counts = db.prepare(`SELECT
-      (SELECT COUNT(*) FROM (SELECT book_id FROM logs UNION SELECT book_id FROM shelf WHERE status = 'read')) AS books,
-      (SELECT COUNT(*) FROM shelf WHERE status = 'want') AS want,
-      (SELECT COUNT(*) FROM shelf WHERE status = 'reading') AS reading,
+      (SELECT COUNT(*) FROM (
+        SELECT l.book_id FROM logs l JOIN books b ON b.id = l.book_id WHERE b.media_type = 'book'
+        UNION
+        SELECT s.book_id FROM shelf s JOIN books b ON b.id = s.book_id WHERE b.media_type = 'book' AND s.status = 'read'
+      )) AS books,
+      (SELECT COUNT(*) FROM shelf s JOIN books b ON b.id = s.book_id WHERE b.media_type = 'book' AND s.status = 'want') AS want,
+      (SELECT COUNT(*) FROM shelf s JOIN books b ON b.id = s.book_id WHERE b.media_type = 'book' AND s.status = 'reading') AS reading,
       (SELECT COUNT(*) FROM lists) AS lists,
       (SELECT COUNT(*) FROM collections) AS collections,
-      (SELECT COUNT(*) FROM quotes) AS quotes,
-      (SELECT COALESCE(SUM(b.pages), 0) FROM logs l JOIN books b ON b.id = l.book_id) AS pages`).get();
-  const recapYears = db.prepare(`SELECT DISTINCT CAST(substr(finished_on, 1, 4) AS INTEGER) AS y
-    FROM logs WHERE finished_on IS NOT NULL ORDER BY y DESC`).all()
+      (SELECT COUNT(*) FROM quotes q JOIN books b ON b.id = q.book_id WHERE b.media_type = 'book') AS quotes,
+      (SELECT COALESCE(SUM(b.pages), 0) FROM logs l JOIN books b ON b.id = l.book_id WHERE b.media_type = 'book') AS pages`).get();
+  const recapYears = db.prepare(`SELECT DISTINCT CAST(substr(l.finished_on, 1, 4) AS INTEGER) AS y
+    FROM logs l JOIN books b ON b.id = l.book_id
+    WHERE b.media_type = 'book' AND l.finished_on IS NOT NULL ORDER BY y DESC`).all()
     .map((r) => r.y)
     .filter((y) => Number.isInteger(y) && y > 0);
+  const comicsOn = comicModeEnabled();
   return {
     name: getSetting('name', 'Leitor'),
     counts,
@@ -72,6 +80,8 @@ export function profile() {
     home_quote: homeQuoteSource(),
     reading_timer: readingTimerEnabled(),
     apple_covers: appleCoversEnabled(),
+    comic_mode: comicsOn,
+    ...(comicsOn ? { comic_counts: comicCounts() } : {}),
     recap_years: recapYears,
     demo: hasDemoData(),
   };
@@ -82,11 +92,14 @@ export function profile() {
 // Tempo e ritmo medidos pelo cronômetro. Registros manuais de página não têm duração e ficam de fora.
 export function readingTime({ bookId = null, year = null } = {}) {
   if (!readingTimerEnabled()) return null;
-  const row = db.prepare(`SELECT COUNT(*) AS sessions, SUM(duration_seconds) AS seconds,
-      SUM(CASE WHEN start_page IS NOT NULL THEN MAX(page - start_page, 0) END) AS pages,
-      SUM(CASE WHEN start_page IS NOT NULL THEN duration_seconds END) AS paced_seconds
-    FROM progress
-    WHERE duration_seconds IS NOT NULL AND (?1 IS NULL OR book_id = ?1) AND (?2 IS NULL OR substr(on_day, 1, 4) = ?2)`)
+  const row = db.prepare(`SELECT COUNT(*) AS sessions, SUM(p.duration_seconds) AS seconds,
+      SUM(CASE WHEN p.start_page IS NOT NULL THEN MAX(p.page - p.start_page, 0) END) AS pages,
+      SUM(CASE WHEN p.start_page IS NOT NULL THEN p.duration_seconds END) AS paced_seconds
+    FROM progress p JOIN books b ON b.id = p.book_id
+    WHERE p.duration_seconds IS NOT NULL
+      AND (?1 IS NOT NULL OR b.media_type = 'book')
+      AND (?1 IS NULL OR p.book_id = ?1)
+      AND (?2 IS NULL OR substr(p.on_day, 1, 4) = ?2)`)
     .get(bookId, year);
   if (!row.sessions) return null;
   return {
@@ -104,23 +117,23 @@ export function stats({ year }) {
   const allTime = !year || year === 'all';
   const yearStr = allTime ? null : String(year);
   const rows = db.prepare(`SELECT l.*, b.title, b.pages, b.authors, b.year AS pub_year, b.subjects FROM logs l JOIN books b ON b.id = l.book_id
-    WHERE l.finished_on IS NOT NULL ${allTime ? '' : 'AND substr(l.finished_on, 1, 4) = ?'}
+    WHERE b.media_type = 'book' AND l.finished_on IS NOT NULL ${allTime ? '' : 'AND substr(l.finished_on, 1, 4) = ?'}
     ORDER BY l.finished_on, l.id`).all(...(allTime ? [] : [yearStr]));
 
   const years = db.prepare(`SELECT DISTINCT y FROM (
-      SELECT substr(finished_on, 1, 4) AS y FROM logs WHERE finished_on IS NOT NULL
+      SELECT substr(l.finished_on, 1, 4) AS y FROM logs l JOIN books b ON b.id = l.book_id WHERE b.media_type = 'book' AND l.finished_on IS NOT NULL
       UNION
-      SELECT substr(dropped_on, 1, 4) AS y FROM drops WHERE dropped_on IS NOT NULL
-      ${readingTimerEnabled() ? 'UNION SELECT substr(on_day, 1, 4) AS y FROM progress WHERE duration_seconds IS NOT NULL' : ''}
+      SELECT substr(d.dropped_on, 1, 4) AS y FROM drops d JOIN books b ON b.id = d.book_id WHERE b.media_type = 'book' AND d.dropped_on IS NOT NULL
+      ${readingTimerEnabled() ? "UNION SELECT substr(p.on_day, 1, 4) AS y FROM progress p JOIN books b ON b.id = p.book_id WHERE b.media_type = 'book' AND p.duration_seconds IS NOT NULL" : ''}
     ) ORDER BY y DESC`).all().map((r) => Number(r.y));
 
   // Em "Sempre", soma todos os eventos em `drops` (datados e sem data) mais eventuais legados ainda não materializados.
   const dropped = allTime
     ? db.prepare(`SELECT
-        (SELECT COUNT(*) FROM drops) +
-        (SELECT COUNT(*) FROM shelf s WHERE s.status = 'dropped' AND NOT EXISTS (SELECT 1 FROM drops d WHERE d.book_id = s.book_id))
+        (SELECT COUNT(*) FROM drops d JOIN books b ON b.id = d.book_id WHERE b.media_type = 'book') +
+        (SELECT COUNT(*) FROM shelf s JOIN books b ON b.id = s.book_id WHERE b.media_type = 'book' AND s.status = 'dropped' AND NOT EXISTS (SELECT 1 FROM drops d WHERE d.book_id = s.book_id))
       AS n`).get().n
-    : db.prepare(`SELECT COUNT(*) AS n FROM drops WHERE dropped_on IS NOT NULL AND substr(dropped_on, 1, 4) = ?`).get(yearStr).n;
+    : db.prepare(`SELECT COUNT(*) AS n FROM drops d JOIN books b ON b.id = d.book_id WHERE b.media_type = 'book' AND d.dropped_on IS NOT NULL AND substr(d.dropped_on, 1, 4) = ?`).get(yearStr).n;
 
   const ratings = Array(10).fill(0);
   const months = Array.from({ length: 12 }, () => ({ books: 0, pages: 0 }));
@@ -237,7 +250,8 @@ export function exportAll() {
       OR EXISTS (SELECT 1 FROM list_items i WHERE i.book_id = b.id) OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.book_id = b.id)
       OR EXISTS (SELECT 1 FROM quotes c WHERE c.book_id = b.id) OR EXISTS (SELECT 1 FROM favorites f WHERE f.book_id = b.id)
       OR EXISTS (SELECT 1 FROM progress p WHERE p.book_id = b.id) OR EXISTS (SELECT 1 FROM drops d WHERE d.book_id = b.id)
-      OR EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = b.id)`),
+      OR EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = b.id)
+      OR EXISTS (SELECT 1 FROM reading_guide_items rgi WHERE rgi.book_id = b.id)`),
     shelf: q('SELECT * FROM shelf'),
     logs: q('SELECT * FROM logs'),
     loans: q('SELECT * FROM loans'),
@@ -250,6 +264,8 @@ export function exportAll() {
     collections: q('SELECT * FROM collections'),
     collection_items: q('SELECT * FROM collection_items'),
     favorites: q('SELECT * FROM favorites'),
+    reading_guides: q('SELECT * FROM reading_guides'),
+    reading_guide_items: q('SELECT * FROM reading_guide_items'),
   };
 }
 
@@ -262,13 +278,13 @@ const csvCell = (v) => {
 };
 
 export function exportCsv() {
-  const rows = db.prepare(`SELECT b.title, b.authors, b.isbn, b.pages, b.year, l.rating, l.finished_on, l.started_on, l.reread, l.format, l.review, s.status, s.liked, s.owned_formats,
+  const rows = db.prepare(`SELECT b.title, b.authors, b.isbn, b.pages, b.year, b.media_type, l.rating, l.finished_on, l.started_on, l.reread, l.format, l.review, s.status, s.liked, s.owned_formats,
       al.borrower AS loan_borrower, al.lent_on AS loan_lent_on, al.notes AS loan_notes
     FROM logs l JOIN books b ON b.id = l.book_id
     LEFT JOIN shelf s ON s.book_id = b.id
     LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
     UNION ALL
-    SELECT b.title, b.authors, b.isbn, b.pages, b.year, NULL, NULL, s.started_on, 0, NULL, NULL, s.status, s.liked, s.owned_formats,
+    SELECT b.title, b.authors, b.isbn, b.pages, b.year, b.media_type, NULL, NULL, s.started_on, 0, NULL, NULL, s.status, s.liked, s.owned_formats,
       al.borrower AS loan_borrower, al.lent_on AS loan_lent_on, al.notes AS loan_notes
     FROM books b
     LEFT JOIN shelf s ON s.book_id = b.id
@@ -278,13 +294,14 @@ export function exportCsv() {
   const header = [
     'Título', 'Autores', 'ISBN', 'Páginas', 'Ano', 'Nota', 'Terminado em', 'Começado em',
     'Releitura', 'Formato', 'Resenha', 'Status', 'Marcou', 'Posse',
-    'Emprestado para', 'Emprestado em', 'Obs. empréstimo',
+    'Emprestado para', 'Emprestado em', 'Obs. empréstimo', 'Tipo de obra',
   ];
   const lines = rows.map((r) => [
     r.title, JSON.parse(r.authors || '[]').join('; '), r.isbn, r.pages, r.year,
     r.rating ? r.rating / 2 : '', r.finished_on, r.started_on, r.reread ? 'sim' : '', r.format, r.review, r.status, r.liked ? 'sim' : '',
     parseOwnedFormats(r.owned_formats).join('; '),
     r.loan_borrower, r.loan_lent_on, r.loan_notes,
+    r.media_type === 'comic' ? 'Quadrinho' : 'Livro',
   ].map(csvCell).join(','));
   return [header.join(','), ...lines].join('\n');
 }
@@ -292,7 +309,7 @@ export function exportCsv() {
 // ---- Dados de exemplo ----
 
 export function hasDemoData() {
-  return !!db.prepare(`SELECT 1 FROM logs WHERE demo = 1 UNION SELECT 1 FROM shelf WHERE demo = 1 UNION SELECT 1 FROM lists WHERE demo = 1 UNION SELECT 1 FROM collections WHERE demo = 1 UNION SELECT 1 FROM loans WHERE demo = 1 LIMIT 1`).get();
+  return !!db.prepare(`SELECT 1 FROM logs WHERE demo = 1 UNION SELECT 1 FROM shelf WHERE demo = 1 UNION SELECT 1 FROM lists WHERE demo = 1 UNION SELECT 1 FROM collections WHERE demo = 1 UNION SELECT 1 FROM loans WHERE demo = 1 UNION SELECT 1 FROM reading_guides WHERE demo = 1 LIMIT 1`).get();
 }
 
 // Remove só o que foi semeado; o que o usuário registrou continua lá.
@@ -302,6 +319,7 @@ export function clearDemoData() {
       DELETE FROM favorites WHERE demo = 1;
       DELETE FROM lists WHERE demo = 1;
       DELETE FROM collections WHERE demo = 1;
+      DELETE FROM reading_guides WHERE demo = 1;
       DELETE FROM quotes WHERE demo = 1;
       DELETE FROM progress WHERE demo = 1;
       DELETE FROM drops WHERE demo = 1;

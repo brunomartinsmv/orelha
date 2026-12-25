@@ -27,6 +27,9 @@ const noopStub = stubModule(`
   export const localDate = () => '2026-01-01';
   export const num = (n) => String(n);
   export const OWNED_FORMATS = [];
+  export const COMIC_OWNED_FORMATS = [];
+  export const COMIC_FORMATS = [];
+  export const COMIC_FORMAT_LABEL = {};
   export const plural = () => '';
   export const queueShelfUpdate = async () => ({});
   export const ratingText = () => '';

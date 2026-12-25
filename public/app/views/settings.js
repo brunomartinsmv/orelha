@@ -175,6 +175,13 @@ export function SettingsView() {
       </div>
 
       <div class="setting-block">
+        <h2>Modo quadrinhos</h2>
+        <p>Libera busca em catálogo de HQs (Grand Comics Database e Apple Books), guias de leitura de sagas edição por edição, créditos de roteiro e arte, editora e personagens. Livros e quadrinhos ficam separados na estante e na meta anual.</p>
+        <${Toggle} label="Ativar modo quadrinhos" checked=${data.comic_mode} onChange=${(on) => saveOption({ comic_mode: on })} />
+        ${data.comic_mode && html`<div style="margin-top:10px"><a class="btn small" href="/quadrinhos">Abrir quadrinhos</a></div>`}
+      </div>
+
+      <div class="setting-block">
         <h2>Importar leituras</h2>
         <p>Traga seu histórico em CSV do Skoob, Goodreads ou StoryGraph, os destaques do Kindle, ou restaure um backup do Orelha (JSON ou CSV).</p>
         <button class="btn" disabled=${importing} onClick=${() => fileRef.current.click()}>${importing ? 'Importando…' : 'Escolher arquivo'}</button>
@@ -212,6 +219,6 @@ export function SettingsView() {
     </div>
 
     ${shortcutsOpen && html`<${ShortcutsSheet} onClose=${() => setShortcutsOpen(false)} />`}
-    <p class="muted" style="font-size:13px;margin-top:24px;max-width:540px">Dados de livros e capas: <a href="https://openlibrary.org" style="text-decoration:underline" target="_blank" rel="noreferrer">Open Library</a>, BrasilAPI e <a href="https://www.apple.com/br/apple-books/" style="text-decoration:underline" target="_blank" rel="noreferrer">Apple Books</a>.</p>
+    <p class="muted" style="font-size:13px;margin-top:24px;max-width:540px">Dados de livros e capas: <a href="https://openlibrary.org" style="text-decoration:underline" target="_blank" rel="noreferrer">Open Library</a>, BrasilAPI e <a href="https://www.apple.com/br/apple-books/" style="text-decoration:underline" target="_blank" rel="noreferrer">Apple Books</a>.${data.comic_mode ? html` Catálogo de quadrinhos: <a href="https://www.comics.org" style="text-decoration:underline" target="_blank" rel="noreferrer">Grand Comics Database</a> (CC-BY-SA).` : ''}</p>
   </main>`;
 }

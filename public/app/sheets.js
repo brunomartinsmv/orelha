@@ -4,6 +4,7 @@ import {
   act,
   api,
   authorLine,
+  COMIC_OWNED_FORMATS,
   discardSyncItem,
   formatDate,
   invalidate,
@@ -445,6 +446,7 @@ export function QuoteActions({ book, quote }) {
 }
 
 export function ShortcutsSheet({ onClose }) {
+  const { data: profile } = useFetch('/profile');
   const [singleKeys, setSingleKeys] = useState(singleKeysEnabled);
   const change = (enabled) => { setSingleKeysEnabled(enabled); setSingleKeys(enabled); };
   const row = (keys, label) => html`<div key=${label}><dt>${keys.map((k) => html`<kbd key=${k}>${k}</kbd>`)}</dt><dd>${label}</dd></div>`;
@@ -456,6 +458,7 @@ export function ShortcutsSheet({ onClose }) {
         row(['/'], 'Buscar um livro'),
         row(['?'], 'Mostrar esta lista'),
         ...Object.entries(GO_TO).map(([key, [, label]]) => row(['g', key], label)),
+        ...(profile?.comic_mode ? [row(['g', 'q'], 'Quadrinhos')] : []),
       ]}
     </dl>
     <${Toggle} label="Atalhos de uma tecla só" checked=${singleKeys} onChange=${change} />
@@ -699,7 +702,7 @@ export function BookPickerSheet({ title, onPick, onClose }) {
   <//>`;
 }
 
-export function OwnedPicker({ value = [], onChange, label = 'Você já tem este livro?', lockedFormats = [], onLocked }) {
+export function OwnedPicker({ value = [], onChange, label = 'Você já tem este livro?', formats = OWNED_FORMATS, lockedFormats = [], onLocked }) {
   const set = new Set(value);
   const locked = new Set(lockedFormats);
   const toggle = (id) => {
@@ -710,12 +713,12 @@ export function OwnedPicker({ value = [], onChange, label = 'Você já tem este 
     const next = new Set(set);
     if (next.has(id)) next.delete(id);
     else next.add(id);
-    onChange(OWNED_FORMATS.map(([f]) => f).filter((f) => next.has(f)));
+    onChange(formats.map(([f]) => f).filter((f) => next.has(f)));
   };
   return html`<div class="field">
     <span class="field-label">${label}</span>
     <div class="genre-picker" role="group" aria-label=${label}>
-      ${OWNED_FORMATS.map(([id, text]) => {
+      ${formats.map(([id, text]) => {
         const on = set.has(id);
         const isLocked = on && locked.has(id);
         return html`<button key=${id} type="button" class=${`chip ${on ? 'on' : ''}`} aria-pressed=${on} aria-disabled=${isLocked ? 'true' : undefined} onClick=${() => toggle(id)}>${text}</button>`;
@@ -747,8 +750,9 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
   const [targetCollectionId, setTargetCollectionId] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const isComic = book.media_type === 'comic';
   const { data: series, loading: seriesLoading, error: seriesError } = useFetch(
-    book.ol_key ? `/books/${encodeURIComponent(book.id)}/series` : null,
+    !isComic && book.ol_key ? `/books/${encodeURIComponent(book.id)}/series` : null,
   );
   const { data: existingCollections, error: collectionsError } = useFetch('/collections');
   const discovered = series?.discovered?.books?.length >= 2 ? series.discovered : null;
@@ -922,6 +926,8 @@ export function AddBookSheet({ book, initialMode = 'book', onClose, onSaved }) {
       <${OwnedPicker}
         value=${owned}
         onChange=${setOwned}
+        label=${isComic ? 'Você já tem este quadrinho?' : 'Você já tem este livro?'}
+        formats=${isComic ? COMIC_OWNED_FORMATS : OWNED_FORMATS}
         lockedFormats=${book.active_loan ? ['physical'] : []}
         onLocked=${() => toast('Registre a devolução antes de remover a posse física.', 'err')} />
 

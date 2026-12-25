@@ -117,9 +117,29 @@ const ISBN_RE = /^(97[89])?\d{9}[\dX]$/;
 const isSameBook = (a, b) => (sameTitle(a.title, b.title) || (a.original_title && sameTitle(a.original_title, b.title)))
   && authorsMatch(a.authors, b.authors);
 
+// "s.h.i.e.l.d." -> "shield" para casar siglas pontuadas sem quebrar em letras soltas.
+const DOTTED_ACRONYM_RE = /\b(?:[A-Za-z]\.){2,}/;
+const compactAcronym = (s) => String(s || '').replace(/\b(?:[A-Za-z]\.){2,}/g, (m) => m.replace(/\./g, ''));
+
+function queryTerms(query) {
+  const folded = foldText(compactAcronym(query));
+  return folded.split(' ').filter((w) => w.length >= 2);
+}
+
 function matchesQuery(doc, query) {
-  const text = ` ${foldText([doc.title, doc.original_title, ...(doc.authors || [])].join(' '))} `;
-  return foldText(query).split(' ').every((word) => text.includes(` ${word} `));
+  const raw = [doc.title, doc.original_title, ...(doc.authors || [])].join(' ');
+  const text = ` ${foldText(raw)} ${foldText(compactAcronym(raw))} `;
+  const terms = queryTerms(query);
+  if (!terms.length) return foldText(query).split(' ').every((word) => text.includes(` ${word} `));
+  return terms.every((word) => text.includes(` ${word} `));
+}
+
+function matchesAnyQueryTerm(doc, query) {
+  const raw = [doc.title, doc.original_title, ...(doc.authors || [])].join(' ');
+  const text = ` ${foldText(raw)} ${foldText(compactAcronym(raw))} `;
+  const terms = queryTerms(query);
+  if (!terms.length) return true;
+  return terms.some((word) => text.includes(` ${word} `));
 }
 
 // Duas consultas em paralelo: a geral e a restrita a edições em português.
@@ -160,7 +180,8 @@ export async function searchBooks(rawQuery, { appleBooks = true } = {}) {
         }
       : d;
   });
-  const extra = ptDocs.filter((d) => !generalKeys.has(d.ol_key));
+  const hasDottedAcronym = DOTTED_ACRONYM_RE.test(query);
+  const extra = ptDocs.filter((d) => !generalKeys.has(d.ol_key) && (!hasDottedAcronym || !generalDocs.length || matchesAnyQueryTerm(d, safeQuery)));
   // Mantém a relevância da busca geral, mas com as obras exclusivas em pt logo depois do 1º resultado.
   const catalogue = [...merged.slice(0, 1), ...extra.slice(0, 5), ...merged.slice(1)];
   const missing = appleDocs.filter((a) => !catalogue.some((d) => isSameBook(d, a))).slice(0, 6);
@@ -280,3 +301,16 @@ export const popularInPortuguese = (query, limit = 60) =>
 export const byAuthor = (author, limit = 14) =>
   searchDocs(`author:"${String(author || '').replace(/["\\]/g, '')}"`, { limit, ttl: 7 * 24 * HOUR })
     .then((docs) => docs.filter((d) => d.cover_id));
+
+const COMIC_SUBJECT_RE = /comic|graphic novel|superhero|manga|quadrinh|bande dessin/i;
+
+export async function searchComicsOpenLibrary(rawQuery) {
+  const query = String(rawQuery || '').trim();
+  if (!query) return [];
+  const compact = query.replace(/[-\s]/g, '').toUpperCase();
+  if (ISBN_RE.test(compact)) return searchIsbn(compact, { appleBooks: true });
+  const safeQuery = sanitizeSearchQuery(compactAcronym(query));
+  if (!safeQuery) return [];
+  const docs = await searchDocs(`${safeQuery} subject:"Comics & graphic novels"`, { limit: 12 });
+  return docs.filter((d) => d.cover_id || (d.subjects || []).some((s) => COMIC_SUBJECT_RE.test(s)));
+}

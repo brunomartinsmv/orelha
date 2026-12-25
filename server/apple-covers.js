@@ -1,5 +1,5 @@
 // Fila das capas da Apple Books: um livro por vez e chamadas espaçadas, porque o limite da API é baixo.
-import { appleIdOf, findArtwork } from './applebooks.js';
+import { appleCountryOf, appleIdOf, findArtwork } from './applebooks.js';
 
 const SPACING_MS = 4000;
 const WAIT_MS = 2500;
@@ -33,7 +33,7 @@ export async function fetchAppleCover(book, size, save, onMiss) {
   const crowded = pending.size >= 2;
   const task = enqueue(key, async () => {
     const url = await findArtwork({
-      appleId: appleIdOf(book.id), isbn: book.isbn, title: book.title, authors: JSON.parse(book.authors || '[]'),
+      appleId: appleIdOf(book.id), country: appleCountryOf(book.id), isbn: book.isbn, title: book.title, authors: JSON.parse(book.authors || '[]'),
     }, size, pace);
     const saved = url ? await save(url) : false;
     if (!saved) onMiss();

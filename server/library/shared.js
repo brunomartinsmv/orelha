@@ -3,7 +3,11 @@ import { appleIdOf } from '../applebooks.js';
 import { db, getSetting } from '../db.js';
 
 export const OWNED_FORMATS = ['physical', 'ebook', 'pdf', 'audio'];
-const OWNED_SET = new Set(OWNED_FORMATS);
+export const COMIC_OWNED_FORMATS = ['physical', 'ebook', 'pdf', 'cbz', 'subscription'];
+export const ALL_OWNED_FORMATS = ['physical', 'ebook', 'pdf', 'audio', 'cbz', 'subscription'];
+const OWNED_SET = new Set(ALL_OWNED_FORMATS);
+export const COMIC_FORMATS = ['issue', 'tpb', 'hardcover', 'omnibus', 'graphic_novel', 'manga', 'series'];
+const COMIC_FORMAT_SET = new Set(COMIC_FORMATS);
 export const DEFAULT_MINUTES_PER_PAGE = 2;
 export const DEFAULT_DAILY_MINUTES = 30;
 
@@ -25,7 +29,7 @@ export function parseOwnedFormats(raw) {
     } catch { /* ignora */ }
   }
   const set = new Set(list.filter((f) => OWNED_SET.has(f)));
-  return OWNED_FORMATS.filter((f) => set.has(f));
+  return ALL_OWNED_FORMATS.filter((f) => set.has(f));
 }
 
 export function normalizeOwnedFormats(input) {
@@ -35,7 +39,7 @@ export function normalizeOwnedFormats(input) {
     if (typeof item !== 'string' || !OWNED_SET.has(item)) throw new HttpError(400, 'Formato de posse inválido.');
     set.add(item);
   }
-  return OWNED_FORMATS.filter((f) => set.has(f));
+  return ALL_OWNED_FORMATS.filter((f) => set.has(f));
 }
 
 // Data local do servidor (en-CA formata como AAAA-MM-DD), não UTC: à noite no Brasil o UTC já é amanhã.
@@ -91,6 +95,71 @@ export const asSubjects = (v) => {
   return out;
 };
 
+export const asMediaType = (v) => {
+  if (v === undefined || v === null || v === '') return 'book';
+  if (v === 'book' || v === 'comic') return v;
+  throw new HttpError(400, 'Tipo de obra inválido.');
+};
+
+export const asComicFormat = (v) => {
+  if (v === undefined || v === null || v === '') return null;
+  if (typeof v === 'string' && COMIC_FORMAT_SET.has(v)) return v;
+  throw new HttpError(400, 'Formato de quadrinho inválido.');
+};
+
+export const asCharacters = (v) => {
+  if (v === undefined || v === null) return [];
+  const raw = Array.isArray(v) ? v : String(v).split(/[,;]/);
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const text = String(item ?? '').trim().slice(0, 80);
+    const key = text.toLowerCase();
+    if (!text || seen.has(key)) continue;
+    seen.add(key);
+    out.push(text);
+    if (out.length === 30) break;
+  }
+  return out;
+};
+
+export function asCredits(v) {
+  if (v === undefined || v === null || v === '') return null;
+  let obj = v;
+  if (typeof v === 'string') {
+    try { obj = JSON.parse(v); } catch { throw new HttpError(400, 'Créditos inválidos.'); }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new HttpError(400, 'Créditos inválidos.');
+  const parseList = (raw) => {
+    const arr = Array.isArray(raw) ? raw : String(raw || '').split(/[,;]/);
+    const seen = new Set();
+    const out = [];
+    for (const item of arr) {
+      const text = String(item ?? '').trim().slice(0, 120);
+      const key = text.toLowerCase();
+      if (!text || seen.has(key)) continue;
+      seen.add(key);
+      out.push(text);
+      if (out.length === 12) break;
+    }
+    return out;
+  };
+  const out = {};
+  for (const role of ['writer', 'artist', 'colorist']) {
+    if (obj[role] !== undefined) {
+      const list = parseList(obj[role]);
+      if (list.length) out[role] = list;
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+export function parseJsonSafe(raw, fallback) {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  if (typeof raw !== 'string') return raw;
+  try { return JSON.parse(raw); } catch { return fallback; }
+}
+
 export function presentBook(row) {
   if (!row) return null;
   const { cover_file, cover_id, cover_isbn } = row;
@@ -99,9 +168,28 @@ export function presentBook(row) {
   else if (cover_id) cover = `/covers/id/${cover_id}`;
   else if (cover_isbn || row.isbn) cover = `/covers/isbn/${cover_isbn || row.isbn}`;
   else if ((appleIdOf(row.id) || (row.authors || '[]') !== '[]') && getSetting('apple_covers') === '1') cover = `/covers/book/${row.id}`;
+  const mediaType = row.media_type === 'comic' ? 'comic' : 'book';
+  const comicFields = mediaType === 'comic'
+    ? {
+        comic_format: row.comic_format ?? null,
+        publisher: row.publisher ?? null,
+        series_name: row.series_name ?? null,
+        series_year: row.series_year ?? null,
+        issue_number: row.issue_number ?? null,
+        issues_count: row.issues_count ?? null,
+        current_issue: row.current_issue ?? null,
+        collects: row.collects ?? null,
+        credits: parseJsonSafe(row.credits_json, null),
+        characters: parseJsonSafe(row.characters, []),
+        universe: row.universe ?? null,
+        gcd_series_id: row.gcd_series_id ?? null,
+        gcd_issue_id: row.gcd_issue_id ?? null,
+      }
+    : {};
   return {
     id: row.id,
     ol_key: row.ol_key,
+    media_type: mediaType,
     title: row.title,
     original_title: row.original_title,
     subtitle: row.subtitle,
@@ -112,6 +200,7 @@ export function presentBook(row) {
     color: row.color,
     cover,
     source: row.source,
+    ...comicFields,
     ...(row.status !== undefined ? {
       status: row.status,
       liked: !!row.liked,
@@ -225,6 +314,9 @@ export function applyShelfStatusChange(bookId, { prevStatus, status, startedDay,
       WHEN ? = 'want' OR ? IS NULL THEN NULL ELSE started_on END,
     current_page = CASE WHEN ? IN ('reading','dropped') THEN current_page ELSE NULL END
     WHERE book_id = ?`).run(status, status, startedDay, status, status, status, bookId);
+  if (status !== 'reading' && status !== 'dropped') {
+    db.prepare('UPDATE books SET current_issue = NULL WHERE id = ? AND current_issue IS NOT NULL').run(bookId);
+  }
   // Registra o evento apenas ao entrar em `dropped`; repetir o mesmo status não duplica nem data legados.
   if (status === 'dropped' && prevStatus !== 'dropped') {
     db.prepare(`INSERT INTO drops (book_id, dropped_on, created_at) VALUES (?, ?, datetime('now'))`).run(bookId, droppedDay);

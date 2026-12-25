@@ -1,5 +1,6 @@
 // Diário de leitura, calendário mensal e trechos sublinhados.
 import { db, transaction } from '../db.js';
+import { comicModeEnabled } from './settings.js';
 import {
   HttpError,
   asDate,
@@ -63,6 +64,7 @@ export function createLog(bookId, body) {
       .run(bookId, f.finished_on, started, f.rating, f.review, f.spoilers, f.reread, f.format);
     db.prepare(`UPDATE shelf SET status = 'read', current_page = NULL, started_on = NULL, liked = COALESCE(?, liked), demo = 0, updated_at = datetime('now') WHERE book_id = ?`)
       .run(body.liked === undefined ? null : (body.liked ? 1 : 0), bookId);
+    db.prepare('UPDATE books SET current_issue = NULL WHERE id = ? AND current_issue IS NOT NULL').run(bookId);
     const result = presentLog(db.prepare('SELECT * FROM logs WHERE id = ?').get(lastInsertRowid));
     saveSyncOp(opId, 'log', bookId, result);
     return result;
@@ -113,23 +115,25 @@ export function deleteLog(id, rawOpId = null) {
   });
 }
 
-export function diary({ year }) {
-  const rows = db.prepare(`SELECT l.*, l.id AS log_id FROM logs l
-    WHERE l.finished_on IS NOT NULL ${year ? 'AND substr(l.finished_on, 1, 4) = ?' : ''}
+export function diary({ year, media = 'book' }) {
+  const mediaFilter = media === 'all' ? '' : media === 'comic' ? `AND b.media_type = 'comic'` : `AND b.media_type = 'book'`;
+  const rows = db.prepare(`SELECT l.*, l.id AS log_id FROM logs l JOIN books b ON b.id = l.book_id
+    WHERE l.finished_on IS NOT NULL ${mediaFilter} ${year ? 'AND substr(l.finished_on, 1, 4) = ?' : ''}
     ORDER BY l.finished_on DESC, l.id DESC`).all(...(year ? [String(year)] : []));
   const booksById = getBookRowsMap(rows.map((r) => r.book_id));
   return {
-    years: db.prepare(`SELECT DISTINCT substr(finished_on, 1, 4) AS y FROM logs WHERE finished_on IS NOT NULL ORDER BY y DESC`).all().map((r) => Number(r.y)),
+    years: db.prepare(`SELECT DISTINCT substr(l.finished_on, 1, 4) AS y FROM logs l JOIN books b ON b.id = l.book_id WHERE l.finished_on IS NOT NULL ${mediaFilter} ORDER BY y DESC`).all().map((r) => Number(r.y)),
     entries: rows.map((r) => ({ ...presentLog(r), book: presentBook(booksById.get(r.book_id)) })),
   };
 }
 
-export function diaryCalendar(month) {
+export function diaryCalendar(month, { media = 'book' } = {}) {
   if (!/^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new HttpError(400, 'Informe o mês no formato AAAA-MM.');
   const first = `${month}-01`;
   const end = new Date(`${first}T00:00:00Z`);
   end.setUTCMonth(end.getUTCMonth() + 1, 0);
   const last = end.toISOString().slice(0, 10);
+  const mediaFilter = media === 'all' ? '' : media === 'comic' ? `AND b.media_type = 'comic'` : `AND b.media_type = 'book'`;
   const finishes = db.prepare(`SELECT b.*, l.id AS log_id, l.finished_on, l.rating AS my_rating,
       s.status, s.liked, s.current_page, s.started_on, s.owned_formats,
       al.id AS active_loan_id, al.borrower AS active_loan_borrower,
@@ -137,9 +141,9 @@ export function diaryCalendar(month) {
     FROM logs l JOIN books b ON b.id = l.book_id
     LEFT JOIN shelf s ON s.book_id = b.id
     LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
-    WHERE l.finished_on BETWEEN ? AND ? ORDER BY l.finished_on, l.id`).all(first, last);
-  const progress = db.prepare(`SELECT DISTINCT on_day FROM progress
-    WHERE on_day BETWEEN ? AND ? ORDER BY on_day`).all(first, last);
+    WHERE l.finished_on BETWEEN ? AND ? ${mediaFilter} ORDER BY l.finished_on, l.id`).all(first, last);
+  const progress = db.prepare(`SELECT DISTINCT p.on_day FROM progress p JOIN books b ON b.id = p.book_id
+    WHERE p.on_day BETWEEN ? AND ? ${mediaFilter} ORDER BY p.on_day`).all(first, last);
   return {
     month,
     finishes: finishes.map((row) => ({ id: row.log_id, finished_on: row.finished_on, book: presentBook(row) })),
@@ -199,17 +203,18 @@ export function deleteQuote(id, rawOpId = null) {
   });
 }
 
-// Um trecho do próprio caderno por dia, em rodízio.
+// Um trecho do próprio caderno por dia, em rodízio (apenas livros, sem vazar HQs).
 export function ownDailyQuote(day) {
-  const { n } = db.prepare('SELECT COUNT(*) AS n FROM quotes').get();
+  const { n } = db.prepare(`SELECT COUNT(*) AS n FROM quotes q JOIN books b ON b.id = q.book_id WHERE b.media_type = 'book'`).get();
   if (!n) return null;
   const index = Math.floor(Date.parse(day) / 86_400_000) % n;
-  const row = db.prepare('SELECT * FROM quotes ORDER BY id LIMIT 1 OFFSET ?').get(index);
+  const row = db.prepare(`SELECT q.* FROM quotes q JOIN books b ON b.id = q.book_id WHERE b.media_type = 'book' ORDER BY q.id LIMIT 1 OFFSET ?`).get(index);
   return { quote_id: row.id, text: row.text, page: row.page, book: presentBook(getBookRow(row.book_id)) };
 }
 
 export function allQuotes() {
-  const rows = db.prepare('SELECT * FROM quotes ORDER BY id DESC').all();
+  const filter = comicModeEnabled() ? '' : `WHERE b.media_type = 'book'`;
+  const rows = db.prepare(`SELECT q.* FROM quotes q JOIN books b ON b.id = q.book_id ${filter} ORDER BY q.id DESC`).all();
   const booksById = getBookRowsMap(rows.map((q) => q.book_id));
   return rows.map((q) => ({ ...q, book: presentBook(booksById.get(q.book_id)) }));
 }

@@ -1,0 +1,1038 @@
+import assert from 'node:assert/strict';
+import { after, before, beforeEach, test } from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { createApiCaller } from './api-caller.js';
+import { freePort } from './free-port.js';
+
+const dir = mkdtempSync(join(tmpdir(), 'orelha-comics-'));
+process.env.ORELHA_DATA_DIR = dir;
+process.env.ORELHA_NO_ENRICH = '1';
+process.env.ORELHA_NO_QUOTES = '1';
+
+const { db } = await import('../server/db.js');
+const { createApp } = await import('../server/app.js');
+const lib = await import('../server/library.js');
+const ol = await import('../server/openlibrary.js');
+const { parseComicQuery, resetGcdCooldown, searchGcdSeries } = await import('../server/comics-catalog.js');
+const { parseCblReadingList, parseReadingOrderText } = await import('../server/comic-guides.js');
+const sync = await import('../public/app/sync.js');
+
+let server;
+let call;
+let mockFetch = null;
+const realFetch = globalThis.fetch;
+
+before(async () => {
+  const port = await freePort();
+  server = createApp(
+    { port, publicPort: 8443, tailnetHost: 'mac.example.ts.net', allowedDevices: { mac: ['100.64.0.10'] } },
+    {
+      fetchImpl: (url, opts) => (mockFetch ? mockFetch(url, opts) : Promise.reject(new Error(`Rede inesperada: ${url}`))),
+    },
+  );
+  await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
+  call = createApiCaller(`http://127.0.0.1:${port}/api`);
+});
+
+after(() => {
+  globalThis.fetch = realFetch;
+  server.close();
+  db.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  mockFetch = null;
+  globalThis.fetch = realFetch;
+  resetGcdCooldown();
+  db.exec(`
+    DELETE FROM reading_guide_items;
+    DELETE FROM reading_guides;
+    DELETE FROM favorites;
+    DELETE FROM collection_items;
+    DELETE FROM collections;
+    DELETE FROM list_items;
+    DELETE FROM lists;
+    DELETE FROM quotes;
+    DELETE FROM progress;
+    DELETE FROM drops;
+    DELETE FROM loans;
+    DELETE FROM logs;
+    DELETE FROM shelf;
+    DELETE FROM books;
+    DELETE FROM api_cache;
+    DELETE FROM settings;
+  `);
+});
+
+test('modo quadrinhos vem desligado, ativa em Ajustes e valida opção', async () => {
+  const p0 = (await call('GET', '/profile')).json;
+  assert.equal(p0.comic_mode, false);
+  assert.equal(p0.comic_counts, undefined);
+
+  const h0 = (await call('GET', '/home')).json;
+  assert.equal(h0.comic_mode, false);
+  assert.equal(h0.comics, null);
+
+  const invalid = await call('PUT', '/settings', { comic_mode: 'sim' });
+  assert.equal(invalid.status, 400);
+
+  const on = (await call('PUT', '/settings', { comic_mode: true })).json;
+  assert.equal(on.comic_mode, true);
+  assert.deepEqual(on.comic_counts, {
+    comics_read: 0,
+    comics_reading: 0,
+    comics_want: 0,
+    guides: 0,
+    guide_issues_read: 0,
+  });
+
+  const off = (await call('PUT', '/settings', { comic_mode: false })).json;
+  assert.equal(off.comic_mode, false);
+});
+
+test('quadrinhos ficam isolados da meta, estante, diário e estatísticas de livros', async () => {
+  await call('PUT', '/settings', { comic_mode: true, goal: 12 });
+
+  const book = (await call('POST', '/books', {
+    title: 'Dom Casmurro',
+    authors: 'Machado de Assis',
+    pages: 256,
+    status: 'want',
+  })).json;
+  await call('POST', `/books/${book.id}/logs`, { finished_on: '2026-05-10', rating: 10 });
+
+  const comic = (await call('POST', '/books', {
+    title: 'S.H.I.E.L.D.: Architects of Forever',
+    media_type: 'comic',
+    comic_format: 'tpb',
+    publisher: 'Marvel',
+    series_name: 'S.H.I.E.L.D.',
+    series_year: 2010,
+    issue_number: '#1-6',
+    issues_count: 6,
+    collects: 'S.H.I.E.L.D. (2010) #1-6',
+    credits: { writer: 'Jonathan Hickman', artist: 'Dustin Weaver', colorist: 'Christina Strain' },
+    characters: 'Leonardo da Vinci, Isaac Newton, Howard Stark',
+    universe: 'Universo 616',
+    pages: 192,
+    year: 2011,
+    status: 'reading',
+    owned_formats: ['cbz', 'subscription'],
+  })).json;
+
+  assert.equal(comic.media_type, 'comic');
+  assert.equal(comic.publisher, 'Marvel');
+  assert.deepEqual(comic.authors, ['Jonathan Hickman', 'Dustin Weaver']);
+  assert.deepEqual(comic.owned_formats, ['cbz', 'subscription']);
+
+  // Atualiza progresso por edição e valida limite.
+  const badIssue = await call('PATCH', `/books/${comic.id}`, { current_issue: 9 });
+  assert.equal(badIssue.status, 400);
+  const okIssue = (await call('PATCH', `/books/${comic.id}`, { current_issue: 3 })).json;
+  assert.equal(okIssue.current_issue, 3);
+
+  // Na tela inicial, HQ em leitura vai para `comics.reading` e não para `reading` de livros.
+  const home = (await call('GET', '/home')).json;
+  assert.equal(home.reading.length, 0);
+  assert.equal(home.comics.reading.length, 1);
+  assert.equal(home.comics.reading[0].id, comic.id);
+
+  // Concluir a HQ não altera a meta anual nem estatísticas de livros.
+  const comicLog = await call('POST', `/books/${comic.id}/logs`, { started_on: '2026-05-01', finished_on: '2026-05-12', rating: 9 });
+  assert.equal(comicLog.status, 200);
+  const profile = (await call('GET', '/profile')).json;
+  assert.equal(profile.counts.books, 1);
+  assert.equal(profile.goal.done, 1);
+  assert.equal(profile.comic_counts.comics_read, 1);
+
+  const bookShelf = (await call('GET', '/shelf?status=all')).json;
+  assert.deepEqual(bookShelf.map((b) => b.id), [book.id]);
+
+  const comicShelf = (await call('GET', '/comics/shelf?status=all&publisher=Marvel&character=Howard%20Stark')).json;
+  assert.deepEqual(comicShelf.map((b) => b.id), [comic.id]);
+
+  const bookStats = (await call('GET', '/stats?year=2026')).json;
+  assert.equal(bookStats.books, 1);
+  assert.equal(bookStats.pages, 256);
+
+  const comicStats = (await call('GET', '/comics/stats?year=2026')).json;
+  assert.equal(comicStats.comics_finished, 1);
+  assert.equal(comicStats.total_issues, 6);
+  assert.equal(comicStats.pages, 192);
+  assert.equal(comicStats.publishers[0].label, 'Marvel');
+
+  const bookDiary = (await call('GET', '/diary?year=2026')).json;
+  assert.equal(bookDiary.entries.length, 1);
+  assert.equal(bookDiary.entries[0].book.id, book.id);
+});
+
+test('livro existente pode ser convertido para quadrinho via PATCH', async () => {
+  const existing = (await call('POST', '/books', {
+    title: 'S. H. I. E. L. D.',
+    authors: 'Jonathan Hickman',
+    pages: 192,
+    status: 'want',
+  })).json;
+  assert.equal(existing.media_type, 'book');
+
+  const updated = (await call('PATCH', `/books/${existing.id}`, {
+    media_type: 'comic',
+    comic_format: 'tpb',
+    publisher: 'Marvel',
+    characters: ['Leonardo da Vinci', 'Galactus'],
+  })).json;
+  assert.equal(updated.media_type, 'comic');
+  assert.equal(updated.comic_format, 'tpb');
+  assert.equal(updated.publisher, 'Marvel');
+  assert.deepEqual(updated.characters, ['Leonardo da Vinci', 'Galactus']);
+
+  assert.equal((await call('GET', '/shelf?status=all')).json.length, 0);
+  assert.equal((await call('GET', '/comics/shelf?status=all')).json.length, 1);
+});
+
+test('guias prontos (Guerras Secretas, Doutor Destino e X-Men) instalam sem duplicar e acompanham progresso', async () => {
+  await call('PUT', '/settings', { comic_mode: true });
+  const presets = (await call('GET', '/comics/presets')).json;
+  assert.equal(presets.presets.length, 3);
+  assert.ok(presets.glossary.length >= 5);
+
+  const sw = (await call('POST', '/comics/guides/preset/hickman-secret-wars')).json;
+  assert.equal(sw.slug, 'hickman-secret-wars');
+  assert.equal(sw.arcs.length, 9);
+  assert.equal(sw.arcs[0].name, 'S.H.I.E.L.D.');
+  assert.equal(sw.arcs[8].name, 'Secret Wars');
+  assert.equal(sw.next_item.series_name, 'S.H.I.E.L.D.');
+  assert.equal(sw.next_item.issue_number, '1');
+  assert.ok(sw.optional_count > 20, 'Guerras Secretas preserva as edições opcionais marcadas com *');
+
+  // Reinstalar o mesmo preset é idempotente.
+  const swAgain = (await call('POST', '/comics/guides/preset/hickman-secret-wars')).json;
+  assert.equal(swAgain.id, sw.id);
+
+  // Marca primeira edição como lida.
+  const afterFirst = (await call('PATCH', `/comics/guides/${sw.id}/items/${sw.items[0].id}`, { read: true })).json;
+  assert.equal(afterFirst.read, 1);
+  assert.equal(afterFirst.next_item.issue_number, '2');
+
+  // Marca o arco S.H.I.E.L.D. inteiro em lote.
+  const afterArc = (await call('POST', `/comics/guides/${sw.id}/items/batch`, { arc: 'S.H.I.E.L.D.', read: true })).json;
+  assert.equal(afterArc.read, 13);
+  assert.equal(afterArc.next_item.arc, 'Secret Warriors');
+  assert.equal(afterArc.next_item.optional, false, 'next_item prioriza a próxima edição essencial');
+
+  // Estatísticas de quadrinhos refletem as 13 edições lidas no guia.
+  const stats = (await call('GET', '/comics/stats?year=all')).json;
+  assert.equal(stats.guide_issues_read, 13);
+  assert.equal(stats.total_issues, 13);
+
+  // Instala também Doutor Destino e X-Men.
+  const doom = (await call('POST', '/comics/guides/preset/doctor-doom-essentials')).json;
+  const xmen = (await call('POST', '/comics/guides/preset/xmen-starter')).json;
+  assert.ok(doom.total >= 10);
+  assert.ok(xmen.items.some((i) => i.series_name === 'House of X') && xmen.items.some((i) => i.series_name === 'Powers of X'));
+});
+
+test('parsers de texto e .cbl criam guias de leitura corretamente', async () => {
+  const parsed = parseReadingOrderText(`
+    # Arco: Avengers World
+    Avengers (2012) #1-3
+    New Avengers (2013) #1-2
+    Mighty Avengers (2007) #13, 18* | Não escrito por Hickman
+  `);
+  assert.equal(parsed.truncated, false);
+  assert.equal(parsed.items.length, 7);
+  assert.equal(parsed.items[0].arc, 'Avengers World');
+  assert.equal(parsed.items[0].series_name, 'Avengers');
+  assert.equal(parsed.items[0].series_year, 2012);
+  assert.equal(parsed.items[0].issue_number, '1');
+  assert.equal(parsed.items[5].optional, true);
+  assert.equal(parsed.items[5].issue_number, '13');
+  assert.equal(parsed.items[6].issue_number, '18');
+  assert.equal(parsed.items[6].note, 'Não escrito por Hickman');
+
+  const cbl = parseCblReadingList(`<?xml version="1.0"?>
+    <ReadingList>
+      <Name>Doctor Doom &amp; Fantastic Four</Name>
+      <Books>
+        <Book Series="Books of Doom" Number="1" Volume="2005" Year="2005" />
+        <Book Series="Books of Doom" Number="2" Volume="2005" Year="2005" />
+      </Books>
+    </ReadingList>
+  `);
+  assert.equal(cbl.title, 'Doctor Doom & Fantastic Four');
+  assert.equal(cbl.truncated, false);
+  assert.equal(cbl.items.length, 2);
+  assert.equal(cbl.items[1].series_year, 2005);
+
+  const created = (await call('POST', '/comics/guides', {
+    cbl_xml: `<ReadingList><Name>Teste CBL</Name><Books><Book Series="Secret Wars" Number="1" Volume="2015"/></Books></ReadingList>`,
+  })).json;
+  assert.equal(created.title, 'Teste CBL');
+  assert.equal(created.source, 'cbl');
+  assert.equal(created.total, 1);
+
+  const appended = (await call('PATCH', `/comics/guides/${created.id}`, {
+    append_text: 'Secret Wars (2015) #2-3',
+  })).json;
+  assert.equal(appended.total, 3);
+});
+
+test('busca na Open Library com sigla pontuada (s.h.i.e.l.d.) não injeta clássicos irrelevantes em português', async () => {
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.startsWith('https://itunes.apple.com/')) return Response.json({ results: [] });
+    const q = new URL(s).searchParams.get('q');
+    if (q.includes('language:por')) {
+      return Response.json({
+        docs: [
+          { key: '/works/OL1W', title: 'A Eneida', author_name: ['Virgílio'], editions: { docs: [{ title: 'A Eneida', language: ['por'] }] } },
+          { key: '/works/OL2W', title: 'Odisseia', author_name: ['Homero'], editions: { docs: [{ title: 'Odisseia', language: ['por'] }] } },
+        ],
+      });
+    }
+    return Response.json({
+      docs: [
+        { key: '/works/OL20442261W', title: 'S. H. I. E. L. D.', author_name: ['Jonathan Hickman'], first_publish_year: 2011 },
+        { key: '/works/OL19978927W', title: 'Deadpool', author_name: ['Gerry Duggan'], first_publish_year: 2014 },
+      ],
+    });
+  };
+  const results = await ol.searchBooks('s.h.i.e.l.d.');
+  assert.deepEqual(results.map((d) => d.title), ['S. H. I. E. L. D.', 'Deadpool']);
+});
+
+test('catálogo de quadrinhos consulta GCD e Apple Books Comics e importa série como guia ou HQ', async () => {
+  assert.deepEqual(parseComicQuery('Avengers (2012) #14'), { name: 'Avengers', year: 2012, issue: '14' });
+
+  const gcdHandler = async (url, opts) => {
+    const s = String(url);
+    if (s.startsWith('http://127.0.0.1:')) return realFetch(url, opts);
+    if (s.includes('comics.org/api/series/name/S.H.I.E.L.D.')) {
+      return Response.json({
+        results: [{
+          api_url: 'https://www.comics.org/api/series/46774/?format=json',
+          name: 'S.H.I.E.L.D.',
+          country: 'us',
+          language: 'en',
+          year_began: 2010,
+          year_ended: 2011,
+          publishing_format: 'limited series',
+          publisher: 'https://www.comics.org/api/publisher/78/?format=json',
+          issue_descriptors: ['1 [Cover A]', '1 [Variant]', '2 [Cover A]'],
+          active_issues: ['a', 'b', 'c'],
+        }],
+      });
+    }
+    if (s.includes('comics.org/api/series/46774/overview/')) {
+      return Response.json({
+        count: 2,
+        next: null,
+        results: [
+          {
+            issue_id: 744694,
+            number: '1',
+            publication_date: 'June 2010',
+            key_date: '2010-06-00',
+            longest_story: {
+              title: 'Chapter One',
+              page_count: '34.000',
+              script: 'Jonathan Hickman',
+              pencils: 'Dustin Weaver',
+              inks: 'Dustin Weaver',
+              colors: 'Christina Strain',
+              characters: 'Leonid; Leonardo da Vinci; Howard Stark',
+              synopsis: 'Leonid entra na irmandade.',
+            },
+          },
+          {
+            issue_id: 760887,
+            number: '2',
+            publication_date: 'August 2010',
+            key_date: '2010-08-00',
+            longest_story: {
+              title: 'Chapter Two',
+              page_count: '24.000',
+              script: 'Jonathan Hickman',
+              pencils: 'Dustin Weaver',
+              inks: 'Dustin Weaver',
+              colors: 'Christina Strain',
+              characters: 'Isaac Newton; Leonid',
+              synopsis: 'Newton revela seu plano.',
+            },
+          },
+        ],
+      });
+    }
+    if (s.includes('comics.org/api/series/46774/')) {
+      return Response.json({
+        api_url: 'https://www.comics.org/api/series/46774/?format=json',
+        name: 'S.H.I.E.L.D.',
+        country: 'us',
+        language: 'en',
+        year_began: 2010,
+        year_ended: 2011,
+        publishing_format: 'limited series',
+        publisher: 'https://www.comics.org/api/publisher/78/?format=json',
+      });
+    }
+    if (s.startsWith('https://itunes.apple.com/')) {
+      const isUs = s.includes('country=us');
+      return Response.json({
+        results: isUs ? [{
+          kind: 'ebook',
+          trackId: 1411043560,
+          trackName: 'S.H.I.E.L.D. By Hickman & Weaver',
+          artistName: 'Jonathan Hickman',
+          releaseDate: '2018-07-25T07:00:00Z',
+          genres: ['Graphic Novels', 'Books', 'Comics & Graphic Novels'],
+          description: 'Collects S.H.I.E.L.D. (2011) #1-4, #5-6. A Marvel modern classic.',
+        }] : [],
+      });
+    }
+    if (s.startsWith('https://openlibrary.org/')) {
+      return Response.json({ docs: [] });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  mockFetch = gcdHandler;
+  globalThis.fetch = gcdHandler;
+
+  const found = (await call('GET', '/comics/search?q=S.H.I.E.L.D.')).json;
+  assert.equal(found.series.length, 1);
+  assert.equal(found.series[0].publisher, 'Marvel');
+  assert.equal(found.series[0].issues_count, 2, 'conta apenas edições base sem duplicar variantes');
+  assert.equal(found.collected.length, 1);
+  assert.equal(found.collected[0].id, 'ap_us_1411043560');
+  assert.equal(found.collected[0].media_type, 'comic');
+  assert.equal(found.collected[0].publisher, 'Marvel');
+  assert.ok(found.collected[0].collects.includes('S.H.I.E.L.D. (2011) #1-4'));
+
+  // Importa série como guia de leitura.
+  const guide = (await call('POST', '/comics/from-gcd', { gcd_series_id: 46774, mode: 'guide' })).json;
+  assert.equal(guide.source, 'gcd');
+  assert.equal(guide.total, 2);
+  assert.equal(guide.items[0].title, 'Chapter One');
+
+  // Importa série como HQ na estante (idempotente).
+  const comic = (await call('POST', '/comics/from-gcd', { gcd_series_id: 46774, mode: 'book' })).json;
+  assert.equal(comic.id, 'gcd_s_46774');
+  assert.equal(comic.pages, 58);
+  assert.deepEqual(comic.credits.writer, ['Jonathan Hickman']);
+  assert.deepEqual(comic.credits.artist, ['Dustin Weaver']);
+  const comicAgain = (await call('POST', '/comics/from-gcd', { gcd_series_id: 46774, mode: 'book' })).json;
+  assert.equal(comicAgain.id, comic.id);
+});
+
+test('backup JSON exporta e restaura quadrinhos, guias de leitura e comic_mode de forma idempotente', async () => {
+  await call('PUT', '/settings', { comic_mode: true });
+  await call('POST', '/books', {
+    title: 'Books of Doom',
+    media_type: 'comic',
+    comic_format: 'tpb',
+    publisher: 'Marvel',
+    credits: { writer: 'Ed Brubaker', artist: 'Pablo Raimondi' },
+    characters: ['Doutor Destino'],
+    issues_count: 6,
+    current_issue: 2,
+    status: 'reading',
+    owned_formats: ['cbz'],
+  });
+  const guide = (await call('POST', '/comics/guides/preset/doctor-doom-essentials')).json;
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[0].id}`, { read: true, read_at: '2026-06-15' });
+
+  const exported = (await call('GET', '/export.json')).json;
+  assert.equal(exported.settings.comic_mode, '1');
+  assert.equal(exported.reading_guides.length, 1);
+  assert.ok(exported.reading_guide_items.some((i) => i.read_at === '2026-06-15'));
+
+  // Reimporta no mesmo banco: não duplica nada.
+  const reimp = await call('POST', '/import', exported);
+  assert.equal(reimp.status, 200);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM reading_guides').get().n, 1);
+
+  // Limpa tudo e restaura do backup.
+  db.exec('DELETE FROM reading_guide_items; DELETE FROM reading_guides; DELETE FROM shelf; DELETE FROM books; DELETE FROM settings;');
+  const restored = await call('POST', '/import', exported);
+  assert.equal(restored.status, 200);
+  assert.equal((await call('GET', '/profile')).json.comic_mode, true);
+  const restoredShelf = (await call('GET', '/comics/shelf?status=all')).json;
+  assert.equal(restoredShelf.length, 1);
+  assert.equal(restoredShelf[0].publisher, 'Marvel');
+  assert.equal(restoredShelf[0].current_issue, 2);
+  assert.deepEqual(restoredShelf[0].owned_formats, ['cbz']);
+  const restoredGuides = (await call('GET', '/comics/guides')).json;
+  assert.equal(restoredGuides.length, 1);
+  assert.equal(restoredGuides[0].read, 1);
+});
+
+test('migração v3 -> v4 adiciona colunas de quadrinhos e tabelas de guias sem perder livros existentes', () => {
+  const migDir = mkdtempSync(join(tmpdir(), 'orelha-mig-v4-'));
+  try {
+    const legacy = new DatabaseSync(join(migDir, 'orelha.sqlite'));
+    legacy.exec(`
+      CREATE TABLE books (
+        id TEXT PRIMARY KEY, ol_key TEXT UNIQUE, title TEXT NOT NULL, title_is_pt INTEGER NOT NULL DEFAULT 0,
+        original_title TEXT, subtitle TEXT, authors TEXT NOT NULL DEFAULT '[]', year INTEGER, pages INTEGER,
+        isbn TEXT, cover_id INTEGER, cover_isbn TEXT, cover_file TEXT, color TEXT, description TEXT,
+        subjects TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL DEFAULT 'openlibrary',
+        user_edited INTEGER NOT NULL DEFAULT 0, details_at TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE shelf (
+        book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+        status TEXT, liked INTEGER NOT NULL DEFAULT 0, current_page INTEGER, started_on TEXT,
+        owned_formats TEXT NOT NULL DEFAULT '[]', demo INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+      INSERT INTO books (id, title, authors) VALUES ('b1', 'Grande Sertão: Veredas', '["Guimarães Rosa"]');
+      INSERT INTO shelf (book_id, status) VALUES ('b1', 'read');
+      PRAGMA user_version = 3;
+    `);
+    legacy.close();
+
+    const script = `
+      import assert from 'node:assert/strict';
+      const { db } = await import('./server/db.js');
+      const lib = await import('./server/library.js');
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 4);
+      const book = lib.getBookRow('b1');
+      assert.equal(book.media_type, 'book');
+      const guide = lib.installPresetGuide('hickman-secret-wars');
+      assert.equal(guide.arcs.length, 9);
+      db.close();
+    `;
+    execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: join(import.meta.dirname, '..'),
+      env: { ...process.env, ORELHA_DATA_DIR: migDir, ORELHA_NO_ENRICH: '1', ORELHA_NO_QUOTES: '1' },
+      stdio: 'pipe',
+    });
+  } finally {
+    rmSync(migDir, { recursive: true, force: true });
+  }
+});
+
+test('cache de busca atualiza media_type sem corromper obras já na estante (#1)', async () => {
+  await call('PUT', '/settings', { comic_mode: true });
+  const sharedFetch = async (url, opts) => {
+    const s = String(url);
+    if (s.startsWith('http://127.0.0.1:')) return realFetch(url, opts);
+    if (s.includes('itunes.apple.com')) {
+      return Response.json({
+        results: [{
+          kind: 'ebook',
+          trackId: 9001,
+          trackName: 'Watchmen',
+          artistName: 'Alan Moore',
+          releaseDate: '2019-01-01T00:00:00Z',
+          genres: ['Comics & Graphic Novels', 'Books'],
+          description: 'A DC classic.',
+        }],
+      });
+    }
+    if (s.includes('openlibrary.org')) {
+      return Response.json({
+        docs: [{
+          key: '/works/OL9001W',
+          title: 'Watchmen',
+          author_name: ['Alan Moore'],
+          first_publish_year: 1986,
+        }],
+      });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  mockFetch = sharedFetch;
+  globalThis.fetch = sharedFetch;
+
+  // 1) Busca de HQ grava linha de cache como comic.
+  const comicRes = (await call('GET', '/comics/search?q=Watchmen&gcd=0')).json;
+  assert.ok(comicRes.collected.some((b) => b.media_type === 'comic'));
+
+  // 2) Busca de livros encontra a mesma obra (ainda só cache) e ajusta para book.
+  const bookRes = (await call('GET', '/search?q=Watchmen')).json;
+  const bookHit = bookRes.find((b) => b.title === 'Watchmen');
+  assert.ok(bookHit);
+  assert.equal(bookHit.media_type, 'book');
+
+  // 3) Usuário coloca Watchmen na estante de livros; nova busca de HQ não pode roubar o tipo.
+  await call('PUT', `/books/${bookHit.id}/shelf`, { status: 'want' });
+  await call('GET', '/comics/search?q=Watchmen&gcd=0');
+  const stored = lib.getBookRow(bookHit.id);
+  assert.equal(stored.media_type, 'book');
+  assert.equal((await call('GET', '/shelf?status=want')).json.length, 1);
+});
+
+test('marcar arco em lote preserva datas de leitura anteriores (#2)', async () => {
+  const sw = (await call('POST', '/comics/guides/preset/hickman-secret-wars')).json;
+  const first = sw.items[0];
+  await call('PATCH', `/comics/guides/${sw.id}/items/${first.id}`, { read_at: '2024-01-02' });
+
+  const afterArc = (await call('POST', `/comics/guides/${sw.id}/items/batch`, {
+    arc: 'S.H.I.E.L.D.',
+    read: true,
+    read_at: '2026-12-25',
+  })).json;
+  assert.equal(afterArc.items[0].read_at, '2024-01-02');
+  assert.equal(afterArc.items[1].read_at, '2026-12-25');
+
+  // Também preserva no lote por item_ids.
+  const itemA = sw.items[14];
+  const itemB = sw.items[15];
+  await call('PATCH', `/comics/guides/${sw.id}/items/${itemA.id}`, { read_at: '2024-03-10' });
+  const afterIds = (await call('POST', `/comics/guides/${sw.id}/items/batch`, {
+    item_ids: [itemA.id, itemB.id],
+    read: true,
+    read_at: '2026-12-25',
+  })).json;
+  assert.equal(afterIds.items.find((i) => i.id === itemA.id).read_at, '2024-03-10');
+  assert.equal(afterIds.items.find((i) => i.id === itemB.id).read_at, '2026-12-25');
+});
+
+test('projeção offline isola quadrinhos da meta, estante, diário e perfil de livros (#3)', () => {
+  const comic = {
+    id: 'c1',
+    title: 'Secret Wars',
+    authors: ['Jonathan Hickman'],
+    pages: 312,
+    media_type: 'comic',
+    comic_format: 'tpb',
+    publisher: 'Marvel',
+    status: 'want',
+    owned_formats: ['cbz'],
+  };
+  const snap = sync.bookSnapshot(comic);
+  assert.equal(snap.media_type, 'comic');
+
+  const shelfOp = {
+    op_id: 'op-1',
+    kind: 'shelf',
+    book_id: 'c1',
+    book_snapshot: snap,
+    payload: { status: 'reading', on_day: '2026-06-10' },
+    expected: { status: 'want' },
+  };
+  const logOp = {
+    op_id: 'op-2',
+    kind: 'log',
+    book_id: 'c1',
+    book_snapshot: { ...snap, status: 'reading' },
+    payload: { finished_on: '2026-06-15', rating: 10 },
+    meta: { had_log: false },
+    created_at: '2026-06-15 10:00:00',
+  };
+  const quoteOp = {
+    op_id: 'op-3',
+    kind: 'quote',
+    book_id: 'c1',
+    book_snapshot: snap,
+    payload: { text: 'Everything dies.', page: 12 },
+    created_at: '2026-06-15 10:01:00',
+  };
+
+  // Home: HQ em leitura entra em comics.reading, não em reading/goal/recent.
+  const home0 = {
+    has_books: false,
+    reading: [],
+    recent: [],
+    goal: { year: 2026, target: 12, done: 2 },
+    comics: { reading: [], guides: [] },
+  };
+  const homeReading = sync.applyPendingToPath('/home', home0, [shelfOp]);
+  assert.equal(homeReading.reading.length, 0);
+  assert.equal(homeReading.has_books, false);
+  assert.equal(homeReading.comics.reading.length, 1);
+  assert.equal(homeReading.comics.reading[0].id, 'c1');
+
+  const homeLogged = sync.applyPendingToPath('/home', homeReading, [logOp]);
+  assert.equal(homeLogged.reading.length, 0);
+  assert.equal(homeLogged.recent.length, 0);
+  assert.equal(homeLogged.goal.done, 2);
+  assert.equal(homeLogged.comics.reading.length, 0);
+
+  // Estante de livros ignora HQ; estante de HQs projeta HQ.
+  assert.equal(sync.applyPendingToPath('/shelf?status=all', [], [shelfOp]).length, 0);
+  const comicShelf = sync.applyPendingToPath('/comics/shelf?status=all', [], [shelfOp]);
+  assert.equal(comicShelf.length, 1);
+  assert.equal(comicShelf[0].status, 'reading');
+
+  // Diário e calendário de livros ignoram HQ.
+  const diary0 = { years: [2026], entries: [] };
+  assert.equal(sync.applyPendingToPath('/diary?year=2026', diary0, [logOp]).entries.length, 0);
+  const cal0 = { month: '2026-06', progress_days: [], finishes: [] };
+  assert.equal(sync.applyPendingToPath('/diary/calendar?month=2026-06', cal0, [logOp]).finishes.length, 0);
+
+  // Perfil mantém counts e goal de livros intocados e atualiza comic_counts.
+  const profile0 = {
+    counts: { books: 5, want: 3, reading: 1, quotes: 2, pages: 1200 },
+    comic_counts: { comics_read: 0, comics_reading: 0, comics_want: 1, guides: 0, guide_issues_read: 0 },
+    goal: { year: 2026, target: 12, done: 2 },
+    favorites: [null, null, null, null],
+  };
+  const profilePending = sync.applyPendingToPath('/profile', profile0, [shelfOp, logOp, quoteOp]);
+  assert.deepEqual(profilePending.counts, profile0.counts);
+  assert.equal(profilePending.goal.done, 2);
+  assert.equal(profilePending.comic_counts.comics_read, 1);
+  assert.equal(profilePending.comic_counts.comics_want, 0);
+  assert.equal(profilePending.comic_counts.comics_reading, 0);
+
+  // Confirmação online também respeita o isolamento.
+  const homeConfirmed = sync.patchDataWithConfirmed('/home', home0, shelfOp, { ...comic, status: 'reading' });
+  assert.equal(homeConfirmed.reading.length, 0);
+  assert.equal(homeConfirmed.comics.reading.length, 1);
+
+  assert.ok(sync.affectedPathsForOp(shelfOp).includes('/comics/shelf?status=all'));
+});
+
+test('restauração JSON não mescla HQ em livro homônimo e preserva colunas de HQ sobre cache (#4)', async () => {
+  await call('PUT', '/settings', { comic_mode: true });
+  const comic = (await call('POST', '/books', {
+    title: 'Watchmen',
+    authors: 'Alan Moore',
+    media_type: 'comic',
+    comic_format: 'hardcover',
+    publisher: 'DC',
+    characters: ['Rorschach', 'Dr. Manhattan'],
+    status: 'want',
+  })).json;
+  const exported = (await call('GET', '/export.json')).json;
+
+  // Banco destino já tem um LIVRO chamado Watchmen do mesmo autor.
+  db.exec('DELETE FROM shelf; DELETE FROM books;');
+  await call('POST', '/books', { title: 'Watchmen', authors: 'Alan Moore', status: 'read' });
+  await call('POST', '/import', exported);
+  assert.equal((await call('GET', '/shelf?status=all')).json.length, 1);
+  const comics = (await call('GET', '/comics/shelf?status=all')).json;
+  assert.equal(comics.length, 1);
+  assert.equal(comics[0].publisher, 'DC');
+
+  // Restaura uma HQ editada sobre linha de cache (mesmo id) gravada como livro.
+  db.exec('DELETE FROM shelf; DELETE FROM books;');
+  db.prepare(`INSERT INTO books (id, title, authors, media_type, user_edited) VALUES (?, 'Watchmen', '["Alan Moore"]', 'book', 0)`).run(comic.id);
+  await call('POST', '/import', exported);
+  const restored = lib.getBookRow(comic.id);
+  assert.equal(restored.media_type, 'comic');
+  assert.equal(restored.publisher, 'DC');
+  assert.equal(restored.comic_format, 'hardcover');
+  assert.deepEqual(JSON.parse(restored.characters), ['Rorschach', 'Dr. Manhattan']);
+});
+
+test('exportação e reimportação CSV preservam cbz, subscription e Tipo de obra (#5)', async () => {
+  await call('PUT', '/settings', { comic_mode: true });
+  await call('POST', '/books', {
+    title: 'Books of Doom',
+    authors: 'Ed Brubaker',
+    media_type: 'comic',
+    comic_format: 'tpb',
+    publisher: 'Marvel',
+    status: 'read',
+    owned_formats: ['physical', 'cbz', 'subscription'],
+  });
+  const csvRes = await call('GET', '/export.csv');
+  assert.equal(csvRes.status, 200);
+  assert.ok(csvRes.text.includes('Tipo de obra'));
+  assert.ok(csvRes.text.includes('Quadrinho'));
+  assert.ok(csvRes.text.includes('cbz'));
+  assert.ok(csvRes.text.includes('subscription'));
+
+  // Reimporta num banco vazio: volta como quadrinho, com os 3 formatos de posse, fora da estante de livros.
+  db.exec('DELETE FROM logs; DELETE FROM shelf; DELETE FROM books;');
+  const imp = await call('POST', '/import', csvRes.text);
+  assert.equal(imp.status, 200);
+  assert.equal((await call('GET', '/shelf?status=all')).json.length, 0);
+  const comics = (await call('GET', '/comics/shelf?status=all')).json;
+  assert.equal(comics.length, 1);
+  assert.equal(comics[0].media_type, 'comic');
+  assert.deepEqual([...comics[0].owned_formats].sort(), ['cbz', 'physical', 'subscription']);
+});
+
+test('GCD trata Spider-Man 2099, fallback de dois-pontos/ano, paginação, sem fetch de editora e 429 (#6, #7, #20)', async () => {
+  assert.deepEqual(parseComicQuery('Spider-Man 2099'), { name: 'Spider-Man 2099', year: null, issue: null });
+  assert.deepEqual(parseComicQuery('Spider-Man 2099 (1992)'), { name: 'Spider-Man 2099', year: 1992, issue: null });
+
+  const requestedUrls = [];
+  const fakeGcdFetch = async (url) => {
+    const s = String(url);
+    requestedUrls.push(s);
+    if (s.includes('/publisher/')) {
+      throw new Error('searchGcdSeries não deve consultar /publisher/ na busca');
+    }
+    if (s.includes('/series/name/Books%20of%20Doom/year/2005/')) {
+      return Response.json({ count: 0, next: null, results: [] });
+    }
+    if (s.includes('/series/name/Books%20of%20Doom/?format=json')) {
+      return Response.json({
+        count: 1,
+        next: null,
+        results: [{
+          api_url: 'https://www.comics.org/api/series/18000/?format=json',
+          name: 'Books of Doom',
+          country: 'us',
+          language: 'en',
+          year_began: 2006,
+          publishing_format: 'limited series',
+          publisher: 'https://www.comics.org/api/publisher/78/?format=json',
+          issue_descriptors: ['1', '2', '3', '4', '5', '6'],
+        }],
+      });
+    }
+    if (s.includes('/series/name/Ultimate%20Comics%3A%20Ultimates/year/2011/')) {
+      return Response.json({ count: 0, next: null, results: [] });
+    }
+    if (s.includes('/series/name/Ultimate%20Comics%20Ultimates/?format=json')) {
+      return Response.json({
+        count: 1,
+        next: null,
+        results: [{
+          api_url: 'https://www.comics.org/api/series/55000/?format=json',
+          name: 'Ultimate Comics Ultimates',
+          country: 'us',
+          language: 'en',
+          year_began: 2011,
+          publishing_format: 'ongoing series',
+          publisher: 'https://www.comics.org/api/publisher/78/?format=json',
+          issue_descriptors: ['1', '2'],
+        }],
+      });
+    }
+    if (s.includes('/series/name/Avengers/year/2012/?format=json') && !s.includes('page=2')) {
+      return Response.json({
+        count: 2,
+        next: 'https://www.comics.org/api/series/name/Avengers/year/2012/?format=json&page=2',
+        results: [{
+          api_url: 'https://www.comics.org/api/series/99001/?format=json',
+          name: 'Avengers',
+          country: 'ca',
+          language: 'fr',
+          year_began: 2012,
+          publishing_format: 'ongoing',
+          publisher: 'https://www.comics.org/api/publisher/99999/?format=json',
+          issue_descriptors: ['1'],
+        }],
+      });
+    }
+    if (s.includes('page=2')) {
+      return Response.json({
+        count: 2,
+        next: null,
+        results: [{
+          api_url: 'https://www.comics.org/api/series/99002/?format=json',
+          name: 'Avengers',
+          country: 'us',
+          language: 'en',
+          year_began: 2012,
+          publishing_format: 'ongoing series',
+          publisher: 'https://www.comics.org/api/publisher/78/?format=json',
+          issue_descriptors: ['1', '2', '3'],
+        }],
+      });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const doom = await searchGcdSeries('Books of Doom 2005', { fetchImpl: fakeGcdFetch });
+  assert.equal(doom.length, 1);
+  assert.equal(doom[0].year_began, 2006);
+
+  const ult = await searchGcdSeries('Ultimate Comics: Ultimates 2011', { fetchImpl: fakeGcdFetch });
+  assert.equal(ult.length, 1);
+  assert.equal(ult[0].name, 'Ultimate Comics Ultimates');
+
+  const av = await searchGcdSeries('Avengers 2012', { fetchImpl: fakeGcdFetch });
+  assert.equal(av[0].gcd_series_id, 99002);
+  assert.equal(av[0].country, 'us');
+  assert.ok(!requestedUrls.some((u) => u.includes('/publisher/')));
+
+  // 429 do GCD: busca devolve gcd_warning (sem virar vazio silencioso) e série responde 503.
+  let gcdHits = 0;
+  const rateLimitFetch = async (url, opts) => {
+    const s = String(url);
+    if (s.startsWith('http://127.0.0.1:')) return realFetch(url, opts);
+    if (s.includes('comics.org/api/')) {
+      gcdHits++;
+      return new Response('Too Many Requests', { status: 429, headers: { 'Retry-After': '1200' } });
+    }
+    if (s.includes('itunes.apple.com')) return Response.json({ results: [] });
+    if (s.includes('openlibrary.org')) return Response.json({ docs: [] });
+    return new Response('{}', { status: 404 });
+  };
+  mockFetch = rateLimitFetch;
+  globalThis.fetch = rateLimitFetch;
+
+  // gcd=0 nem encosta no GCD.
+  const skipGcd = (await call('GET', '/comics/search?q=Batman&gcd=0')).json;
+  assert.equal(gcdHits, 0);
+  assert.equal(skipGcd.gcd_warning, undefined);
+
+  // gcd=1 dispara 429, ativa cooldown e devolve aviso claro.
+  const hit429 = (await call('GET', '/comics/search?q=Batman&gcd=1')).json;
+  assert.equal(gcdHits, 1);
+  assert.ok(hit429.gcd_warning && hit429.gcd_warning.includes('Grand Comics Database'));
+
+  // Durante o cooldown, abrir série devolve 503 sem fazer nova requisição ao GCD.
+  const series503 = await call('GET', '/comics/gcd/series/46774');
+  assert.equal(series503.status, 503);
+  assert.equal(gcdHits, 1);
+});
+
+test('parsers resistem a entradas hostis sem travar nem lançar 500 e sinalizam truncamento (#8, #23)', async () => {
+  const t0 = Date.now();
+  const hostileCbl = `${'<Book Series="A" '.repeat(30_000)}${'<Name>'.repeat(10_000)}&#99999999;&#xD800;`;
+  const cbl = parseCblReadingList(hostileCbl);
+  assert.ok(Date.now() - t0 < 500, 'parser .cbl linear deve responder em poucos milissegundos');
+  assert.equal(cbl.items.length, 0);
+
+  const validInvalidEntity = parseCblReadingList('<ReadingList><Name>A &amp; B &#99999999;</Name><Books><Book Series="X-Men" Number="1"/></Books></ReadingList>');
+  assert.equal(validInvalidEntity.title, 'A & B &#99999999;');
+  assert.equal(validInvalidEntity.items.length, 1);
+
+  const t1 = Date.now();
+  const hugeRanges = `Avengers (2012) #${'1-250,'.repeat(500)}`;
+  const textRes = parseReadingOrderText(hugeRanges);
+  assert.ok(Date.now() - t1 < 500);
+  assert.equal(textRes.items.length, 600);
+  assert.equal(textRes.truncated, true);
+
+  const created = (await call('POST', '/comics/guides', {
+    title: 'Lista gigante',
+    raw_text: hugeRanges,
+  })).json;
+  assert.equal(created.total, 600);
+  assert.equal(created.truncated, true);
+});
+
+test('busca normal em português por radical ("conto") não é descartada pelo filtro de sigla (#10)', async () => {
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.startsWith('https://itunes.apple.com/')) return Response.json({ results: [] });
+    const q = new URL(s).searchParams.get('q');
+    if (q.includes('language:por')) {
+      return Response.json({
+        docs: [{
+          key: '/works/OL555W',
+          title: 'Contos fluminenses',
+          author_name: ['Machado de Assis'],
+          editions: { docs: [{ title: 'Contos fluminenses', language: ['por'] }] },
+        }],
+      });
+    }
+    return Response.json({ docs: [] });
+  };
+  const results = await ol.searchBooks('conto');
+  assert.deepEqual(results.map((d) => d.title), ['Contos fluminenses']);
+});
+
+test('current_issue valida teto na criação, ajusta ao reduzir issues_count e zera ao concluir ou mudar status (#14)', async () => {
+  const invalid = await call('POST', '/books', {
+    title: 'Mini',
+    media_type: 'comic',
+    issues_count: 5,
+    current_issue: 9,
+  });
+  assert.equal(invalid.status, 400);
+
+  const comic = (await call('POST', '/books', {
+    title: 'Mini',
+    media_type: 'comic',
+    issues_count: 10,
+    current_issue: 8,
+    status: 'reading',
+  })).json;
+  assert.equal(comic.current_issue, 8);
+
+  const clamped = (await call('PATCH', `/books/${comic.id}`, { issues_count: 5 })).json;
+  assert.equal(clamped.current_issue, 5);
+
+  const logRes = await call('POST', `/books/${comic.id}/logs`, { started_on: '2026-06-20', finished_on: '2026-07-01', rating: 8 });
+  assert.equal(logRes.status, 200);
+  const afterLog = (await call('GET', `/books/${comic.id}`)).json.book;
+  assert.equal(afterLog.current_issue, null);
+
+  await call('PUT', `/books/${comic.id}/shelf`, { status: 'reading' });
+  await call('PATCH', `/books/${comic.id}`, { current_issue: 3 });
+  const afterWant = (await call('PUT', `/books/${comic.id}/shelf`, { status: 'want' })).json;
+  assert.equal(afterWant.current_issue, null);
+});
+
+test('comicStats evita contagem dupla quando edição do guia está vinculada ao encadernado (#15)', async () => {
+  const tpb = (await call('POST', '/books', {
+    title: 'S.H.I.E.L.D. Vol. 1',
+    media_type: 'comic',
+    comic_format: 'tpb',
+    issues_count: 3,
+    status: 'want',
+  })).json;
+  await call('POST', `/books/${tpb.id}/logs`, { finished_on: '2026-08-05', rating: 9 });
+
+  const guide = (await call('POST', '/comics/guides', {
+    title: 'Teste dedup',
+    items: [
+      { series_name: 'S.H.I.E.L.D.', issue_number: '1', book_id: tpb.id, read_at: '2026-08-01' },
+      { series_name: 'S.H.I.E.L.D.', issue_number: '2', book_id: tpb.id, read_at: '2026-08-02' },
+      { series_name: 'S.H.I.E.L.D.', issue_number: '3', book_id: tpb.id, read_at: '2026-08-03' },
+    ],
+  })).json;
+  assert.equal(guide.read, 3);
+
+  const stats = (await call('GET', '/comics/stats?year=2026')).json;
+  assert.equal(stats.guide_issues_read, 3);
+  assert.equal(stats.shelf_issues_read, 0);
+  assert.equal(stats.total_issues, 3);
+});
+
+test('trechos de HQ não vazam para tela inicial, contagem de livros nem /quotes com modo desligado (#17)', async () => {
+  await call('PUT', '/settings', { quote_source: 'own', comic_mode: false });
+  const comic = (await call('POST', '/books', {
+    title: 'Secret Wars',
+    media_type: 'comic',
+    status: 'want',
+  })).json;
+  await call('POST', `/books/${comic.id}/quotes`, { text: 'Everything dies.', page: 10 });
+
+  const home = (await call('GET', '/home')).json;
+  assert.equal(home.quote, null);
+  const profile = (await call('GET', '/profile')).json;
+  assert.equal(profile.counts.quotes, 0);
+  const quotesOff = (await call('GET', '/quotes')).json;
+  assert.equal(quotesOff.length, 0);
+
+  await call('PUT', '/settings', { comic_mode: true });
+  const quotesOn = (await call('GET', '/quotes')).json;
+  assert.equal(quotesOn.length, 1);
+  assert.equal((await call('GET', '/profile')).json.counts.quotes, 0);
+});
+
+test('validação de nota na criação de guia (#21), gcd_issue_id ausente (#22) e precisão de Guerras Secretas', async () => {
+  const badRating = await call('POST', '/comics/guides', {
+    title: 'Nota inválida',
+    items: [{ series_name: 'X-Men', issue_number: '1', rating: 11 }],
+  });
+  assert.equal(badRating.status, 400);
+
+  mockFetch = async (url, opts) => {
+    const s = String(url);
+    if (s.startsWith('http://127.0.0.1:')) return realFetch(url, opts);
+    if (s.includes('/series/46774/overview/')) {
+      return Response.json({ count: 1, next: null, results: [{ issue_id: 744694, number: '1', longest_story: { title: 'Ch 1' } }] });
+    }
+    if (s.includes('/series/46774/')) {
+      return Response.json({ api_url: 'https://www.comics.org/api/series/46774/?format=json', name: 'S.H.I.E.L.D.', year_began: 2010 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  const missingIssue = await call('POST', '/comics/from-gcd', { gcd_series_id: 46774, gcd_issue_id: 99999999 });
+  assert.equal(missingIssue.status, 404);
+
+  const sw = (await call('POST', '/comics/guides/preset/hickman-secret-wars')).json;
+  assert.ok(sw.items.some((i) => i.series_name === 'S.H.I.E.L.D.: Infinity'));
+  assert.ok(sw.items.some((i) => i.series_name === 'Dark Reign: The List - Secret Warriors'));
+  assert.ok(sw.items.some((i) => i.series_name === 'Fantastic Four' && i.issue_number === '605.1'));
+  const aw1 = sw.items.find((i) => i.series_name === 'Avengers World' && i.issue_number === '1');
+  const aw6 = sw.items.find((i) => i.series_name === 'Avengers World' && i.issue_number === '6');
+  assert.ok(aw1.note.includes('coescrito por Jonathan Hickman'));
+  assert.ok(aw6.note.includes('não escrito por Hickman'));
+});

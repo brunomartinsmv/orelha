@@ -91,11 +91,37 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
   route('GET', '/api/home', () => lib.home());
   route('GET', '/api/discover', () => lib.discover());
   route('GET', '/api/profile', () => lib.profile());
-  route('GET', '/api/shelf', ({ query }) => lib.shelfList({ status: query.get('status'), q: query.get('q') }));
-  route('GET', '/api/diary', ({ query }) => lib.diary({ year: query.get('year') }));
-  route('GET', '/api/diary/calendar', ({ query }) => lib.diaryCalendar(query.get('month')));
+  route('GET', '/api/shelf', ({ query }) => lib.shelfList({ status: query.get('status'), q: query.get('q'), media: query.get('media') || 'book' }));
+  route('GET', '/api/diary', ({ query }) => lib.diary({ year: query.get('year'), media: query.get('media') || 'book' }));
+  route('GET', '/api/diary/calendar', ({ query }) => lib.diaryCalendar(query.get('month'), { media: query.get('media') || 'book' }));
   route('GET', '/api/stats', ({ query }) => lib.stats({ year: query.get('year') }));
   route('GET', '/api/quotes', () => lib.allQuotes());
+
+  // Modo quadrinhos
+  route('GET', '/api/comics/search', ({ query }) => lib.searchComics(query.get('q'), {
+    fetchImpl,
+    includeGcd: query.get('gcd') !== '0',
+  }));
+  route('GET', '/api/comics/gcd/series/:id', ({ params }) => lib.getGcdSeries(id(params.id), { fetchImpl }));
+  route('POST', '/api/comics/from-gcd', ({ body }) => lib.importFromGcd(body, { fetchImpl }));
+  route('GET', '/api/comics/shelf', ({ query }) => lib.comicShelfList({
+    status: query.get('status'),
+    q: query.get('q'),
+    publisher: query.get('publisher'),
+    format: query.get('format'),
+    character: query.get('character'),
+  }));
+  route('GET', '/api/comics/stats', ({ query }) => lib.comicStats({ year: query.get('year') }));
+  route('GET', '/api/comics/presets', () => lib.listPresetGuides());
+  route('GET', '/api/comics/guides', () => lib.listReadingGuides());
+  route('POST', '/api/comics/guides', ({ body }) => lib.createReadingGuide(body));
+  route('POST', '/api/comics/guides/preset/:slug', ({ params }) => lib.installPresetGuide(params.slug));
+  route('GET', '/api/comics/guides/:id', ({ params }) => lib.getReadingGuide(id(params.id)));
+  route('PATCH', '/api/comics/guides/:id', ({ params, body }) => lib.updateReadingGuide(id(params.id), body));
+  route('DELETE', '/api/comics/guides/:id', ({ params }) => lib.deleteReadingGuide(id(params.id)));
+  route('POST', '/api/comics/guides/:id/items/batch', ({ params, body }) => lib.batchUpdateGuideItems(id(params.id), body));
+  route('PATCH', '/api/comics/guides/:id/items/:itemId', ({ params, body }) => lib.updateGuideItem(id(params.id), id(params.itemId), body));
+  route('DELETE', '/api/comics/guides/:id/items/:itemId', ({ params }) => lib.deleteGuideItem(id(params.id), id(params.itemId)));
 
   route('POST', '/api/books', ({ body }) => lib.createManualBook(body));
   route('GET', '/api/books/:id', ({ params }) => lib.bookPage(params.id));

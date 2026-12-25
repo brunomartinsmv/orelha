@@ -13,7 +13,7 @@ const SEQUENCE_MS = 1500;
 const EDITABLE = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
 
 // `singleKeys` desligado mantém apenas Ctrl+K / Cmd+K: teclas soltas atrapalham quem usa controle por voz.
-export function createShortcuts({ now = () => Date.now(), singleKeys = () => true, blocked = () => false } = {}) {
+export function createShortcuts({ now = () => Date.now(), singleKeys = () => true, blocked = () => false, comicMode = () => false } = {}) {
   let goUntil = 0;
 
   return function resolve(event) {
@@ -28,6 +28,7 @@ export function createShortcuts({ now = () => Date.now(), singleKeys = () => tru
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && key === 'k') return { type: 'search' };
     if (event.ctrlKey || event.metaKey || event.altKey || !singleKeys()) return null;
 
+    if (pendingGo && key === 'q' && comicMode()) return { type: 'go', path: '/quadrinhos' };
     if (pendingGo && Object.hasOwn(GO_TO, key)) return { type: 'go', path: GO_TO[key][0] };
     if (key === '/') return { type: 'search' };
     if (key === '?') return { type: 'help' };

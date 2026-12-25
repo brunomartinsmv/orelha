@@ -30,10 +30,14 @@ import { presentLoan } from './library/loans.js';
 import { bookCollections } from './library/collections.js';
 import { goal, hasDemoData, readingTime } from './library/stats.js';
 import { ownDailyQuote } from './library/diary.js';
-import { homeQuoteSource, readingTimerEnabled } from './library/settings.js';
+import { homeQuoteSource, readingTimerEnabled, comicModeEnabled } from './library/settings.js';
+import { homeComics } from './library/comics.js';
 
 export {
   OWNED_FORMATS,
+  COMIC_OWNED_FORMATS,
+  ALL_OWNED_FORMATS,
+  COMIC_FORMATS,
   parseOwnedFormats,
   HttpError,
   presentBook,
@@ -102,6 +106,25 @@ export {
   clearDemoData,
 } from './library/stats.js';
 
+export {
+  searchLocalComics,
+  searchComics,
+  getGcdSeries,
+  importFromGcd,
+  comicShelfList,
+  listPresetGuides,
+  listReadingGuides,
+  getReadingGuide,
+  installPresetGuide,
+  createReadingGuide,
+  updateReadingGuide,
+  deleteReadingGuide,
+  updateGuideItem,
+  batchUpdateGuideItems,
+  deleteGuideItem,
+  comicStats,
+} from './library/comics.js';
+
 // ---- Página do livro e recomendações relacionadas ----
 
 export async function bookPage(id) {
@@ -128,6 +151,9 @@ export async function bookPage(id) {
     quotes: db.prepare('SELECT * FROM quotes WHERE book_id = ? ORDER BY COALESCE(page, 999999), id').all(id),
     lists: db.prepare('SELECT l.id, l.title FROM lists l JOIN list_items i ON i.list_id = l.id WHERE i.book_id = ?').all(id),
     collections: bookCollections(id),
+    guides: db.prepare(`SELECT DISTINCT g.id, g.title FROM reading_guides g
+      JOIN reading_guide_items i ON i.guide_id = g.id WHERE i.book_id = ? ORDER BY g.title COLLATE NOCASE`).all(id),
+    comic_mode: comicModeEnabled(),
     favorite_slot: db.prepare('SELECT slot FROM favorites WHERE book_id = ?').get(id)?.slot ?? null,
     community: await community,
   };
@@ -345,9 +371,11 @@ function readingEstimate(book, progress, day, after) {
   };
 }
 
-export function shelfList({ status, q }) {
+export function shelfList({ status, q, media = 'book' }) {
   const where = [`(s.status IS NOT NULL OR s.owned_formats != '[]' OR ls.book_id IS NOT NULL OR al.id IS NOT NULL)`];
   const args = [];
+  if (media === 'comic') where.push(`b.media_type = 'comic'`);
+  else if (media !== 'all') where.push(`b.media_type = 'book'`);
   if (status === 'lent') {
     where.push('al.id IS NOT NULL');
   } else if (status && status !== 'all') {
@@ -390,7 +418,7 @@ export async function home() {
     LEFT JOIN log_stats ls ON ls.book_id = b.id
     LEFT JOIN latest_rating lr ON lr.book_id = b.id
     LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
-    WHERE s.status = 'reading'
+    WHERE b.media_type = 'book' AND s.status = 'reading'
     ORDER BY s.started_on IS NULL, s.started_on DESC, b.title`).all();
 
   const readingIds = readingRows.map((r) => r.id);
@@ -441,22 +469,36 @@ export async function home() {
     return { ...presentBook(row), reading_estimate: readingEstimate(row, progress, day, after) };
   });
 
-  const recentLogs = db.prepare(`SELECT * FROM logs WHERE finished_on IS NOT NULL ORDER BY finished_on DESC, id DESC LIMIT 10`).all();
+  const recentLogs = db.prepare(`SELECT l.* FROM logs l JOIN books b ON b.id = l.book_id
+    WHERE b.media_type = 'book' AND l.finished_on IS NOT NULL ORDER BY l.finished_on DESC, l.id DESC LIMIT 10`).all();
   const recentBooks = getBookRowsMap(recentLogs.map((l) => l.book_id));
   const recent = recentLogs.map((l) => ({ ...presentLog(l), book: presentBook(recentBooks.get(l.book_id)) }));
 
   const quote = (homeQuoteSource() === 'own' ? ownDailyQuote(day) : null) ?? await wikiquoteOfTheDay();
 
-  const hasBooks = !!db.prepare(`SELECT 1 FROM shelf WHERE status IS NOT NULL UNION SELECT 1 FROM logs LIMIT 1`).get();
-  return { name: getSetting('name', 'Leitor'), reading, recent, quote, has_books: hasBooks, goal: goal(), reading_timer: readingTimerEnabled(), demo: hasDemoData() };
+  const hasBooks = !!db.prepare(`SELECT 1 FROM shelf s JOIN books b ON b.id = s.book_id WHERE b.media_type = 'book' AND s.status IS NOT NULL
+    UNION SELECT 1 FROM logs l JOIN books b ON b.id = l.book_id WHERE b.media_type = 'book' LIMIT 1`).get();
+  const comicsOn = comicModeEnabled();
+  return {
+    name: getSetting('name', 'Leitor'),
+    reading,
+    recent,
+    quote,
+    has_books: hasBooks,
+    goal: goal(),
+    reading_timer: readingTimerEnabled(),
+    comic_mode: comicsOn,
+    comics: comicsOn ? homeComics() : null,
+    demo: hasDemoData(),
+  };
 }
 
 async function wikiquoteOfTheDay() {
   const candidates = db.prepare(`SELECT b.id, b.title, b.original_title, b.authors, s.status
     FROM books b
     LEFT JOIN shelf s ON s.book_id = b.id
-    WHERE s.status IN ('reading', 'read')
-      OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id AND l.finished_on IS NOT NULL)
+    WHERE b.media_type = 'book' AND (s.status IN ('reading', 'read')
+      OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id AND l.finished_on IS NOT NULL))
     ORDER BY b.id`).all().map((r) => ({
       id: r.id,
       title: r.title,
@@ -473,7 +515,8 @@ function shelfBooks() {
     SELECT b.id, b.ol_key, b.title, b.original_title, b.authors, b.subjects, s.status, lr.my_rating
     FROM books b
     JOIN shelf s ON s.book_id = b.id
-    LEFT JOIN latest_rating lr ON lr.book_id = b.id`).all().map((row) => ({
+    LEFT JOIN latest_rating lr ON lr.book_id = b.id
+    WHERE b.media_type = 'book'`).all().map((row) => ({
     id: row.id,
     ol_key: row.ol_key,
     title: row.title,

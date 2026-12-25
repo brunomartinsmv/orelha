@@ -55,10 +55,12 @@ const FIELDS = {
   },
   reading_timer: { key: 'reading_timer', parse: parseFlag },
   apple_covers: { key: 'apple_covers', parse: parseFlag },
+  comic_mode: { key: 'comic_mode', parse: parseFlag },
 };
 
 export const readingTimerEnabled = () => getSetting('reading_timer') === '1';
 export const appleCoversEnabled = () => getSetting('apple_covers') === '1';
+export const comicModeEnabled = () => getSetting('comic_mode') === '1';
 
 export function updateSettings(body) {
   const updates = Object.entries(FIELDS)

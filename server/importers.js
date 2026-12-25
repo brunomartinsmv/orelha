@@ -3,7 +3,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { COVERS_DIR, db, transaction } from './db.js';
-import { HttpError, OWNED_FORMATS, parseOwnedFormats } from './library.js';
+import { ALL_OWNED_FORMATS, COMIC_FORMATS, HttpError, OWNED_FORMATS, parseOwnedFormats } from './library.js';
 import { importSettings } from './library/settings.js';
 import { importKindle, isKindleClippings } from './kindle.js';
 import * as ol from './openlibrary.js';
@@ -22,7 +22,7 @@ function mergeOwnedFormats(bookId, formats) {
   db.prepare('INSERT INTO shelf (book_id) VALUES (?) ON CONFLICT(book_id) DO NOTHING').run(bookId);
   const curShelf = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
   const existing = parseOwnedFormats(curShelf?.owned_formats);
-  const merged = OWNED_FORMATS.filter((f) => existing.includes(f) || formats.includes(f));
+  const merged = ALL_OWNED_FORMATS.filter((f) => existing.includes(f) || formats.includes(f));
   const next = JSON.stringify(merged);
   if (next !== curShelf?.owned_formats) {
     db.prepare('UPDATE shelf SET owned_formats = ? WHERE book_id = ?').run(next, bookId);
@@ -220,6 +220,11 @@ const OWNED_MAP = {
   audio: 'audio',
   audiobook: 'audio',
   audiolivro: 'audio',
+  cbz: 'cbz',
+  cbr: 'cbz',
+  'cbz cbr': 'cbz',
+  subscription: 'subscription',
+  assinatura: 'subscription',
 };
 function parseOwnedCell(v) {
   if (!v) return [];
@@ -227,8 +232,12 @@ function parseOwnedCell(v) {
   for (const token of String(v).split(/[,;|]/).map(norm).filter(Boolean)) {
     if (OWNED_MAP[token]) set.add(OWNED_MAP[token]);
   }
-  return OWNED_FORMATS.filter((f) => set.has(f));
+  return ALL_OWNED_FORMATS.filter((f) => set.has(f));
 }
+const parseMediaTypeCell = (v) => {
+  const n = norm(v);
+  return (n === 'comic' || n === 'quadrinho' || n === 'hq' || n === 'gibi') ? 'comic' : 'book';
+};
 const parseBool = (v) => ['1', 'true', 'sim', 'yes', 's'].includes(norm(v)) ? 1 : 0;
 const parsePositiveInt = (v) => {
   const n = Number(String(v ?? '').trim());
@@ -357,6 +366,7 @@ function fromPortugueseCsv(r) {
     reread: parseBool(get('releitura')) || shelf.reread,
     liked: parseBool(get('marcou', 'favorito', 'curtiu')) || shelf.liked,
     format: parseFormat(get('formato', 'tipo', 'midia')),
+    media_type: parseMediaTypeCell(get('tipo de obra', 'media_type', 'media type')),
     owned_formats: parseOwnedCell(get('posse', 'tenho', 'owned', 'owned formats')),
     loan_borrower: unescapeCsvCell(get('emprestado para', 'borrower')) || null,
     loan_lent_on: normalizeDate(get('emprestado em', 'data emprestimo', 'data do emprestimo', 'lent on')),
@@ -396,15 +406,20 @@ function createBookIndex() {
     list.push(row);
     byPrefix.set(key, list);
   };
-  for (const row of db.prepare('SELECT id, title, authors, isbn FROM books').all()) add(row);
+  for (const row of db.prepare('SELECT id, title, authors, isbn, media_type FROM books').all()) add(row);
   const find = (item) => {
+    const wantedType = item.media_type === 'comic' ? 'comic' : 'book';
     const itemIsbnKey = isbnCanonicalKey(item.isbn);
-    if (itemIsbnKey && byIsbn.has(itemIsbnKey)) return byIsbn.get(itemIsbnKey).id;
+    if (itemIsbnKey && byIsbn.has(itemIsbnKey)) {
+      const hit = byIsbn.get(itemIsbnKey);
+      if ((hit.media_type || 'book') === wantedType) return hit.id;
+    }
     const key = titlePrefixKey(item.title);
     if (!key) return null;
     const author = titleKey(item.authors?.[0] || '');
     const candidates = byPrefix.get(key) || [];
     return candidates.find((c) => {
+      if ((c.media_type || 'book') !== wantedType) return false;
       const cIsbnKey = isbnCanonicalKey(c.isbn);
       if (itemIsbnKey && cIsbnKey && itemIsbnKey !== cIsbnKey) return false;
       const firstAuthor = titleKey((Array.isArray(c.authors) ? c.authors : parseJsonArray(c.authors))[0] || '');
@@ -457,12 +472,13 @@ export function importCsv(text) {
       );
       const effectiveStatus = item.status || (hasLog ? 'read' : null);
 
-      let bookId = bookIndex.find({ title, authors, isbn: item.isbn });
+      const mediaType = item.media_type === 'comic' ? 'comic' : 'book';
+      let bookId = bookIndex.find({ title, authors, isbn: item.isbn, media_type: mediaType });
       if (!bookId) {
         bookId = `b_${randomUUID().slice(0, 12)}`;
-        db.prepare(`INSERT INTO books (id, title, authors, year, pages, isbn, cover_isbn, source) VALUES (?, ?, ?, ?, ?, ?, ?, 'import')`)
-          .run(bookId, title, JSON.stringify(authors), item.year, item.pages, item.isbn, item.isbn);
-        bookIndex.add({ id: bookId, title, authors, isbn: item.isbn });
+        db.prepare(`INSERT INTO books (id, title, authors, year, pages, isbn, cover_isbn, media_type, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'import')`)
+          .run(bookId, title, JSON.stringify(authors), item.year, item.pages, item.isbn, item.isbn, mediaType);
+        bookIndex.add({ id: bookId, title, authors, isbn: item.isbn, media_type: mediaType });
         result.books_added++;
       }
       db.prepare('INSERT INTO shelf (book_id) VALUES (?) ON CONFLICT(book_id) DO NOTHING').run(bookId);
@@ -578,6 +594,7 @@ export function importCsv(text) {
 
 const VALID_STATUS = new Set(['want', 'reading', 'read', 'dropped']);
 const VALID_FORMAT = new Set(['paper', 'ebook', 'audio']);
+const VALID_COMIC_FORMAT = new Set(COMIC_FORMATS);
 const VALID_COVER_FILE = /^up-[0-9a-f-]+\.(jpg|png|webp)$/;
 const VALID_BOOK_ID = /^[A-Za-z0-9_.:-]{1,80}$/;
 
@@ -661,6 +678,7 @@ export function importOrelhaJson(data) {
     const preexistingBooksByOl = new Map(preexistingBooks.filter((b) => b.ol_key).map((b) => [b.ol_key, b]));
     const preexistingBooksMeta = preexistingBooks.map((b) => ({
       row: b,
+      mediaType: b.media_type === 'comic' ? 'comic' : 'book',
       isbnKey: isbnCanonicalKey(b.isbn),
       prefixKey: titlePrefixKey(b.title),
       firstAuthor: titleKey(parseJsonArray(b.authors)[0] || ''),
@@ -710,6 +728,20 @@ export function importOrelhaJson(data) {
       const userEdited = raw.user_edited ? 1 : 0;
       const detailsAt = typeof raw.details_at === 'string' ? raw.details_at.trim().slice(0, 40) : null;
       const createdAt = safeTimestamp(raw.created_at);
+      const mediaType = raw.media_type === 'comic' ? 'comic' : 'book';
+      const comicFormat = typeof raw.comic_format === 'string' && VALID_COMIC_FORMAT.has(raw.comic_format) ? raw.comic_format : null;
+      const publisher = raw.publisher ? String(raw.publisher).trim().slice(0, 80) : null;
+      const seriesName = raw.series_name ? String(raw.series_name).trim().slice(0, 160) : null;
+      const seriesYear = safeInt(raw.series_year, { min: 1900, max: 2100 });
+      const issueNumber = raw.issue_number ? String(raw.issue_number).trim().slice(0, 32) : null;
+      const issuesCount = safeInt(raw.issues_count, { min: 1 });
+      const currentIssue = safeInt(raw.current_issue, { min: 0 });
+      const collects = raw.collects ? String(raw.collects).trim().slice(0, 300) : null;
+      const creditsJson = typeof raw.credits_json === 'string' && raw.credits_json.trim() ? raw.credits_json.trim().slice(0, 2000) : null;
+      const characters = parseJsonArray(raw.characters, { maxItem: 80, maxLen: 30 });
+      const universe = raw.universe ? String(raw.universe).trim().slice(0, 80) : null;
+      const gcdSeriesId = safeInt(raw.gcd_series_id, { min: 1 });
+      const gcdIssueId = safeInt(raw.gcd_issue_id, { min: 1 });
 
       // Só casa contra livros preexistentes ainda não reivindicados e que não pertençam (por ID/ol_key) a outro item do backup.
       let existing = null;
@@ -723,12 +755,13 @@ export function importOrelhaJson(data) {
       if (!existing && olKey) existing = takeIfFree(preexistingBooksByOl.get(olKey), { allowReservedOl: true });
       if (!existing && isbnKey) {
         const isbnCandidates = preexistingBooksByIsbn.get(isbnKey) || [];
-        existing = isbnCandidates.find((m) => takeIfFree(m.row))?.row || null;
+        existing = isbnCandidates.find((m) => m.mediaType === mediaType && takeIfFree(m.row))?.row || null;
       }
       if (!existing) {
         const firstAuthor = titleKey(authors[0] || '');
         const prefixCandidates = preexistingBooksByPrefix.get(titlePrefixKey(title)) || [];
         existing = prefixCandidates.find((m) => {
+          if (m.mediaType !== mediaType) return false;
           if (!takeIfFree(m.row)) return false;
           if (isbnKey && m.isbnKey && isbnKey !== m.isbnKey) return false;
           return sameTitle(m.row.title, title) && m.firstAuthor === firstAuthor;
@@ -750,13 +783,23 @@ export function importOrelhaJson(data) {
               authors = ?, year = ?, pages = ?, isbn = ?,
               cover_id = COALESCE(cover_id, ?), cover_isbn = ?,
               cover_file = COALESCE(cover_file, ?), color = COALESCE(?, color),
-              description = ?, subjects = ?, user_edited = 1, details_at = COALESCE(?, details_at)
+              description = ?, subjects = ?,
+              media_type = ?, comic_format = ?, publisher = ?, series_name = ?, series_year = ?,
+              issue_number = ?, issues_count = ?, current_issue = ?, collects = ?,
+              credits_json = ?, characters = ?, universe = ?,
+              gcd_series_id = COALESCE(?, gcd_series_id), gcd_issue_id = COALESCE(?, gcd_issue_id),
+              user_edited = 1, details_at = COALESCE(?, details_at)
             WHERE id = ?`)
             .run(
               title, raw.title_is_pt ? 1 : 0, originalTitle, subtitle,
               JSON.stringify(authors), year, pages, isbn,
               coverId, coverIsbn, coverFile, color,
-              description, JSON.stringify(subjects), detailsAt,
+              description, JSON.stringify(subjects),
+              mediaType, comicFormat, publisher, seriesName, seriesYear,
+              issueNumber, issuesCount, currentIssue, collects,
+              creditsJson, JSON.stringify(characters), universe,
+              gcdSeriesId, gcdIssueId,
+              detailsAt,
               existing.id,
             );
         } else {
@@ -770,9 +813,28 @@ export function importOrelhaJson(data) {
               cover_file = COALESCE(cover_file, ?),
               color = COALESCE(color, ?),
               description = COALESCE(description, ?),
-              subjects = CASE WHEN subjects = '[]' THEN ? ELSE subjects END
+              subjects = CASE WHEN subjects = '[]' THEN ? ELSE subjects END,
+              media_type = CASE WHEN media_type = 'book' AND ? = 'comic' THEN 'comic' ELSE media_type END,
+              comic_format = COALESCE(comic_format, ?),
+              publisher = COALESCE(publisher, ?),
+              series_name = COALESCE(series_name, ?),
+              series_year = COALESCE(series_year, ?),
+              issue_number = COALESCE(issue_number, ?),
+              issues_count = COALESCE(issues_count, ?),
+              current_issue = COALESCE(current_issue, ?),
+              collects = COALESCE(collects, ?),
+              credits_json = COALESCE(credits_json, ?),
+              characters = CASE WHEN characters = '[]' THEN ? ELSE characters END,
+              universe = COALESCE(universe, ?),
+              gcd_series_id = COALESCE(gcd_series_id, ?),
+              gcd_issue_id = COALESCE(gcd_issue_id, ?)
             WHERE id = ?`)
-            .run(subtitle, year, pages, isbn, coverId, coverIsbn, coverFile, color, description, JSON.stringify(subjects), existing.id);
+            .run(
+              subtitle, year, pages, isbn, coverId, coverIsbn, coverFile, color, description, JSON.stringify(subjects),
+              mediaType, comicFormat, publisher, seriesName, seriesYear, issueNumber, issuesCount, currentIssue,
+              collects, creditsJson, JSON.stringify(characters), universe, gcdSeriesId, gcdIssueId,
+              existing.id,
+            );
         }
         continue;
       }
@@ -783,12 +845,18 @@ export function importOrelhaJson(data) {
       const source = typeof raw.source === 'string' && raw.source.trim() ? raw.source.trim().slice(0, 40) : 'import';
       db.prepare(`INSERT INTO books (
           id, ol_key, title, title_is_pt, original_title, subtitle, authors, year, pages,
-          isbn, cover_id, cover_isbn, cover_file, color, description, subjects, source, user_edited, details_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`)
+          isbn, cover_id, cover_isbn, cover_file, color, description, subjects,
+          media_type, comic_format, publisher, series_name, series_year, issue_number,
+          issues_count, current_issue, collects, credits_json, characters, universe,
+          gcd_series_id, gcd_issue_id, source, user_edited, details_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`)
         .run(
           newId, safeOlKey, title, raw.title_is_pt ? 1 : 0, originalTitle, subtitle,
           JSON.stringify(authors), year, pages, isbn, coverId, coverIsbn, coverFile, color,
-          description, JSON.stringify(subjects), source, userEdited, detailsAt, createdAt,
+          description, JSON.stringify(subjects),
+          mediaType, comicFormat, publisher, seriesName, seriesYear, issueNumber,
+          issuesCount, currentIssue, collects, creditsJson, JSON.stringify(characters), universe,
+          gcdSeriesId, gcdIssueId, source, userEdited, detailsAt, createdAt,
         );
       usedTargetBookIds.add(newId);
       if (oldId) bookIdMap.set(oldId, newId);
@@ -821,7 +889,7 @@ export function importOrelhaJson(data) {
         const finalStatus = cur.status ?? status;
         const allowRunning = finalStatus === 'reading' || finalStatus === 'dropped';
         const curOwned = parseOwnedFormats(cur.owned_formats);
-        const mergedOwned = OWNED_FORMATS.filter((f) => curOwned.includes(f) || owned.includes(f));
+        const mergedOwned = ALL_OWNED_FORMATS.filter((f) => curOwned.includes(f) || owned.includes(f));
         db.prepare(`UPDATE shelf SET
             status = ?,
             liked = MAX(liked, ?),
@@ -1316,6 +1384,86 @@ export function importOrelhaJson(data) {
       db.prepare(`INSERT INTO loans (book_id, borrower, lent_on, returned_on, notes, demo, created_at)
         VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`)
         .run(item.bookId, item.borrower, item.lentOn, item.returnedOn, item.notes, item.demo, item.createdAt);
+    }
+
+    // Restaura guias de leitura de quadrinhos de forma idempotente.
+    const rawGuides = Array.isArray(data.reading_guides) ? data.reading_guides : [];
+    const preexistingGuides = db.prepare('SELECT * FROM reading_guides').all();
+    const usedGuideIds = new Set();
+    const guideIdMap = new Map();
+    const mergedGuideIds = new Set();
+    for (const g of rawGuides) {
+      const title = g?.title ? String(g.title).trim().slice(0, 140) : '';
+      if (!title) { result.skipped++; continue; }
+      const slug = typeof g.slug === 'string' && g.slug.trim() ? g.slug.trim().slice(0, 80) : null;
+      const subtitle = g.subtitle ? String(g.subtitle).trim().slice(0, 160) : null;
+      const desc = g.description ? String(g.description).trim().slice(0, 1000) : null;
+      const publisher = g.publisher ? String(g.publisher).trim().slice(0, 80) : null;
+      const creator = g.creator ? String(g.creator).trim().slice(0, 140) : null;
+      const characters = parseJsonArray(g.characters, { maxItem: 80, maxLen: 30 });
+      const source = ['manual', 'preset', 'cbl', 'gcd'].includes(g.source) ? g.source : 'manual';
+      const demo = g.demo ? 1 : 0;
+      const createdAt = safeTimestamp(g.created_at);
+      const srcKey = listKey(g.id);
+
+      const match = (slug && preexistingGuides.find((x) => !usedGuideIds.has(x.id) && x.slug === slug))
+        || preexistingGuides.find((x) => !usedGuideIds.has(x.id) && x.title.toLowerCase() === title.toLowerCase() && x.source === source)
+        || null;
+      if (match) {
+        usedGuideIds.add(match.id);
+        mergedGuideIds.add(match.id);
+        if (srcKey !== null) guideIdMap.set(srcKey, match.id);
+      } else {
+        const safeSlug = slug && !db.prepare('SELECT 1 FROM reading_guides WHERE slug = ?').get(slug) ? slug : null;
+        const { lastInsertRowid } = db.prepare(`INSERT INTO reading_guides
+            (slug, title, subtitle, description, publisher, creator, characters, source, demo, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`)
+          .run(safeSlug, title, subtitle, desc, publisher, creator, JSON.stringify(characters), source, demo, createdAt);
+        const newId = Number(lastInsertRowid);
+        usedGuideIds.add(newId);
+        if (srcKey !== null) guideIdMap.set(srcKey, newId);
+      }
+    }
+
+    const rawGuideItems = Array.isArray(data.reading_guide_items) ? [...data.reading_guide_items] : [];
+    rawGuideItems.sort((a, b) => (safeInt(a?.position) ?? 0) - (safeInt(b?.position) ?? 0));
+    for (const it of rawGuideItems) {
+      const srcGuide = listKey(it?.guide_id);
+      const guideId = srcGuide !== null ? guideIdMap.get(srcGuide) : null;
+      const series = it?.series_name ? String(it.series_name).trim().slice(0, 160) : '';
+      const issueNum = it?.issue_number ? String(it.issue_number).trim().slice(0, 24) : '';
+      if (!guideId || !series || !issueNum) { result.skipped++; continue; }
+      const pos = safeInt(it.position) ?? 0;
+      const arc = it.arc ? String(it.arc).trim().slice(0, 120) : null;
+      const arcOrder = safeInt(it.arc_order, { min: 0 }) ?? 0;
+      const seriesYear = safeInt(it.series_year, { min: 1900, max: 2100 });
+      const title = it.title ? String(it.title).trim().slice(0, 200) : null;
+      const collectedIn = it.collected_in ? String(it.collected_in).trim().slice(0, 160) : null;
+      const optional = it.optional ? 1 : 0;
+      const note = it.note ? String(it.note).trim().slice(0, 240) : null;
+      const bookId = it.book_id ? (bookIdMap.get(safeBookId(it.book_id)) ?? null) : null;
+      const readAt = normalizeDate(it.read_at);
+      const rating = safeRating(it.rating);
+      const gcdSeriesId = safeInt(it.gcd_series_id, { min: 1 });
+      const gcdIssueId = safeInt(it.gcd_issue_id, { min: 1 });
+
+      if (mergedGuideIds.has(guideId)) {
+        const exists = db.prepare(`SELECT id, read_at, rating, book_id FROM reading_guide_items
+          WHERE guide_id = ? AND lower(series_name) = lower(?) AND issue_number = ? AND COALESCE(series_year, 0) = COALESCE(?, 0) LIMIT 1`)
+          .get(guideId, series, issueNum, seriesYear);
+        if (exists) {
+          db.prepare(`UPDATE reading_guide_items SET
+              read_at = COALESCE(read_at, ?),
+              rating = COALESCE(rating, ?),
+              book_id = COALESCE(book_id, ?)
+            WHERE id = ?`).run(readAt, rating, bookId, exists.id);
+          continue;
+        }
+      }
+      db.prepare(`INSERT INTO reading_guide_items
+          (guide_id, position, arc, arc_order, series_name, series_year, issue_number, title, collected_in, optional, note, book_id, read_at, rating, gcd_series_id, gcd_issue_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(guideId, pos, arc, arcOrder, series, seriesYear, issueNum, title, collectedIn, optional, note, bookId, readAt, rating, gcdSeriesId, gcdIssueId);
     }
   });
 
