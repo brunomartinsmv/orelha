@@ -7,7 +7,6 @@ const DAY = 86_400_000;
 const CHUNK_SIZE = 15;
 const DEFAULT_WAIT_MS = 1000;
 const key = (title) => `wikiquote:page:v1:${title}`;
-const normalize = (text) => compactKey(text);
 const pending = new Map();
 let retryAfter = 0;
 
@@ -37,17 +36,17 @@ function bookTitles(book) {
 // Só aceita a página da obra com autor identificado, ou trechos vinculados à obra na página do autor.
 export function extractQuotes(page, book) {
   if (!page?.text) return [];
-  const pageKey = normalize(page.title);
+  const pageKey = compactKey(page.title);
   if (!pageKey) return [];
-  const titles = bookTitles(book).map(normalize).filter(Boolean);
-  const authors = (book.authors || []).map(normalize).filter(Boolean);
-  const lead = normalize(plain(page.text.split(/^==/m)[0]));
+  const titles = bookTitles(book).map(compactKey).filter(Boolean);
+  const authors = (book.authors || []).map(compactKey).filter(Boolean);
+  const lead = compactKey(plain(page.text.split(/^==/m)[0]));
   const workPage = titles.includes(pageKey) && authors.some((a) => lead.includes(a));
   const authorPage = authors.includes(pageKey);
   if (!workPage && !authorPage) return [];
 
   const matchesTitle = (text) => {
-    const k = normalize(plain(text).replace(/\s*\(\d{4}\)\s*$/, ''));
+    const k = compactKey(plain(text).replace(/\s*\(\d{4}\)\s*$/, ''));
     return !!k && titles.includes(k);
   };
   const headings = [];
@@ -80,7 +79,7 @@ export function extractQuotes(page, book) {
       const level = heading[1].length;
       while (headings.length && headings.at(-1).level >= level) headings.pop();
       const label = plain(heading[2]);
-      const labelKey = normalize(label);
+      const labelKey = compactKey(label);
       headings.push({ level, inWork: matchesTitle(label), blocked: /atribuid|semfont|apocrif|duvid|^sobre|naoverific|disputad|incorret|vertambem|vejatambem|ligac|referenc|bibliograf|^notas$/.test(labelKey) });
     } else if (/^\*[^*]/.test(line)) {
       flush();

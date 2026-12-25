@@ -1,10 +1,10 @@
 import { html, useMemo, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, fold, invalidate, navigate, num, ownedSummary, plural, queueShelfStatus, STATUS, toast, useFetch, usePageTitle } from '../lib.js';
+import { act, api, authorLine, fold, invalidate, moveOrderItem, navigate, num, ownedSummary, plural, queueShelfUpdate, STATUS, toast, useFetch, usePageTitle } from '../lib.js';
 import { computeForecast, formatCalendarSpan, formatFinishDate, formatReadingTime } from '../forecast.js';
 import { Cover, ErrorBox, Icon, PageHeader, Sheet } from '../ui.js';
 import { BookPickerSheet, MissingPagesSheet } from '../sheets.js';
 
-export function CollectionFormSheet({ collection = null, onClose, onSaved }) {
+export function CollectionFormSheet({ collection = null, onClose }) {
   const editing = !!collection;
   const [title, setTitle] = useState(collection?.title || '');
   const [author, setAuthor] = useState(collection?.author || '');
@@ -25,8 +25,7 @@ export function CollectionFormSheet({ collection = null, onClose, onSaved }) {
     setSaving(false);
     if (result) {
       onClose();
-      if (onSaved) onSaved(result);
-      else if (!editing) navigate(`/colecoes/${result.id}`);
+      if (!editing) navigate(`/colecoes/${result.id}`);
     }
   };
 
@@ -211,19 +210,7 @@ export function CollectionView({ id }) {
       });
     }
   };
-  const move = async (index, delta) => {
-    if (reordering) return;
-    const order = collection.books.map((b) => b.id);
-    const target = index + delta;
-    if (target < 0 || target >= order.length) return;
-    [order[index], order[target]] = [order[target], order[index]];
-    setReordering(true);
-    try {
-      await act(() => api(`/collections/${id}`, { method: 'PATCH', body: { order } }));
-    } finally {
-      setReordering(false);
-    }
-  };
+  const move = (index, delta) => moveOrderItem(collection.books, index, delta, `/collections/${id}`, reordering, setReordering);
   const wantAllMissing = async () => {
     if (wantingAll) return;
     setWantingAll(true);
@@ -249,7 +236,7 @@ export function CollectionView({ id }) {
     if (savingIds.has(book.id)) return;
     setSavingIds((prev) => new Set(prev).add(book.id));
     try {
-      const res = await queueShelfStatus(book, 'want');
+      const res = await queueShelfUpdate(book, { status: 'want' });
       if (res.status === 'synced' || res.status === 'queued') {
         toast(res.status === 'synced' ? 'Guardado em Quero ler.' : 'Salvo na fila de sincronização.');
       } else {

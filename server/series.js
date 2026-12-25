@@ -1,6 +1,7 @@
 // Descoberta e atualização de séries/coleções via Wikidata e Open Library, com cache em SQLite.
 import { createHash } from 'node:crypto';
 import { db } from './db.js';
+import { fetchJson, sleep } from './fetch-json.js';
 import {
   OL_EDITION_RE,
   OL_SERIES_RE,
@@ -11,7 +12,6 @@ import {
   sameTitle,
   titlePrefixKey,
 } from './text.js';
-import { USER_AGENT } from './version.js';
 
 const HOUR = 3600_000;
 const SERIES_TTL = 7 * 24 * HOUR;
@@ -19,52 +19,16 @@ const EDITION_TTL = 30 * 24 * HOUR;
 const MAX_SERIES_ITEMS = 100;
 
 const QID_RE = /^Q\d+$/;
-const inFlight = new Map();
-
-export const foldTitle = foldText;
-export { authorsMatch };
-
-const titlePrefix = (text) => titlePrefixKey(text);
 
 function volumeKeyOf(item) {
   if (item.itemId && QID_RE.test(item.itemId)) return `wd:${item.itemId}`;
   if (item.olKey && (OL_WORK_RE.test(item.olKey) || OL_EDITION_RE.test(item.olKey))) return `ol:${item.olKey}`;
-  const t = foldTitle(item.enTitle || item.title);
+  const t = foldText(item.enTitle || item.title);
   return t ? `title:${t}` : null;
 }
 
-async function fetchCachedJson(url, { ttlMs = SERIES_TTL, forceRefresh = false, headers = {}, fetchImpl = globalThis.fetch, cacheKey = `series:${url}` } = {}) {
-  const cached = db.prepare('SELECT value, expires_at FROM api_cache WHERE key = ?').get(cacheKey);
-  if (!forceRefresh && cached && cached.expires_at > Date.now()) {
-    return JSON.parse(cached.value);
-  }
-  const canCoalesce = fetchImpl === globalThis.fetch && !forceRefresh;
-  if (canCoalesce && inFlight.has(cacheKey)) return inFlight.get(cacheKey);
-
-  const task = (async () => {
-    try {
-      const res = await fetchImpl(url, {
-        headers: { 'User-Agent': USER_AGENT, Accept: 'application/json', ...headers },
-        signal: AbortSignal.timeout(12_000),
-      });
-      if (res.status === 404) return null;
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      db.prepare(`INSERT INTO api_cache (key, value, expires_at) VALUES (?, ?, ?)
-                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`)
-        .run(cacheKey, JSON.stringify(data), Date.now() + ttlMs);
-      return data;
-    } catch {
-      if (!forceRefresh && cached) return JSON.parse(cached.value);
-      return null;
-    } finally {
-      if (canCoalesce) inFlight.delete(cacheKey);
-    }
-  })();
-
-  if (canCoalesce) inFlight.set(cacheKey, task);
-  return task;
-}
+const fetchSeriesJson = (url, { ttlMs = SERIES_TTL, cacheKey = `series:${url}`, ...opts } = {}) =>
+  fetchJson(url, ttlMs, { cacheKey, returnNullOnError: true, ...opts });
 
 function parseNumericOrdinal(value) {
   if (value === null || value === undefined) return null;
@@ -98,7 +62,7 @@ function sortRawVolumes(items) {
 function dedupeRawVolumes(items, seedOlKey = null) {
   const byTitle = new Map();
   for (const item of items) {
-    const key = foldTitle(item.enTitle || item.title) || item.itemId || item.olKey;
+    const key = foldText(item.enTitle || item.title) || item.itemId || item.olKey;
     if (!key) continue;
     const prev = byTitle.get(key);
     if (!prev) {
@@ -256,7 +220,7 @@ export async function fetchWikidataSeriesByOlKey(olKey, { forceRefresh = false, 
   if (!olKey || !OL_WORK_RE.test(olKey)) return null;
   const sparql = buildWikidataQuery(`?work wdt:P648 "${olKey}" . ?work wdt:P179 ?series .`);
   const url = `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`;
-  const data = await fetchCachedJson(url, {
+  const data = await fetchSeriesJson(url, {
     ttlMs: SERIES_TTL,
     forceRefresh,
     headers: { Accept: 'application/sparql-results+json' },
@@ -269,7 +233,7 @@ export async function fetchWikidataSeriesById(qid, { forceRefresh = false, fetch
   if (!qid || !QID_RE.test(qid)) return null;
   const sparql = buildWikidataQuery(`BIND(wd:${qid} AS ?series)`);
   const url = `https://query.wikidata.org/sparql?format=json&query=${encodeURIComponent(sparql)}`;
-  const data = await fetchCachedJson(url, {
+  const data = await fetchSeriesJson(url, {
     ttlMs: SERIES_TTL,
     forceRefresh,
     headers: { Accept: 'application/sparql-results+json' },
@@ -289,8 +253,8 @@ function extractPtSeriesName(description) {
 export async function fetchOpenLibrarySeriesById(seriesId, { seedOlKey = null, forceRefresh = false, fetchImpl = globalThis.fetch } = {}) {
   if (!seriesId || !OL_SERIES_RE.test(seriesId)) return null;
   const [meta, seeds] = await Promise.all([
-    fetchCachedJson(`https://openlibrary.org/series/${seriesId}.json`, { ttlMs: SERIES_TTL, forceRefresh, fetchImpl }),
-    fetchCachedJson(`https://openlibrary.org/series/${seriesId}/seeds.json`, { ttlMs: SERIES_TTL, forceRefresh, fetchImpl }),
+    fetchSeriesJson(`https://openlibrary.org/series/${seriesId}.json`, { ttlMs: SERIES_TTL, forceRefresh, fetchImpl }),
+    fetchSeriesJson(`https://openlibrary.org/series/${seriesId}/seeds.json`, { ttlMs: SERIES_TTL, forceRefresh, fetchImpl }),
   ]);
   const entries = (seeds?.entries || [])
     .map((entry, idx) => {
@@ -326,7 +290,7 @@ export async function fetchOpenLibrarySeriesByWork(olKey, { forceRefresh = false
   if (!olKey || !OL_WORK_RE.test(olKey)) return null;
   const workUrl = `https://openlibrary.org/works/${olKey}.json`;
   // Compartilha a mesma chave de cache usada por openlibrary.js para evitar buscas/entradas duplicadas.
-  const work = await fetchCachedJson(workUrl, { ttlMs: SERIES_TTL, forceRefresh, fetchImpl, cacheKey: workUrl });
+  const work = await fetchSeriesJson(workUrl, { ttlMs: SERIES_TTL, forceRefresh, fetchImpl, cacheKey: workUrl });
   const rawSeries = Array.isArray(work?.series) ? work.series : [];
   for (const entry of rawSeries) {
     const key = typeof entry === 'string' ? entry : entry?.series?.key;
@@ -341,7 +305,7 @@ export async function fetchOpenLibrarySeriesByWork(olKey, { forceRefresh = false
 
 export async function resolveEditionToWork(editionKey, { fetchImpl = globalThis.fetch } = {}) {
   if (!editionKey || !OL_EDITION_RE.test(editionKey)) return null;
-  const ed = await fetchCachedJson(`https://openlibrary.org/books/${editionKey}.json`, { ttlMs: EDITION_TTL, fetchImpl });
+  const ed = await fetchSeriesJson(`https://openlibrary.org/books/${editionKey}.json`, { ttlMs: EDITION_TTL, fetchImpl });
   const key = ed?.works?.[0]?.key;
   const m = String(key || '').match(/^\/works\/(OL\d+W)$/);
   return m ? m[1] : null;
@@ -373,11 +337,6 @@ export async function fetchRawSeriesByExternalKey(externalKey, { forceRefresh = 
   return null;
 }
 
-const sleep = (ms) => new Promise((resolve) => {
-  const timer = setTimeout(resolve, ms);
-  timer.unref?.();
-});
-
 async function mapBatched(items, size, fn, { delayMs = 0, shouldDelay = null } = {}) {
   const out = [];
   for (let i = 0; i < items.length; i += size) {
@@ -392,13 +351,13 @@ async function mapBatched(items, size, fn, { delayMs = 0, shouldDelay = null } =
 }
 
 function stableSeriesBookId(item, fallbackAuthor) {
-  const basis = item.itemId || item.olKey || `${foldTitle(item.title)}|${foldTitle(item.authors?.[0] || fallbackAuthor || '')}`;
+  const basis = item.itemId || item.olKey || `${foldText(item.title)}|${foldText(item.authors?.[0] || fallbackAuthor || '')}`;
   return `s_${createHash('sha256').update(basis).digest('hex').slice(0, 12)}`;
 }
 
 function exactTitleMatch(a, b) {
-  const na = foldTitle(a);
-  const nb = foldTitle(b);
+  const na = foldText(a);
+  const nb = foldText(b);
   return !!na && na === nb;
 }
 
@@ -449,10 +408,10 @@ function createLocalBookIndex() {
     if (entry.ol_key && !byOlKey.has(entry.ol_key)) byOlKey.set(entry.ol_key, entry);
     if (entry.isbnKey) pushToMap(byIsbn, entry.isbnKey, entry);
 
-    const exactKeys = new Set([foldTitle(entry.title), foldTitle(entry.original_title)].filter(Boolean));
+    const exactKeys = new Set([foldText(entry.title), foldText(entry.original_title)].filter(Boolean));
     for (const k of exactKeys) pushToMap(byTitle, k, entry);
 
-    const prefixKeys = new Set([titlePrefix(entry.title), titlePrefix(entry.original_title)].filter(Boolean));
+    const prefixKeys = new Set([titlePrefixKey(entry.title), titlePrefixKey(entry.original_title)].filter(Boolean));
     for (const k of prefixKeys) pushToMap(byPrefix, k, entry);
   }
 
@@ -481,12 +440,12 @@ function findLocalBookMatch(index, { workKey, workKeys = [], isbn, titles, autho
 
   const candidateSet = new Set();
   for (const t of wantedTitles) {
-    const exactKey = foldTitle(t);
+    const exactKey = foldText(t);
     if (exactKey) {
       for (const row of index.byTitle.get(exactKey) || []) candidateSet.add(row);
     }
     if (allowPrefix) {
-      const pKey = titlePrefix(t);
+      const pKey = titlePrefixKey(t);
       if (pKey) {
         for (const row of index.byPrefix.get(pKey) || []) candidateSet.add(row);
       }
@@ -592,11 +551,11 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
   // prefixo (ex.: "Mistborn: ..."), casamento local por prefixo fica ambíguo e é desabilitado para esse prefixo.
   const prefixCounts = new Map();
   for (const entry of prepared) {
-    const prefixes = new Set(entry.itemTitles.map(titlePrefix).filter(Boolean));
+    const prefixes = new Set(entry.itemTitles.map((t) => titlePrefixKey(t)).filter(Boolean));
     for (const p of prefixes) prefixCounts.set(p, (prefixCounts.get(p) || 0) + 1);
   }
   const allowsPrefixFor = (titles) => titles.every((t) => {
-    const p = titlePrefix(t);
+    const p = titlePrefixKey(t);
     return !p || (prefixCounts.get(p) || 0) <= 1;
   });
 
@@ -678,7 +637,7 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
     let bookId = initialMatches[i];
 
     const enrichPtTitle = (doc) => {
-      const hasDistinctPt = item.title && item.enTitle && foldTitle(item.title) !== foldTitle(item.enTitle);
+      const hasDistinctPt = item.title && item.enTitle && foldText(item.title) !== foldText(item.enTitle);
       return !doc.title_is_pt && hasDistinctPt
         ? { ...doc, title: item.title, title_is_pt: 1, original_title: doc.title }
         : doc;
@@ -723,7 +682,7 @@ export async function resolveSeriesBooks(rawSeries, { seedBook = null, olModule,
       if (redirectedLocal) {
         bookId = redirectedLocal;
       } else {
-        const originalTitle = item.enTitle && foldTitle(item.enTitle) !== foldTitle(item.title) ? item.enTitle : null;
+        const originalTitle = item.enTitle && foldText(item.enTitle) !== foldText(item.title) ? item.enTitle : null;
         const titleIsPt = originalTitle ? 1 : 0;
         db.prepare(`INSERT OR IGNORE INTO books (id, title, title_is_pt, original_title, authors, year, source)
                     VALUES (?, ?, ?, ?, ?, ?, ?)`)

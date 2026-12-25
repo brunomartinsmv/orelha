@@ -149,6 +149,46 @@ test('searchBooks escapa ":" na query, mescla pt e coalesce requisições in-fli
   assert.deepEqual(b, a);
 });
 
+test('mescla PT em searchBooks preserva year, isbn, cover_id e subjects quando ptDoc não os traz', async (t) => {
+  db.exec('DELETE FROM api_cache');
+  withFetch(t, async (url) => {
+    const s = String(url);
+    if (s.startsWith('https://itunes.apple.com/')) return jsonResponse({ results: [] });
+    const q = new URL(url).searchParams.get('q');
+    if (q.includes('language:por')) {
+      return jsonResponse({
+        docs: [{
+          key: '/works/OL150W',
+          title: 'Dune',
+          author_name: ['Frank Herbert'],
+          editions: { docs: [{ title: 'Duna', language: ['por'] }] },
+        }],
+      });
+    }
+    return jsonResponse({
+      docs: [{
+        key: '/works/OL150W',
+        title: 'Dune',
+        author_name: ['Frank Herbert'],
+        first_publish_year: 1965,
+        number_of_pages_median: 680,
+        isbn: ['9780441172719'],
+        cover_i: 4242,
+        subject: ['Science fiction', 'Ecology'],
+      }],
+    });
+  });
+
+  const [book] = await ol.searchBooks('Dune');
+  assert.equal(book.title, 'Duna');
+  assert.equal(book.title_is_pt, 1);
+  assert.equal(book.year, 1965);
+  assert.equal(book.pages, 680);
+  assert.equal(book.isbn, '9780441172719');
+  assert.equal(book.cover_id, 4242);
+  assert.deepEqual(book.subjects, ['Science fiction', 'Ecology']);
+});
+
 test('fetchJson faz retry com backoff curto em 429/503', async (t) => {
   db.exec('DELETE FROM api_cache');
   let attempts = 0;

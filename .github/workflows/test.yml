@@ -23,4 +23,4 @@ jobs:
           node-version: 24
       - run: npm test
       - name: Sintaxe dos scripts de serviço
-        run: bash -n scripts/servico.sh && bash -n scripts/servico-linux.sh
+        run: bash -n scripts/servico-common.sh && bash -n scripts/servico.sh && bash -n scripts/servico-linux.sh

@@ -657,11 +657,9 @@
       const peekScrim = document.getElementById('peek-scrim');
       const peekStage = document.querySelector('.peek-stage');
       const peekBook = document.getElementById('peek-book');
-      const peekCover = document.getElementById('peek-cover');
       const peekCoverAuthor = document.getElementById('peek-cover-author');
       const peekCoverTitle = document.getElementById('peek-cover-title');
       const peekCoverYear = document.getElementById('peek-cover-year');
-      const peekSpine = document.getElementById('peek-spine');
       const peekSpineTitle = document.getElementById('peek-spine-title');
       const peekPage = document.getElementById('peek-page');
       const peekTitle = document.getElementById('peek-title');
@@ -1051,13 +1049,25 @@
       }
 
       const copyBtn = document.getElementById('copy-cmd');
+      const cmdLines = document.querySelector('.cmd-lines');
+      let copyResetTimer = null;
       copyBtn.addEventListener('click', async () => {
         const cmd = 'git clone https://github.com/brunomartinsmv/orelha.git\ncd orelha\nnpm run demo\nnpm start';
+        clearTimeout(copyResetTimer);
         try {
           await navigator.clipboard.writeText(cmd);
           copyBtn.textContent = 'Copiado';
-          setTimeout(() => { copyBtn.textContent = 'Copiar comandos'; }, 1800);
-        } catch {}
+        } catch {
+          if (cmdLines && window.getSelection) {
+            const range = document.createRange();
+            range.selectNodeContents(cmdLines);
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          copyBtn.textContent = 'Selecione manualmente';
+        }
+        copyResetTimer = setTimeout(() => { copyBtn.textContent = 'Copiar comandos'; }, 1800);
       });
     })();
   </script>

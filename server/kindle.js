@@ -90,9 +90,14 @@ export function mergeExtended(highlights) {
   return kept;
 }
 
-const isOwned = `(EXISTS (SELECT 1 FROM shelf s WHERE s.book_id = b.id) OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
+const isOwned = `(b.source IN ('manual', 'import')
+  OR EXISTS (SELECT 1 FROM shelf s WHERE s.book_id = b.id) OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
   OR EXISTS (SELECT 1 FROM quotes q WHERE q.book_id = b.id) OR EXISTS (SELECT 1 FROM list_items li WHERE li.book_id = b.id)
-  OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.book_id = b.id))`;
+  OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.book_id = b.id)
+  OR EXISTS (SELECT 1 FROM favorites f WHERE f.book_id = b.id)
+  OR EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = b.id)
+  OR EXISTS (SELECT 1 FROM progress p WHERE p.book_id = b.id)
+  OR EXISTS (SELECT 1 FROM drops d WHERE d.book_id = b.id))`;
 
 // Só associa quando há uma opção; em caso de dúvida devolve `ambiguous` e o leitor decide.
 function findBook(books, { title, authors }) {
@@ -142,7 +147,7 @@ export function importKindle(text) {
         if (shorter) {
           // O trecho curto já está no caderno: troca pelo estendido, a menos que o leitor o tenha editado.
           if (shorter.row.text === shorter.text) {
-            db.prepare('UPDATE quotes SET text = ?, page = ?, source_key = ? WHERE id = ?').run(h.text, h.page, h.key, shorter.row.id);
+            db.prepare('UPDATE quotes SET text = ?, page = COALESCE(?, page), source_key = ? WHERE id = ?').run(h.text, h.page, h.key, shorter.row.id);
             result.quotes_updated++;
           } else result.quotes_known++;
           continue;

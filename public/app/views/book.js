@@ -1,5 +1,5 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, formatDate, goBack, invalidate, localDate, num, OWNED_FORMATS, plural, queueShelfStatus, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch, usePageTitle } from '../lib.js';
+import { act, api, authorLine, formatDate, goBack, invalidate, localDate, num, OWNED_FORMATS, plural, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch, usePageTitle } from '../lib.js';
 import { durationText } from '../timer.js';
 import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, Stars } from '../ui.js';
 import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteActions, QuoteSheet, GenrePicker, ReadingTime, TimerControl, useReadingSession } from '../sheets.js';
@@ -157,7 +157,7 @@ function EditSheet({ book, onClose }) {
       <label class="field"><span>Autoria (separe por vírgula)</span><input class="input" value=${form.authors} onInput=${set('authors')} /></label>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <label class="field"><span>Páginas</span><input class="input" type="number" inputmode="numeric" min="1" value=${form.pages} onInput=${set('pages')} /></label>
-        <label class="field"><span>Ano</span><input class="input" type="number" inputmode="numeric" min="0" value=${form.year} onInput=${set('year')} /></label>
+        <label class="field"><span>Ano</span><input class="input" type="number" inputmode="numeric" min="1" value=${form.year} onInput=${set('year')} /></label>
       </div>
       <label class="field"><span>ISBN</span><input class="input" placeholder="10 ou 13 dígitos" value=${form.isbn} onInput=${set('isbn')} /></label>
       <label class="field"><span>Sinopse</span><textarea class="input" rows="4" value=${form.description} onInput=${set('description')}></textarea></label>
@@ -262,6 +262,7 @@ function BookLoaded({ data, sheet, setSheet }) {
   const ownedKey = (book.owned_formats || []).join(',');
   const [ownedLocal, setOwnedLocal] = useState(() => [...(book.owned_formats || [])]);
   const ownedRef = useRef(ownedLocal);
+  const ownedSeqRef = useRef(0);
   const activeLoan = book.active_loan || loans.find((l) => !l.returned_on) || null;
   const pastLoans = loans.filter((l) => l.returned_on);
   useEffect(() => {
@@ -275,7 +276,7 @@ function BookLoaded({ data, sheet, setSheet }) {
     if (savingStatus) return;
     const next = book.status === status ? null : status;
     setSavingStatus(true);
-    const res = await queueShelfStatus(book, next);
+    const res = await queueShelfUpdate(book, { status: next });
     setSavingStatus(false);
     if (res.status === 'queued') {
       toast('Status salvo na fila de sincronização.');
@@ -284,7 +285,8 @@ function BookLoaded({ data, sheet, setSheet }) {
     }
   };
   const toggleOwned = async (formatId) => {
-    const cur = new Set(ownedRef.current || []);
+    const prevOwned = [...(ownedRef.current || [])];
+    const cur = new Set(prevOwned);
     if (formatId === 'physical' && cur.has('physical') && activeLoan) {
       toast('Registre a devolução antes de remover a posse física.', 'err');
       return;
@@ -292,15 +294,17 @@ function BookLoaded({ data, sheet, setSheet }) {
     if (cur.has(formatId)) cur.delete(formatId);
     else cur.add(formatId);
     const next = OWNED_FORMATS.map(([f]) => f).filter((f) => cur.has(f));
+    const reqSeq = ++ownedSeqRef.current;
     ownedRef.current = next;
     setOwnedLocal(next);
-    const res = await queueShelfUpdate(book, { owned_formats: next });
+    const res = await queueShelfUpdate({ ...book, owned_formats: prevOwned }, { owned_formats: next });
     if (res.status === 'queued') {
       toast('Posse salva na fila de sincronização.');
     } else if (res.status === 'error' || res.status === 'conflict') {
-      const reverted = [...(book.owned_formats || [])];
-      ownedRef.current = reverted;
-      setOwnedLocal(reverted);
+      if (!res.item && ownedSeqRef.current === reqSeq) {
+        ownedRef.current = prevOwned;
+        setOwnedLocal(prevOwned);
+      }
       toast(res.error?.message || 'Não foi possível atualizar a posse.', 'err');
     }
   };
@@ -317,7 +321,7 @@ function BookLoaded({ data, sheet, setSheet }) {
   };
   const removeFavorite = () => act(() => api(`/favorites/${favoriteSlot}`, { method: 'PUT', body: { book_id: null } }), 'Saiu dos 4 favoritos.');
 
-  const pct = book.pages && book.current_page ? Math.round((book.current_page / book.pages) * 100) : 0;
+  const pct = book.pages && book.current_page ? Math.min(100, Math.round((book.current_page / book.pages) * 100)) : 0;
   const ownedSet = new Set(ownedLocal);
 
   return html`<main class="page flush-top" style=${{ '--tone': tone }}>

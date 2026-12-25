@@ -309,7 +309,11 @@ export function clearDemoData() {
       DELETE FROM logs WHERE demo = 1;
       DELETE FROM shelf WHERE demo = 1
         AND NOT EXISTS (SELECT 1 FROM logs l WHERE l.book_id = shelf.book_id)
-        AND NOT EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = shelf.book_id);
+        AND NOT EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = shelf.book_id)
+        AND NOT EXISTS (SELECT 1 FROM progress p WHERE p.book_id = shelf.book_id)
+        AND NOT EXISTS (SELECT 1 FROM drops d WHERE d.book_id = shelf.book_id)
+        AND NOT EXISTS (SELECT 1 FROM quotes q WHERE q.book_id = shelf.book_id)
+        AND NOT EXISTS (SELECT 1 FROM favorites f WHERE f.book_id = shelf.book_id);
       UPDATE shelf SET demo = 0;
     `);
     // A meta só é apagada se ainda for a da demonstração, não uma que o usuário definiu.

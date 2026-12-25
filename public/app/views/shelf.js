@@ -254,6 +254,7 @@ export function ShelfView({ search, focus }) {
     const f = search.get('f');
     if (VALID_FILTERS.has(f)) setFilter(f);
     else if (!f) setFilter('read');
+    setOwnedFilter('all');
     setWantTab(search.get('aba') === 'colecoes' ? 'collections' : 'books');
   }, [searchKey]);
 

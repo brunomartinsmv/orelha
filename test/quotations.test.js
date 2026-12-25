@@ -1,4 +1,4 @@
-import { after, test } from 'node:test';
+import { after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,7 @@ process.env.ORELHA_DATA_DIR = dir;
 const { db } = await import('../server/db.js');
 const { extractQuotes, dailyQuote } = await import('../server/quotations.js');
 after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+beforeEach(() => db.exec('DELETE FROM api_cache; DELETE FROM quotes; DELETE FROM books;'));
 
 const book = { id: 'one', title: 'O Livro', authors: ['Maria Autora'], status: 'reading' };
 const page = (title, text) => ({ title, text });
@@ -86,9 +87,14 @@ test('busca em lote, prioriza leitura atual e mantém o dia com cache sem rede',
 
 test('sem citação atual usa livro lido, não reutiliza trechos manuais nem inventa frase', async () => {
   const requests = [];
-  const unknown = { ...book, title: 'Livro Sem Página', authors: ['Autora Sem Página'] };
-  const read = { ...book, title: 'Livro Concluído', status: 'read' };
-  const fetchImpl = wikiFetch({}, requests);
+  const unknown = { ...book, id: 'manual-only', title: 'Livro Sem Página', authors: ['Autora Sem Página'] };
+  const read = { ...book, id: 'read-fallback', title: 'Livro Concluído', status: 'read' };
+  db.prepare(`INSERT INTO books (id, title, authors, source) VALUES (?, ?, ?, 'manual')`)
+    .run(unknown.id, unknown.title, JSON.stringify(unknown.authors));
+  db.prepare('INSERT INTO quotes (book_id, text, page) VALUES (?, ?, ?)').run(unknown.id, 'Trecho manual do caderno.', 12);
+  const fetchImpl = wikiFetch({
+    'Livro Concluído': 'Um livro de Maria Autora.\n* "Uma citação da leitura concluída."',
+  }, requests);
   assert.equal((await dailyQuote([unknown, read], { now, fetchImpl })).book.title, read.title);
   assert.equal(await dailyQuote([unknown], { now, fetchImpl }), null);
   assert.equal(await dailyQuote([], { now, fetchImpl }), null);

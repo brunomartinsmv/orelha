@@ -354,7 +354,7 @@ function scheduleRetry(state = sync.getState()) {
     const current = sync.getState();
     if (!current.runnableCount || document.visibilityState !== 'visible') return;
     backoffStep = Math.min(backoffStep + 1, BACKOFF_MS.length - 1);
-    sync.flush({ reason: 'timer' }).catch(() => {});
+    sync.flush().catch(() => {});
   }, delay);
 }
 
@@ -401,7 +401,7 @@ export async function initSync() {
     if (reason === 'online') clearFailedToneMemo();
     const state = sync.getState();
     if (state.runnableCount > 0) {
-      sync.flush({ reason }).catch(() => {});
+      sync.flush().catch(() => {});
     } else if (reason === 'online' || ((reason === 'focus' || reason === 'visible') && isOffline)) {
       invalidate();
     }
@@ -426,7 +426,7 @@ export async function initSync() {
     state = await sync.init().catch(() => sync.getState());
   }
   if (state.runnableCount > 0) {
-    sync.flush({ reason: 'startup' }).catch(() => {});
+    sync.flush().catch(() => {});
   }
   return state;
 }
@@ -443,8 +443,9 @@ export function useSyncState() {
 const fastWait = () => (navigator.onLine === false || isOffline ? 0 : 1200);
 
 async function safeEnqueue(opts) {
+  backoffStep = 0;
   try {
-    return await sync.enqueue(opts);
+    return await sync.enqueue({ waitMs: fastWait(), ...opts });
   } catch (err) {
     return {
       status: 'error',
@@ -454,52 +455,34 @@ async function safeEnqueue(opts) {
 }
 
 export function queueProgress(book, { page, on_day, start_page, duration_seconds }) {
-  backoffStep = 0;
   return safeEnqueue({
     kind: 'progress',
     book,
     payload: { page, on_day, ...(duration_seconds ? { start_page, duration_seconds } : {}) },
     expected: { status: book.status ?? null, current_page: book.current_page ?? null },
-    waitMs: fastWait(),
   });
 }
 
 export function queueQuote(book, { text, page }) {
-  backoffStep = 0;
   return safeEnqueue({
     kind: 'quote',
     book,
     payload: { text, page },
     expected: null,
-    waitMs: fastWait(),
   });
 }
 
 export function queueUpdateQuote(book, quote, { text, page }) {
-  backoffStep = 0;
   return safeEnqueue({
     kind: 'update_quote',
     book,
     targetId: quote.id,
     payload: { text, page },
     expected: { text: quote.text, page: quote.page ?? null },
-    waitMs: fastWait(),
-  });
-}
-
-export function queueShelfStatus(book, status) {
-  backoffStep = 0;
-  return safeEnqueue({
-    kind: 'shelf',
-    book,
-    payload: { status, on_day: localDate() },
-    expected: { status: book.status ?? null, current_page: book.current_page ?? null },
-    waitMs: fastWait(),
   });
 }
 
 export function queueShelfUpdate(book, { status, owned_formats } = {}) {
-  backoffStep = 0;
   const payload = { on_day: localDate() };
   const expected = {};
   if (status !== undefined) {
@@ -516,24 +499,20 @@ export function queueShelfUpdate(book, { status, owned_formats } = {}) {
     book,
     payload,
     expected: Object.keys(expected).length ? expected : null,
-    waitMs: fastWait(),
   });
 }
 
 export function queueCreateLog(book, payload, { hadLog = false } = {}) {
-  backoffStep = 0;
   return safeEnqueue({
     kind: 'log',
     book,
     payload,
     meta: { had_log: !!hadLog },
     expected: null,
-    waitMs: fastWait(),
   });
 }
 
 export function queueUpdateLog(book, log, payload, { isLatestRated, wasLatestRated, fallbackRating, otherLastFinished } = {}) {
-  backoffStep = 0;
   return safeEnqueue({
     kind: 'update_log',
     book,
@@ -556,12 +535,10 @@ export function queueUpdateLog(book, log, payload, { isLatestRated, wasLatestRat
       ...(fallbackRating !== undefined ? { fallback_rating: fallbackRating } : {}),
       ...(otherLastFinished !== undefined ? { other_last_finished: otherLastFinished } : {}),
     },
-    waitMs: fastWait(),
   });
 }
 
 export function queueDeleteLog(book, log, { remainingLogs = null, fallbackRating, otherLastFinished } = {}) {
-  backoffStep = 0;
   return safeEnqueue({
     kind: 'delete_log',
     book,
@@ -574,12 +551,10 @@ export function queueDeleteLog(book, log, { remainingLogs = null, fallbackRating
       ...(otherLastFinished !== undefined ? { other_last_finished: otherLastFinished } : {}),
     },
     expected: null,
-    waitMs: fastWait(),
   });
 }
 
 export function queueDeleteQuote(book, quote) {
-  backoffStep = 0;
   return safeEnqueue({
     kind: 'delete_quote',
     book,
@@ -589,14 +564,13 @@ export function queueDeleteQuote(book, quote) {
       page: quote.page ?? null,
     },
     expected: null,
-    waitMs: fastWait(),
   });
 }
 
 export function syncNow() {
   backoffStep = 0;
   clearRetryTimer();
-  return sync.flush({ reason: 'manual' });
+  return sync.flush();
 }
 
 export function retrySyncItem(seq, opts) {
@@ -632,6 +606,7 @@ export function useFetch(path) {
   const projected = isProjectedPath(path);
   const pendingItems = usePendingItems(projected);
   const [state, setState] = useState(() => ({
+    path,
     raw: path ? memory.get(path) : undefined,
     error: null,
     loading: !!path,
@@ -642,24 +617,26 @@ export function useFetch(path) {
   useEffect(() => subscribe('patch', () => {
     if (!path) return;
     const nextRaw = memory.get(path);
-    if (nextRaw !== undefined) setState((s) => (s.raw === nextRaw ? s : { ...s, raw: nextRaw }));
+    if (nextRaw !== undefined) {
+      setState((s) => (s.path === path && s.raw === nextRaw ? s : { ...s, path, raw: nextRaw }));
+    }
   }), [path]);
 
   useEffect(() => {
-    if (!path) { setState({ raw: undefined, error: null, loading: false }); return undefined; }
+    if (!path) { setState({ path: null, raw: undefined, error: null, loading: false }); return undefined; }
     activeFetchCounts.set(path, (activeFetchCounts.get(path) || 0) + 1);
     const controller = new AbortController();
     const cached = memory.get(path);
-    setState((s) => ({ raw: cached ?? (version ? s.raw : undefined), error: null, loading: true }));
+    setState((s) => ({ path, raw: cached ?? (s.path === path ? s.raw : undefined), error: null, loading: true }));
     apiDetailed(path, { signal: controller.signal })
       .then(({ data, fromCache }) => {
         if (controller.signal.aborted) return;
         const saved = memory.receive(path, data, { fromCache });
-        setState({ raw: saved, error: null, loading: false });
+        setState({ path, raw: saved, error: null, loading: false });
       })
       .catch((error) => {
         if (controller.signal.aborted || error.name === 'AbortError') return;
-        setState((s) => ({ ...s, error, loading: false }));
+        setState((s) => ({ path, raw: s.path === path ? s.raw : undefined, error, loading: false }));
       });
     return () => {
       controller.abort();
@@ -669,12 +646,16 @@ export function useFetch(path) {
     };
   }, [path, version]);
 
+  const currentRaw = state.path === path ? state.raw : (path ? memory.get(path) : undefined);
+  const currentError = state.path === path ? state.error : null;
+  const currentLoading = state.path === path ? state.loading : !!path;
+
   const data = useMemo(
-    () => (projected && state.raw && pendingItems.length ? applyPendingToPath(path, state.raw, pendingItems) : state.raw),
-    [projected, path, state.raw, pendingItems],
+    () => (projected && currentRaw && pendingItems.length ? applyPendingToPath(path, currentRaw, pendingItems) : currentRaw),
+    [projected, path, currentRaw, pendingItems],
   );
 
-  return { data, error: state.error, loading: state.loading };
+  return { data, error: currentError, loading: currentLoading };
 }
 
 // ---------- Rotas ----------
@@ -813,6 +794,20 @@ export async function act(fn, success) {
   } catch (err) {
     toast(err.message, 'err');
     return null;
+  }
+}
+
+export async function moveOrderItem(items, index, delta, path, reordering, setReordering) {
+  if (reordering) return;
+  const order = items.map((b) => b.id);
+  const target = index + delta;
+  if (target < 0 || target >= order.length) return;
+  [order[index], order[target]] = [order[target], order[index]];
+  setReordering(true);
+  try {
+    await act(() => api(path, { method: 'PATCH', body: { order } }));
+  } finally {
+    setReordering(false);
   }
 }
 

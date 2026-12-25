@@ -147,7 +147,18 @@ export async function searchBooks(rawQuery, { appleBooks = true } = {}) {
   const generalKeys = new Set(generalDocs.map((d) => d.ol_key));
   const merged = generalDocs.map((d) => {
     const ptDoc = ptByKey.get(d.ol_key);
-    return ptDoc?.title_is_pt ? { ...d, ...ptDoc, pages: d.pages || ptDoc.pages } : d;
+    return ptDoc?.title_is_pt
+      ? {
+          ...d,
+          ...ptDoc,
+          authors: ptDoc.authors?.length ? ptDoc.authors : d.authors,
+          year: ptDoc.year || d.year,
+          pages: d.pages || ptDoc.pages,
+          isbn: ptDoc.isbn || d.isbn,
+          cover_id: ptDoc.cover_id || d.cover_id,
+          subjects: ptDoc.subjects?.length ? ptDoc.subjects : d.subjects,
+        }
+      : d;
   });
   const extra = ptDocs.filter((d) => !generalKeys.has(d.ol_key));
   // Mantém a relevância da busca geral, mas com as obras exclusivas em pt logo depois do 1º resultado.

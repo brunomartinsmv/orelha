@@ -220,7 +220,7 @@ export function preserveLegacyDrop(bookId, prevStatus) {
 
 export function applyShelfStatusChange(bookId, { prevStatus, status, startedDay, droppedDay }) {
   if (status !== 'dropped') preserveLegacyDrop(bookId, prevStatus);
-  db.prepare(`UPDATE shelf SET status = ?, updated_at = datetime('now'),
+  db.prepare(`UPDATE shelf SET status = ?, demo = 0, updated_at = datetime('now'),
     started_on = CASE WHEN ? = 'reading' THEN COALESCE(CASE WHEN status IS NOT 'read' THEN started_on END, ?)
       WHEN ? = 'want' OR ? IS NULL THEN NULL ELSE started_on END,
     current_page = CASE WHEN ? IN ('reading','dropped') THEN current_page ELSE NULL END

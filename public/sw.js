@@ -108,10 +108,7 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/covers/')) {
     event.respondWith(caches.open(COVERS).then(async (cache) => {
       const hit = await cache.match(request);
-      if (hit) {
-        event.waitUntil(putWithLimit(cache, request, hit.clone(), MAX_COVER_ENTRIES).catch(() => {}));
-        return hit;
-      }
+      if (hit) return hit;
       const res = await fetchWithTimeout(request, COVER_TIMEOUT_MS);
       if (res.ok) event.waitUntil(putWithLimit(cache, request, res.clone(), MAX_COVER_ENTRIES).catch(() => {}));
       return res;

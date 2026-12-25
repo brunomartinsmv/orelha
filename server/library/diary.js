@@ -61,7 +61,7 @@ export function createLog(bookId, body) {
     const { lastInsertRowid } = db.prepare(`INSERT INTO logs (book_id, finished_on, started_on, rating, review, spoilers, reread, format)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(bookId, f.finished_on, started, f.rating, f.review, f.spoilers, f.reread, f.format);
-    db.prepare(`UPDATE shelf SET status = 'read', current_page = NULL, started_on = NULL, liked = COALESCE(?, liked), updated_at = datetime('now') WHERE book_id = ?`)
+    db.prepare(`UPDATE shelf SET status = 'read', current_page = NULL, started_on = NULL, liked = COALESCE(?, liked), demo = 0, updated_at = datetime('now') WHERE book_id = ?`)
       .run(body.liked === undefined ? null : (body.liked ? 1 : 0), bookId);
     const result = presentLog(db.prepare('SELECT * FROM logs WHERE id = ?').get(lastInsertRowid));
     saveSyncOp(opId, 'log', bookId, result);
@@ -83,7 +83,7 @@ export function updateLog(id, body) {
       .run(f.finished_on, f.started_on, f.rating, f.review, f.spoilers, f.reread, f.format, id);
     if (body.liked !== undefined) {
       ensureShelf(existing.book_id);
-      db.prepare('UPDATE shelf SET liked = ? WHERE book_id = ?').run(body.liked ? 1 : 0, existing.book_id);
+      db.prepare('UPDATE shelf SET liked = ?, demo = 0 WHERE book_id = ?').run(body.liked ? 1 : 0, existing.book_id);
     }
     const result = presentLog(db.prepare('SELECT * FROM logs WHERE id = ?').get(id));
     saveSyncOp(opId, 'update_log', scope, result);

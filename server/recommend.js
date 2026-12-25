@@ -51,7 +51,6 @@ export function belongsTo(subjects = [], id) {
   return subjects.filter((s) => g.pattern.test(s)).length >= (g.broad ? 2 : 1);
 }
 
-const norm = (text = '') => foldText(text);
 const withoutArticle = (title) => title.replace(/^(the|a|an|o|os|as|um|uma) /, '');
 const wordCount = (text) => (text ? text.split(' ').length : 0);
 
@@ -137,7 +136,7 @@ export function shelfIndex(books) {
   const stems = new Set();
   for (const book of books) {
     for (const title of [book.title, book.original_title]) {
-      const n = norm(title);
+      const n = foldText(title);
       if (!n) continue;
       titles.add(n);
       const stem = withoutArticle(n);
@@ -148,16 +147,16 @@ export function shelfIndex(books) {
     ids: new Set(books.flatMap((b) => [b.id, b.ol_key]).filter(Boolean)),
     titles,
     stems,
-    authors: new Set(books.flatMap((b) => b.authors || []).map(norm).filter(Boolean)),
+    authors: new Set(books.flatMap((b) => b.authors || []).map(foldText).filter(Boolean)),
   };
 }
 
 // Já lido com outra capa, volume da mesma série ou livro sobre um livro que você já tem.
 function isOnShelfOrDerived(doc, shelf) {
   if (shelf.ids.has(doc.ol_key)) return true;
-  const names = [doc.title, doc.original_title].map(norm).filter(Boolean);
+  const names = [doc.title, doc.original_title].map(foldText).filter(Boolean);
   const sameAuthor = (doc.authors || []).some((a) => {
-    const n = norm(a);
+    const n = foldText(a);
     return !!n && shelf.authors.has(n);
   });
   return names.some((name) => {
@@ -170,7 +169,7 @@ function isOnShelfOrDerived(doc, shelf) {
     }
     return false;
   }) || (sameAuthor && (doc.signals?.subjects || []).some((s) => {
-    const k = withoutArticle(norm(s));
+    const k = withoutArticle(foldText(s));
     return !!k && shelf.stems.has(k);
   }));
 }
@@ -209,8 +208,8 @@ export function rankRail(docs, {
     .map((doc) => ({ doc, value: score(doc, taste, seedGenres) }))
     .sort((a, b) => b.value - a.value);
   for (const { doc } of ranked) {
-    const author = norm(doc.authors?.[0]);
-    const title = norm(doc.title);
+    const author = foldText(doc.authors?.[0]);
+    const title = foldText(doc.title);
     if (seen.has(doc.ol_key) || (title && titles.has(title))) continue;
     if (excludeKnownAuthors && author && shelf.authors.has(author)) continue;
     if (onlyKnownAuthors && (!author || !shelf.authors.has(author))) continue;
@@ -227,14 +226,14 @@ export function rankRail(docs, {
 // "Mais de Fulano": o que o autor tem em português, do mais lido ao menos lido, sem o próprio livro.
 // Aqui o que você já leu continua: é a obra da pessoa, não uma sugestão.
 export const sameAuthor = (a, b) => {
-  const na = norm(a);
-  const nb = norm(b);
+  const na = foldText(a);
+  const nb = foldText(b);
   return !!na && na === nb;
 };
 
 export function authorRail(docs, { author, book, ptOnly = true, limit = 14 }) {
   // "Ano da Morte de Ricardo Reis, O" e "O ano da morte de Ricardo Reis" são o mesmo livro.
-  const key = (title) => withoutArticle(norm(String(title || '').replace(/,\s*(o|a|os|as|the)$/i, '')));
+  const key = (title) => withoutArticle(foldText(String(title || '').replace(/,\s*(o|a|os|as|the)$/i, '')));
   const seen = new Set([author, book?.title, book?.original_title].map(key).filter(Boolean));
   const out = [];
   for (const doc of docs) {

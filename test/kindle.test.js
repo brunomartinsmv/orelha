@@ -126,3 +126,19 @@ test('backup JSON leva a origem dos trechos e os apagados', () => {
   importData(backup);
   assert.equal(importData(file(pt, en)).quotes_added, 0);
 });
+
+test('vincula destaque a livro manual sem estante e preserva página ao estender destaque sem página', () => {
+  const manual = lib.createManualBook({ title: 'Torto Arado', authors: 'Itamar Vieira Junior' });
+  const res = importData(file(pt));
+  assert.equal(res.books_added, 0);
+  assert.equal(res.quotes_added, 1);
+  assert.equal(lib.allQuotes()[0].book_id, manual.id);
+  assert.equal(lib.allQuotes()[0].page, 23);
+
+  const extendedNoPage = [TORTO, '- Seu destaque na posição 345-349 | Adicionado: domingo', '', `${pt[3]} E ponto final.`];
+  const updated = importData(file(pt, extendedNoPage));
+  assert.equal(updated.quotes_updated, 1);
+  const quote = lib.allQuotes()[0];
+  assert.equal(quote.text, extendedNoPage[3]);
+  assert.equal(quote.page, 23);
+});

@@ -34,8 +34,6 @@ import { homeQuoteSource, readingTimerEnabled } from './library/settings.js';
 
 export {
   OWNED_FORMATS,
-  DEFAULT_MINUTES_PER_PAGE,
-  DEFAULT_DAILY_MINUTES,
   parseOwnedFormats,
   HttpError,
   presentBook,
@@ -96,7 +94,6 @@ export { updateSettings } from './library/settings.js';
 
 export {
   setFavorite,
-  readingPace,
   profile,
   stats,
   exportAll,
@@ -209,13 +206,13 @@ export function updateShelf(bookId, body) {
       });
     }
     if (body.liked !== undefined) {
-      db.prepare(`UPDATE shelf SET liked = ?, updated_at = datetime('now') WHERE book_id = ?`).run(body.liked ? 1 : 0, bookId);
+      db.prepare(`UPDATE shelf SET liked = ?, demo = 0, updated_at = datetime('now') WHERE book_id = ?`).run(body.liked ? 1 : 0, bookId);
     }
     if (owned !== undefined) {
-      db.prepare(`UPDATE shelf SET owned_formats = ?, updated_at = datetime('now') WHERE book_id = ?`).run(JSON.stringify(owned), bookId);
+      db.prepare(`UPDATE shelf SET owned_formats = ?, demo = 0, updated_at = datetime('now') WHERE book_id = ?`).run(JSON.stringify(owned), bookId);
     }
     if (explicitStartedOn !== undefined) {
-      db.prepare('UPDATE shelf SET started_on = ? WHERE book_id = ?').run(explicitStartedOn, bookId);
+      db.prepare('UPDATE shelf SET started_on = ?, demo = 0 WHERE book_id = ?').run(explicitStartedOn, bookId);
     }
     const result = presentBook(getBookRow(bookId));
     saveSyncOp(opId, 'shelf', bookId, result);
@@ -244,7 +241,7 @@ export function addProgress(bookId, body) {
     const lateTimerOnRead = seconds !== null && prev?.status === 'read';
     // Encerrar o cronômetro depois de já ter registrado a leitura não reabre o livro.
     if (!lateTimerOnRead) {
-      db.prepare(`UPDATE shelf SET status = 'reading', current_page = ?,
+      db.prepare(`UPDATE shelf SET status = 'reading', current_page = ?, demo = 0,
         started_on = COALESCE(CASE WHEN status IS NOT 'read' THEN started_on END, ?), updated_at = datetime('now') WHERE book_id = ?`)
         .run(page, day, bookId);
     }

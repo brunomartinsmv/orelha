@@ -261,15 +261,20 @@ function applyShelfRule(bookId, { status, owned, isPrimary, applyOwnershipToAll,
       if (!owned.includes('physical') && hasActiveLoan(bookId)) {
         throw new HttpError(409, 'Registre a devolução antes de remover a posse física.', { code: 'active_loan' });
       }
-      db.prepare(`UPDATE shelf SET owned_formats = ?, updated_at = datetime('now') WHERE book_id = ?`)
+      db.prepare(`UPDATE shelf SET owned_formats = ?, demo = 0, updated_at = datetime('now') WHERE book_id = ?`)
         .run(JSON.stringify(owned), bookId);
     } else if (applyOwnershipToAll && owned.length) {
       const merged = OWNED_FORMATS.filter((f) => parseOwnedFormats(prev?.owned_formats).includes(f) || owned.includes(f));
-      db.prepare(`UPDATE shelf SET owned_formats = ?, updated_at = datetime('now') WHERE book_id = ?`)
+      db.prepare(`UPDATE shelf SET owned_formats = ?, demo = 0, updated_at = datetime('now') WHERE book_id = ?`)
         .run(JSON.stringify(merged), bookId);
     }
   }
 }
+
+const hasPersonalSql = (col) => `(s.status IN ('reading', 'read', 'dropped') OR s.owned_formats != '[]'
+  OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = ${col})
+  OR EXISTS (SELECT 1 FROM quotes q WHERE q.book_id = ${col})
+  OR EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = ${col}))`;
 
 export function createCollection(body) {
   const title = clampText(body.title, 120);
@@ -344,11 +349,7 @@ export function createCollection(body) {
         // Se a coleção já tinha o mesmo volume sob outro book_id (ex.: provisório s_... substituído pela obra real), atualiza in-place sem sobrescrever histórico pessoal.
         const itemKeys = [item.volKey, item.olKey ? `ol:${item.olKey}` : null].filter(Boolean);
         const sameVolume = itemKeys.length
-          ? db.prepare(`SELECT ci.book_id,
-                (s.status IN ('reading', 'read', 'dropped') OR s.owned_formats != '[]'
-                  OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = ci.book_id)
-                  OR EXISTS (SELECT 1 FROM quotes q WHERE q.book_id = ci.book_id)
-                  OR EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = ci.book_id)) AS has_personal
+          ? db.prepare(`SELECT ci.book_id, ${hasPersonalSql('ci.book_id')} AS has_personal
               FROM collection_items ci
               JOIN books b ON b.id = ci.book_id
               LEFT JOIN shelf s ON s.book_id = ci.book_id
@@ -358,10 +359,7 @@ export function createCollection(body) {
           : null;
         if (sameVolume && sameVolume.book_id !== item.bookId && !seenIds.has(sameVolume.book_id)) {
           const incomingHasPersonal = !!db.prepare(`SELECT 1 FROM books b LEFT JOIN shelf s ON s.book_id = b.id
-            WHERE b.id = ? AND (s.status IN ('reading', 'read', 'dropped') OR s.owned_formats != '[]'
-              OR EXISTS (SELECT 1 FROM logs l WHERE l.book_id = b.id)
-              OR EXISTS (SELECT 1 FROM quotes q WHERE q.book_id = b.id)
-              OR EXISTS (SELECT 1 FROM loans ln WHERE ln.book_id = b.id))`).get(item.bookId);
+            WHERE b.id = ? AND ${hasPersonalSql('b.id')}`).get(item.bookId);
           if (sameVolume.has_personal && !incomingHasPersonal && item.bookId !== primaryId) {
             db.prepare(`UPDATE collection_items SET
                 volume_label = COALESCE(volume_label, ?),
@@ -476,7 +474,7 @@ export function addCollectionItem(collectionId, body) {
     }
     if (body.add_to_want && !bookHasLog(bookId)) {
       ensureShelf(bookId);
-      db.prepare(`UPDATE shelf SET status = COALESCE(status, 'want'), updated_at = datetime('now') WHERE book_id = ?`).run(bookId);
+      db.prepare(`UPDATE shelf SET status = COALESCE(status, 'want'), demo = 0, updated_at = datetime('now') WHERE book_id = ?`).run(bookId);
     }
     return getCollection(collectionId);
   });
@@ -510,7 +508,7 @@ export function addMissingCollectionBooksToWant(collectionId) {
     for (const book of col.books) {
       if (!book.status && !book.has_log) {
         ensureShelf(book.id);
-        db.prepare(`UPDATE shelf SET status = 'want', updated_at = datetime('now') WHERE book_id = ? AND status IS NULL`).run(book.id);
+        db.prepare(`UPDATE shelf SET status = 'want', demo = 0, updated_at = datetime('now') WHERE book_id = ? AND status IS NULL`).run(book.id);
         addedCount++;
       }
     }
@@ -562,7 +560,7 @@ export async function refreshCollection(collectionId, { fetchImpl, olModule = ol
 
       if (!bookHasLog(book.id)) {
         ensureShelf(book.id);
-        db.prepare(`UPDATE shelf SET status = COALESCE(status, 'want'), updated_at = datetime('now') WHERE book_id = ?`).run(book.id);
+        db.prepare(`UPDATE shelf SET status = COALESCE(status, 'want'), demo = 0, updated_at = datetime('now') WHERE book_id = ?`).run(book.id);
       }
       added.push(presentBook(getBookRow(book.id)));
     }

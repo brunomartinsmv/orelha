@@ -314,10 +314,6 @@ body.peek-locked {
   transform: translateY(-10px);
 }
 
-.spine-group[data-pulled="true"] {
-  transform: translateY(-16px);
-}
-
 .spine-group[data-out="true"] {
   visibility: hidden;
   transform: none;
