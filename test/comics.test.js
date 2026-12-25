@@ -17,17 +17,19 @@ const { db } = await import('../server/db.js');
 const { createApp } = await import('../server/app.js');
 const lib = await import('../server/library.js');
 const ol = await import('../server/openlibrary.js');
-const { parseComicQuery, resetGcdCooldown, searchGcdSeries } = await import('../server/comics-catalog.js');
+const { parseComicQuery, resetGcdCooldown, resolveComicSearchNames, searchGcdSeries } = await import('../server/comics-catalog.js');
 const { parseCblReadingList, parseReadingOrderText } = await import('../server/comic-guides.js');
 const sync = await import('../public/app/sync.js');
 
 let server;
 let call;
+let serverOrigin;
 let mockFetch = null;
 const realFetch = globalThis.fetch;
 
 before(async () => {
   const port = await freePort();
+  serverOrigin = `http://127.0.0.1:${port}`;
   server = createApp(
     { port, publicPort: 8443, tailnetHost: 'mac.example.ts.net', allowedDevices: { mac: ['100.64.0.10'] } },
     {
@@ -35,7 +37,7 @@ before(async () => {
     },
   );
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
-  call = createApiCaller(`http://127.0.0.1:${port}/api`);
+  call = createApiCaller(`${serverOrigin}/api`);
 });
 
 after(() => {
@@ -1035,4 +1037,206 @@ test('validação de nota na criação de guia (#21), gcd_issue_id ausente (#22)
   const aw6 = sw.items.find((i) => i.series_name === 'Avengers World' && i.issue_number === '6');
   assert.ok(aw1.note.includes('coescrito por Jonathan Hickman'));
   assert.ok(aw6.note.includes('não escrito por Hickman'));
+});
+
+test('prévia de guia pronto retorna todos os arcos e edições sem instalar o guia', async () => {
+  const missing = await call('GET', '/comics/presets/inexistente');
+  assert.equal(missing.status, 404);
+
+  const preview = (await call('GET', '/comics/presets/doctor-doom-essentials')).json;
+  assert.equal(preview.slug, 'doctor-doom-essentials');
+  assert.equal(preview.installed_guide_id, null);
+  assert.ok(preview.arcs.length >= 4);
+  assert.ok(preview.items.some((i) => i.series_name === 'Books of Doom' && i.issue_number === '1'));
+  // Não criou nenhum guia na tabela.
+  assert.equal((await call('GET', '/comics/guides')).json.length, 0);
+
+  const installed = (await call('POST', '/comics/guides/preset/doctor-doom-essentials')).json;
+  const previewAfter = (await call('GET', '/comics/presets/doctor-doom-essentials')).json;
+  assert.equal(previewAfter.installed_guide_id, installed.id);
+});
+
+test('detalhes de edição avulsa resolvem metadados, guardam capa local e importam para a estante', async () => {
+  await call('PUT', '/settings', { comic_mode: true });
+  const fakeJpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(1400, 0x42)]);
+
+  const issueHandler = async (url, opts) => {
+    const s = String(url);
+    if (s.startsWith('http://127.0.0.1:')) return realFetch(url, opts);
+    if (s.includes('marvel.fandom.com/api.php')) {
+      return Response.json({
+        query: {
+          pages: {
+            101: {
+              title: 'Secret Wars Vol 1 2',
+              revisions: [{
+                slots: {
+                  main: {
+                    '*': `{{Marvel Database:Comic Template
+| Image1 = Secret Wars Vol 1 2.jpg
+| Image1_Artist1 = Alex Ross
+| Year = 2015
+| Month = 7
+| StoryTitle1 = Doom Messiah
+| Writers1_1 = Jonathan Hickman
+| Pencilers1_1 = Esad Ribić
+| Colorists1_1 = Ive Svorcina
+| Solicit1 = [[God Emperor Doom|Destino]] governa o Mundo Bélico.
+}}`,
+                  },
+                },
+              }],
+            },
+          },
+        },
+      });
+    }
+    if (s.includes('itunes.apple.com/search')) {
+      return Response.json({
+        results: [{
+          trackName: 'Secret Wars',
+          genres: ['Comics & Graphic Novels'],
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/test/100x100bb.jpg',
+        }],
+      });
+    }
+    if (s === 'https://is1-ssl.mzstatic.com/image/thumb/test/600x600bb.jpg') {
+      return new Response(fakeJpg, { status: 200, headers: { 'Content-Type': 'image/jpeg' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  mockFetch = issueHandler;
+  globalThis.fetch = issueHandler;
+
+  const sw = (await call('POST', '/comics/guides/preset/hickman-secret-wars')).json;
+  const sw2 = sw.items.find((i) => i.series_name === 'Secret Wars' && i.issue_number === '2');
+  assert.ok(sw2);
+
+  const detail = (await call('GET', `/comics/issue?series=Secret%20Wars&year=2015&number=2&item_id=${sw2.id}&publisher=Marvel`)).json;
+  assert.equal(detail.title, 'Doom Messiah');
+  assert.deepEqual(detail.credits.writer, ['Jonathan Hickman']);
+  assert.deepEqual(detail.credits.artist, ['Esad Ribić']);
+  assert.deepEqual(detail.credits.cover_artist, ['Alex Ross']);
+  assert.equal(detail.synopsis, 'Destino governa o Mundo Bélico.');
+  assert.equal(detail.cover_kind, 'collected');
+  assert.ok(detail.cover.startsWith('/covers/file/ci-'));
+  assert.ok(detail.external_url.includes('marvel.fandom.com/wiki/Secret_Wars_Vol_1_2'));
+
+  // A capa em cache é servida diretamente pelo servidor do Orelha.
+  const coverRes = await realFetch(`${serverOrigin}${detail.cover}`);
+  assert.equal(coverRes.status, 200);
+  const coverBuf = Buffer.from(await coverRes.arrayBuffer());
+  assert.equal(coverBuf[0], 0xff);
+
+  // Importa a edição para a estante de HQs e vincula ao item do guia.
+  const imported = (await call('POST', '/comics/from-issue', {
+    series_name: 'Secret Wars',
+    series_year: 2015,
+    issue_number: '2',
+    publisher: 'Marvel',
+    guide_item_id: sw2.id,
+  })).json;
+  assert.equal(imported.media_type, 'comic');
+  assert.equal(imported.comic_format, 'issue');
+  assert.equal(imported.cover, detail.cover);
+  const refreshedGuide = (await call('GET', `/comics/guides/${sw.id}`)).json;
+  const linkedItem = refreshedGuide.items.find((i) => i.id === sw2.id);
+  assert.equal(linkedItem.book_id, imported.id);
+});
+
+test('busca em português por nome #edição ("guerras secretas #2") acha a edição no guia e em fontes externas', async () => {
+  assert.deepEqual(parseComicQuery('guerras secretas #2'), { name: 'guerras secretas', year: null, issue: '2' });
+  assert.deepEqual(parseComicQuery('guerras secretas # 2'), { name: 'guerras secretas', year: null, issue: '2' });
+  assert.deepEqual(resolveComicSearchNames('guerras secretas'), ['guerras secretas', 'Secret Wars']);
+  assert.deepEqual(resolveComicSearchNames('novos vingadores'), ['novos vingadores', 'New Avengers']);
+
+  await call('PUT', '/settings', { comic_mode: true });
+  const sw = (await call('POST', '/comics/guides/preset/hickman-secret-wars')).json;
+
+  let gcdCalled = false;
+  const searchHandler = async (url, opts) => {
+    const s = String(url);
+    if (s.startsWith('http://127.0.0.1:')) return realFetch(url, opts);
+    if (s.includes('comics.org/api/')) { gcdCalled = true; return new Response('{}', { status: 404 }); }
+    if (s.includes('marvel.fandom.com/api.php')) {
+      return Response.json({
+        query: {
+          pages: {
+            1: {
+              title: 'Secret Wars Vol 1 2',
+              revisions: [{ slots: { main: { '*': '{{Marvel Database:Comic Template\n| Year = 2015\n| StoryTitle1 = Doom Messiah\n| Writers1_1 = Jonathan Hickman\n}}' } } }],
+            },
+          },
+        },
+      });
+    }
+    if (s.includes('dc.fandom.com/api.php')) return Response.json({ query: { pages: {} } });
+    if (s.includes('itunes.apple.com')) return Response.json({ results: [] });
+    if (s.includes('openlibrary.org')) return Response.json({ docs: [] });
+    return new Response('{}', { status: 404 });
+  };
+  mockFetch = searchHandler;
+  globalThis.fetch = searchHandler;
+
+  const res = (await call('GET', '/comics/search?q=guerras%20secretas%20%232&gcd=0')).json;
+  assert.equal(gcdCalled, false);
+  assert.ok(res.issues.length >= 1);
+  const hit = res.issues[0];
+  assert.equal(hit.series_name, 'Secret Wars');
+  assert.equal(hit.issue_number, '2');
+  assert.equal(hit.guide_id, sw.id);
+  assert.equal(hit.title, 'Doom Messiah');
+});
+
+test('credenciais opcionais de Comic Vine e Metron buscam capa exata sem vazar em /profile nem /export.json', async () => {
+  await call('PUT', '/settings', {
+    comic_mode: true,
+    comicvine_api_key: 'segredo-cv-123',
+    metron_username: 'leitor',
+    metron_password: 'senha-super-secreta',
+  });
+
+  const prof = (await call('GET', '/profile')).json;
+  assert.deepEqual(prof.comic_cover_sources, { comicvine: true, metron: true });
+  assert.ok(!JSON.stringify(prof).includes('segredo-cv-123'));
+  assert.ok(!JSON.stringify(prof).includes('senha-super-secreta'));
+
+  const exported = (await call('GET', '/export.json')).json;
+  assert.ok(!JSON.stringify(exported).includes('segredo-cv-123'));
+  assert.ok(!JSON.stringify(exported).includes('senha-super-secreta'));
+
+  const fakePng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(1400, 0x11)]);
+  const metronHandler = async (url, opts) => {
+    const s = String(url);
+    if (s.startsWith('http://127.0.0.1:')) return realFetch(url, opts);
+    if (s.startsWith('https://metron.cloud/api/issue/?')) {
+      assert.ok(opts?.headers?.Authorization?.startsWith('Basic '));
+      return Response.json({ results: [{ id: 777, number: '1', series: { name: 'Secret Warriors', year_began: 2009 } }] });
+    }
+    if (s === 'https://metron.cloud/api/issue/777/') {
+      return Response.json({
+        id: 777,
+        number: '1',
+        name: ['Nick Fury, Agent of Nothing'],
+        series: { name: 'Secret Warriors', year_began: 2009 },
+        publisher: { name: 'Marvel' },
+        cover_date: '2009-04-01',
+        image: 'https://static.metron.cloud/media/issue/2009/04/sw1.png',
+        credits: [{ creator: 'Jonathan Hickman', role: [{ name: 'Writer' }] }],
+      });
+    }
+    if (s === 'https://static.metron.cloud/media/issue/2009/04/sw1.png') {
+      return new Response(fakePng, { status: 200, headers: { 'Content-Type': 'image/png' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  mockFetch = metronHandler;
+  globalThis.fetch = metronHandler;
+
+  const detail = (await call('GET', '/comics/issue?series=Secret%20Warriors&year=2009&number=1')).json;
+  assert.equal(detail.source, 'metron');
+  assert.equal(detail.cover_kind, 'issue');
+  assert.ok(detail.cover.endsWith('.png'));
+  assert.equal(detail.title, 'Nick Fury, Agent of Nothing');
+  assert.equal(detail.has_single_issue_cover_source, true);
 });

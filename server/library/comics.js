@@ -1,9 +1,13 @@
 // Domínio de quadrinhos: busca, importação do GCD, estante de HQs, guias de leitura e estatísticas.
-import { db, transaction } from '../db.js';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { COVERS_DIR, db, transaction } from '../db.js';
 import * as catalog from '../comics-catalog.js';
 import { COMIC_GLOSSARY, PRESET_GUIDES, parseCblReadingList, parseReadingOrderText } from '../comic-guides.js';
 import * as rec from '../recommend.js';
-import { authorsMatch, sameTitle } from '../text.js';
+import { authorsMatch, foldText, sameTitle } from '../text.js';
+import { USER_AGENT } from '../version.js';
 import {
   BOOK_LOGS_CTE,
   HttpError,
@@ -20,7 +24,59 @@ import {
   today,
 } from './shared.js';
 import { presentDocs } from './books.js';
-import { comicModeEnabled } from './settings.js';
+import { comicModeEnabled, comicVineApiKey, metronCredentials } from './settings.js';
+
+const ALLOWED_ISSUE_COVER_HOST = /^(?:is\d+-ssl\.mzstatic\.com|covers\.openlibrary\.org|static\.metron\.cloud|comicvine\.gamespot\.com|upload\.wikimedia\.org)$/i;
+const MAX_ISSUE_COVER_BYTES = 8 * 1024 * 1024;
+
+function sniffCoverExt(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg';
+  if (buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'png';
+  if (buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'webp';
+  return null;
+}
+
+async function cacheIssueCover(rawUrl, { fetchImpl = globalThis.fetch } = {}) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  let parsed;
+  try { parsed = new URL(rawUrl); } catch { return null; }
+  if (parsed.protocol !== 'https:' || !ALLOWED_ISSUE_COVER_HOST.test(parsed.hostname)) return null;
+
+  const hash = createHash('sha256').update(rawUrl).digest('hex').slice(0, 16);
+  for (const ext of ['jpg', 'png', 'webp']) {
+    const file = `ci-${hash}.${ext}`;
+    if (existsSync(join(COVERS_DIR, file))) return file;
+  }
+
+  try {
+    const res = await fetchImpl(rawUrl, {
+      headers: { 'User-Agent': USER_AGENT },
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!res.ok) return null;
+    if (res.url) {
+      try {
+        const finalUrl = new URL(res.url);
+        if (finalUrl.protocol !== 'https:' || !ALLOWED_ISSUE_COVER_HOST.test(finalUrl.hostname)) return null;
+      } catch { return null; }
+    }
+    const contentLength = Number(res.headers?.get?.('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > MAX_ISSUE_COVER_BYTES) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 1000 || buf.length > MAX_ISSUE_COVER_BYTES) return null;
+    const ext = sniffCoverExt(buf);
+    if (!ext) return null;
+    const file = `ci-${hash}.${ext}`;
+    const target = join(COVERS_DIR, file);
+    const tmp = `${target}.${randomUUID()}.tmp`;
+    writeFileSync(tmp, buf);
+    renameSync(tmp, target);
+    return file;
+  } catch {
+    return null;
+  }
+}
 
 const COMIC_FORMAT_LABELS = {
   issue: 'Edição avulsa',
@@ -53,19 +109,324 @@ export function searchLocalComics(q) {
     LIMIT 8`).all(like, like, like, like, like).map(presentBook);
 }
 
+export function searchGuideIssues(rawQuery) {
+  const parsed = catalog.parseComicQuery(rawQuery);
+  if (!parsed.issue || !parsed.name) return [];
+  const needles = catalog.resolveComicSearchNames(parsed.name).map((n) => foldText(n));
+  const scoreSeriesMatch = (seriesName, collectedIn, itemTitle) => {
+    const sNorm = foldText(seriesName || '');
+    for (const needle of needles) {
+      if (sNorm === needle) return 100;
+    }
+    for (const needle of needles) {
+      if (sNorm.startsWith(needle) || sNorm.includes(needle)) return 70;
+    }
+    const extra = [collectedIn, itemTitle].filter(Boolean).map((s) => foldText(s));
+    for (const needle of needles) {
+      if (extra.some((h) => h.includes(needle))) return 40;
+    }
+    return 0;
+  };
+
+  const out = [];
+  const seen = new Set();
+
+  // 1) Guias ativos do usuário.
+  const rows = db.prepare(`SELECT i.*, g.title AS guide_title, g.publisher AS guide_publisher
+    FROM reading_guide_items i JOIN reading_guides g ON g.id = i.guide_id
+    WHERE lower(i.issue_number) = lower(?)
+    ORDER BY i.guide_id, i.position`).all(parsed.issue);
+  for (const r of rows) {
+    const matchScore = scoreSeriesMatch(r.series_name, r.collected_in, r.title);
+    if (!matchScore) continue;
+    if (parsed.year && r.series_year && Math.abs(r.series_year - parsed.year) > 1) continue;
+    const key = `${foldText(r.series_name)}|${r.series_year || ''}|${r.issue_number}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const linked = r.book_id ? presentBook(getBookRow(r.book_id)) : null;
+    out.push({
+      _score: matchScore + 15,
+      id: r.id,
+      guide_id: r.guide_id,
+      guide_title: r.guide_title,
+      arc: r.arc ?? null,
+      series_name: r.series_name,
+      series_year: r.series_year ?? null,
+      issue_number: r.issue_number,
+      title: r.title ?? null,
+      collected_in: r.collected_in ?? null,
+      optional: !!r.optional,
+      note: r.note ?? null,
+      publisher: r.guide_publisher ?? null,
+      read_at: r.read_at ?? null,
+      rating: r.rating ?? null,
+      book_id: r.book_id ?? null,
+      cover: linked?.cover ?? null,
+      cover_kind: linked?.cover ? 'issue' : null,
+      gcd_series_id: r.gcd_series_id ?? null,
+      gcd_issue_id: r.gcd_issue_id ?? null,
+      source: 'guide',
+    });
+  }
+
+  // 2) Guias prontos (mesmo antes de instalar).
+  for (const preset of PRESET_GUIDES) {
+    for (const it of preset.items) {
+      if (String(it.issue_number).toLowerCase() !== String(parsed.issue).toLowerCase()) continue;
+      const matchScore = scoreSeriesMatch(it.series_name, it.collected_in, it.title);
+      if (!matchScore) continue;
+      if (parsed.year && it.series_year && Math.abs(it.series_year - parsed.year) > 1) continue;
+      const key = `${foldText(it.series_name)}|${it.series_year || ''}|${it.issue_number}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        _score: matchScore,
+        preset_slug: preset.slug,
+        preset_title: preset.title,
+        arc: it.arc ?? null,
+        series_name: it.series_name,
+        series_year: it.series_year ?? null,
+        issue_number: it.issue_number,
+        title: it.title ?? null,
+        collected_in: it.collected_in ?? null,
+        optional: !!it.optional,
+        note: it.note ?? null,
+        publisher: preset.publisher ?? null,
+        cover: null,
+        cover_kind: null,
+        source: 'preset',
+      });
+    }
+  }
+  return out
+    .sort((a, b) => b._score - a._score || (b.series_year || 0) - (a.series_year || 0))
+    .slice(0, 8)
+    .map(({ _score, ...item }) => item);
+}
+
 export async function searchComics(q, { fetchImpl = globalThis.fetch, includeGcd = true } = {}) {
-  if (!q?.trim()) return { collected: [], series: [], gcd_warning: null };
+  if (!q?.trim()) return { issues: [], collected: [], series: [], gcd_warning: null };
   maybePruneExpiredApiCache();
-  const local = searchLocalComics(q);
-  const { collected: remoteCollected, series, gcd_warning } = await catalog.searchComicsCatalog(q, { fetchImpl, includeGcd });
+  const parsed = catalog.parseComicQuery(q);
+  const aliases = catalog.resolveComicSearchNames(parsed.name || q);
+  const localMap = new Map();
+  for (const term of [q, ...aliases]) {
+    for (const b of searchLocalComics(term)) if (!localMap.has(b.id)) localMap.set(b.id, b);
+  }
+  const local = [...localMap.values()];
+  const guideIssues = searchGuideIssues(q);
+
+  const { issues: remoteIssues, collected: remoteCollected, series, gcd_warning } = await catalog.searchComicsCatalog(q, {
+    fetchImpl,
+    includeGcd,
+    comicVineKey: comicVineApiKey(),
+    metronAuth: metronCredentials(),
+  });
+
+  // Mescla edições remotas com as encontradas nos guias locais/presets, baixando capas válidas para o cache local.
+  const issues = [...guideIssues];
+  const findExisting = (item) => issues.find((x) => (
+    foldText(x.series_name) === foldText(item.series_name)
+    && String(x.issue_number).toLowerCase() === String(item.issue_number).toLowerCase()
+    && (!x.series_year || !item.series_year || Math.abs(x.series_year - item.series_year) <= 1)
+  ));
+
+  for (const remote of remoteIssues || []) {
+    const cachedFile = remote.cover_url ? await cacheIssueCover(remote.cover_url, { fetchImpl }) : null;
+    const cover = cachedFile ? `/covers/file/${cachedFile}` : null;
+    const existing = findExisting(remote);
+    if (existing) {
+      if (!existing.title && remote.title) existing.title = remote.title;
+      if (!existing.publisher && remote.publisher) existing.publisher = remote.publisher;
+      if (!existing.release_date && remote.release_date) existing.release_date = remote.release_date;
+      if (!existing.cover && cover) {
+        existing.cover = cover;
+        existing.cover_kind = remote.cover_kind || 'issue';
+      }
+      if (!existing.external_url && remote.external_url) existing.external_url = remote.external_url;
+    } else {
+      issues.push({
+        series_name: remote.series_name,
+        series_year: remote.series_year ?? null,
+        issue_number: remote.issue_number,
+        title: remote.title ?? null,
+        publisher: remote.publisher ?? null,
+        release_date: remote.release_date ?? null,
+        cover,
+        cover_kind: cover ? (remote.cover_kind || 'issue') : null,
+        source: remote.source ?? null,
+        external_url: remote.external_url ?? null,
+      });
+    }
+  }
+
   const isLocal = (doc) => local.some((b) => sameTitle(b.title, doc.title) && authorsMatch(b.authors, doc.authors));
   const presented = transaction(() => presentDocs(remoteCollected.filter((d) => !isLocal(d))));
   const seen = new Set(presented.map((b) => b.id));
   return {
+    issues: issues.slice(0, 8),
     collected: [...local.filter((b) => !seen.has(b.id)), ...presented],
     series,
     ...(gcd_warning ? { gcd_warning } : {}),
   };
+}
+
+export async function getComicIssue(params, { fetchImpl = globalThis.fetch } = {}) {
+  const itemId = params?.item_id ? asInt(params.item_id, { min: 1, message: 'ID de item inválido.' }) : null;
+  let guideItem = null;
+  if (itemId) {
+    guideItem = db.prepare(`SELECT i.*, g.title AS guide_title, g.publisher AS guide_publisher
+      FROM reading_guide_items i JOIN reading_guides g ON g.id = i.guide_id
+      WHERE i.id = ?`).get(itemId) || null;
+  }
+
+  const seriesName = clampText(params?.series || guideItem?.series_name, 160);
+  if (!seriesName) throw new HttpError(400, 'Informe o nome da série.');
+  const seriesYear = params?.year ? asInt(params.year, { min: 1900, message: 'Ano inválido.' }) : (guideItem?.series_year ?? null);
+  const issueNumber = clampText(params?.number || guideItem?.issue_number || '1', 24) || '1';
+  const collectedIn = clampText(params?.collected_in || guideItem?.collected_in, 160);
+  const publisher = clampText(params?.publisher || guideItem?.guide_publisher, 80);
+  const gcdSeriesId = params?.gcd_series_id ? asInt(params.gcd_series_id, { min: 1 }) : (guideItem?.gcd_series_id ?? null);
+  const gcdIssueId = params?.gcd_issue_id ? asInt(params.gcd_issue_id, { min: 1 }) : (guideItem?.gcd_issue_id ?? null);
+
+  maybePruneExpiredApiCache();
+  const linkedBook = guideItem?.book_id ? presentBook(getBookRow(guideItem.book_id)) : null;
+
+  const cvKey = comicVineApiKey();
+  const metronAuth = metronCredentials();
+  const fetched = await catalog.fetchComicIssueDetails({
+    seriesName,
+    seriesYear,
+    issueNumber,
+    collectedIn,
+    publisher,
+    gcdSeriesId,
+    gcdIssueId,
+  }, { fetchImpl, comicVineKey: cvKey, metronAuth });
+
+  let cover = linkedBook?.cover || null;
+  let coverFile = linkedBook ? getBookRow(linkedBook.id)?.cover_file || null : null;
+  let coverKind = cover ? 'issue' : null;
+  if (!cover && fetched?.cover_url) {
+    const cachedFile = await cacheIssueCover(fetched.cover_url, { fetchImpl });
+    if (cachedFile) {
+      coverFile = cachedFile;
+      cover = `/covers/file/${cachedFile}`;
+      coverKind = fetched.cover_kind || 'issue';
+    }
+  }
+
+  return {
+    series_name: seriesName,
+    series_year: seriesYear ?? fetched?.series_year ?? null,
+    issue_number: issueNumber,
+    title: guideItem?.title || fetched?.title || null,
+    publisher: publisher || fetched?.publisher || null,
+    release_date: fetched?.release_date || null,
+    pages: fetched?.pages || null,
+    credits: fetched?.credits || { writer: [], artist: [], colorist: [], cover_artist: [] },
+    characters: fetched?.characters || [],
+    synopsis: fetched?.synopsis || null,
+    collected_in: collectedIn || null,
+    note: guideItem?.note || null,
+    optional: guideItem ? !!guideItem.optional : false,
+    arc: guideItem?.arc || null,
+    guide_id: guideItem?.guide_id ?? null,
+    guide_title: guideItem?.guide_title ?? null,
+    guide_item_id: guideItem?.id ?? null,
+    read_at: guideItem?.read_at ?? null,
+    rating: guideItem?.rating ?? null,
+    book_id: guideItem?.book_id ?? null,
+    book: linkedBook,
+    cover,
+    cover_file: coverFile,
+    cover_kind: coverKind,
+    source: fetched?.source || null,
+    external_url: fetched?.external_url || null,
+    has_single_issue_cover_source: !!(cvKey || metronAuth),
+  };
+}
+
+export async function importComicIssue(body, { fetchImpl = globalThis.fetch } = {}) {
+  const seriesName = clampText(body?.series_name, 160);
+  if (!seriesName) throw new HttpError(400, 'Informe o nome da série.');
+  const seriesYear = body?.series_year ? asInt(body.series_year, { min: 1900, message: 'Ano inválido.' }) : null;
+  const issueNumber = clampText(body?.issue_number ?? '1', 24) || '1';
+  const guideItemId = body?.guide_item_id ? asInt(body.guide_item_id, { min: 1, message: 'Item de guia inválido.' }) : null;
+
+  const details = await getComicIssue({
+    series: seriesName,
+    year: seriesYear,
+    number: issueNumber,
+    collected_in: body?.collected_in,
+    publisher: body?.publisher,
+    item_id: guideItemId,
+  }, { fetchImpl });
+
+  const status = ['want', 'reading', 'read', 'dropped', null].includes(body?.status)
+    ? body.status
+    : (details.read_at ? 'read' : 'want');
+
+  if (details.book_id) {
+    const existingLinked = getBookRow(details.book_id);
+    if (existingLinked) return presentBook(existingLinked);
+  }
+
+  const keyHash = createHash('sha256')
+    .update(`${foldText(seriesName)}|${details.series_year || ''}|${issueNumber.toLowerCase()}`)
+    .digest('hex')
+    .slice(0, 12);
+  const id = `ci_${keyHash}`;
+  const existing = getBookRow(id);
+  if (existing) {
+    if (guideItemId) {
+      db.prepare('UPDATE reading_guide_items SET book_id = ? WHERE id = ?').run(id, guideItemId);
+    }
+    return presentBook(existing);
+  }
+
+  const title = `${seriesName}${details.series_year ? ` (${details.series_year})` : ''} #${issueNumber}${details.title ? `: ${details.title}` : ''}`.slice(0, 300);
+  const credits = details.credits || {};
+  const authors = [...new Set([...(credits.writer || []), ...(credits.artist || [])])].slice(0, 6);
+  const yearMatch = String(details.release_date || '').match(/\b(19\d{2}|20\d{2})\b/);
+  const year = yearMatch ? Number(yearMatch[1]) : details.series_year;
+
+  return transaction(() => {
+    db.prepare(`INSERT INTO books (
+        id, title, title_is_pt, authors, year, pages, cover_file, description, subjects,
+        media_type, comic_format, publisher, series_name, series_year,
+        issue_number, issues_count, collects, credits_json, characters, source
+      ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, 'comic', 'issue', ?, ?, ?, ?, 1, ?, ?, ?, 'manual')`)
+      .run(
+        id,
+        title,
+        JSON.stringify(authors),
+        year,
+        details.pages,
+        details.cover_file || null,
+        details.synopsis,
+        JSON.stringify(['Quadrinhos']),
+        details.publisher,
+        seriesName,
+        details.series_year,
+        issueNumber,
+        details.collected_in,
+        JSON.stringify({
+          ...(credits.writer?.length ? { writer: credits.writer } : {}),
+          ...(credits.artist?.length ? { artist: credits.artist } : {}),
+          ...(credits.colorist?.length ? { colorist: credits.colorist } : {}),
+        }),
+        JSON.stringify(details.characters || []),
+      );
+    if (status !== null) {
+      db.prepare('INSERT INTO shelf (book_id, status, started_on) VALUES (?, ?, ?) ON CONFLICT(book_id) DO NOTHING')
+        .run(id, status, status === 'reading' ? today() : null);
+    }
+    if (guideItemId) {
+      db.prepare('UPDATE reading_guide_items SET book_id = ? WHERE id = ?').run(id, guideItemId);
+    }
+    return presentBook(getBookRow(id));
+  });
 }
 
 export async function getGcdSeries(seriesId, { fetchImpl = globalThis.fetch } = {}) {
@@ -333,6 +694,51 @@ export function listPresetGuides() {
       };
     }),
     glossary: COMIC_GLOSSARY,
+  };
+}
+
+export function getPresetGuide(slug) {
+  const preset = PRESET_GUIDES.find((p) => p.slug === slug);
+  if (!preset) throw new HttpError(404, 'Guia pronto não encontrado.');
+  const installed = db.prepare('SELECT id FROM reading_guides WHERE slug = ?').get(slug);
+  const arcMap = new Map();
+  const items = preset.items.map((it, position) => {
+    const arcName = it.arc || 'Leitura principal';
+    let entry = arcMap.get(arcName);
+    if (!entry) {
+      entry = { name: arcName, order: it.arc_order ?? 0, total: 0, core_total: 0 };
+      arcMap.set(arcName, entry);
+    }
+    entry.total++;
+    if (!it.optional) entry.core_total++;
+    return {
+      position,
+      arc: it.arc ?? null,
+      arc_order: it.arc_order ?? 0,
+      series_name: it.series_name,
+      series_year: it.series_year ?? null,
+      issue_number: it.issue_number,
+      title: it.title ?? null,
+      collected_in: it.collected_in ?? null,
+      optional: !!it.optional,
+      note: it.note ?? null,
+    };
+  });
+  const coreTotal = items.filter((i) => !i.optional).length;
+  return {
+    slug: preset.slug,
+    title: preset.title,
+    subtitle: preset.subtitle,
+    description: preset.description,
+    publisher: preset.publisher,
+    creator: preset.creator,
+    characters: preset.characters || [],
+    total: items.length,
+    core_total: coreTotal,
+    optional_count: items.length - coreTotal,
+    arcs: [...arcMap.values()].sort((a, b) => a.order - b.order),
+    items,
+    installed_guide_id: installed?.id ?? null,
   };
 }
 

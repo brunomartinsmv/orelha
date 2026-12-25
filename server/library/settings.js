@@ -56,11 +56,47 @@ const FIELDS = {
   reading_timer: { key: 'reading_timer', parse: parseFlag },
   apple_covers: { key: 'apple_covers', parse: parseFlag },
   comic_mode: { key: 'comic_mode', parse: parseFlag },
+  comicvine_api_key: {
+    key: 'comicvine_api_key',
+    secret: true,
+    parse: (v) => {
+      if (v === null || v === '') return null;
+      if (typeof v !== 'string') throw new HttpError(400, 'Chave da Comic Vine inválida.');
+      const clean = v.trim();
+      if (!clean) return null;
+      if (clean.length > 120 || /\s/.test(clean)) throw new HttpError(400, 'Chave da Comic Vine inválida.');
+      return clean;
+    },
+  },
+  metron_username: {
+    key: 'metron_username',
+    secret: true,
+    parse: (v) => {
+      if (v === null || v === '') return null;
+      if (typeof v !== 'string') throw new HttpError(400, 'Usuário do Metron inválido.');
+      return v.trim().slice(0, 120) || null;
+    },
+  },
+  metron_password: {
+    key: 'metron_password',
+    secret: true,
+    parse: (v) => {
+      if (v === null || v === '') return null;
+      if (typeof v !== 'string') throw new HttpError(400, 'Senha do Metron inválida.');
+      return v.slice(0, 200) || null;
+    },
+  },
 };
 
 export const readingTimerEnabled = () => getSetting('reading_timer') === '1';
 export const appleCoversEnabled = () => getSetting('apple_covers') === '1';
 export const comicModeEnabled = () => getSetting('comic_mode') === '1';
+export const comicVineApiKey = () => getSetting('comicvine_api_key') || process.env.COMICVINE_API_KEY || null;
+export const metronCredentials = () => {
+  const username = getSetting('metron_username') || process.env.METRON_USER || null;
+  const password = getSetting('metron_password') || process.env.METRON_PASS || null;
+  return username && password ? { username, password } : null;
+};
 
 export function updateSettings(body) {
   const updates = Object.entries(FIELDS)
@@ -82,7 +118,7 @@ const isDemoGoal = (field) => field === 'goal' && !!getSetting('goal_is_demo');
 
 export function exportSettings() {
   return Object.fromEntries(Object.entries(FIELDS)
-    .filter(([field]) => !isDemoGoal(field))
+    .filter(([field, def]) => !def.secret && !isDemoGoal(field))
     .map(([field, { key }]) => [field, getSetting(key)])
     .filter(([, value]) => value !== null));
 }
@@ -91,7 +127,8 @@ export function exportSettings() {
 export function importSettings(settings) {
   if (!settings || typeof settings !== 'object') return;
   const missing = {};
-  for (const [field, { key, parse }] of Object.entries(FIELDS)) {
+  for (const [field, { key, parse, secret }] of Object.entries(FIELDS)) {
+    if (secret) continue;
     if (settings[field] === undefined || settings[field] === null) continue;
     if (getSetting(key) !== null && !isDemoGoal(field)) continue;
     try {

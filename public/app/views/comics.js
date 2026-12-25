@@ -21,7 +21,7 @@ import {
   useFetch,
   usePageTitle,
 } from '../lib.js';
-import { Cover, ErrorBox, Icon, PageHeader, Sheet, Stars, Toggle } from '../ui.js';
+import { Cover, ErrorBox, Icon, PageHeader, Sheet, StarInput, Stars, Toggle } from '../ui.js';
 import { BookPeek } from '../peek.js';
 
 export function useOfflineState() {
@@ -53,6 +53,225 @@ export function formatIssueRef(item) {
   const yr = item.series_year ? ` (${item.series_year})` : '';
   const numPart = item.issue_number ? ` #${item.issue_number}` : '';
   return `${item.series_name}${yr}${numPart}`;
+}
+
+export function IssueDetailSheet({ issue, guideId = null, onClose }) {
+  const offline = useOfflineState();
+  const [busyRead, setBusyRead] = useState(false);
+  const [busyImport, setBusyImport] = useState(false);
+  const [overrideReadAt, setOverrideReadAt] = useState(undefined);
+  const [overrideRating, setOverrideRating] = useState(undefined);
+  const [overrideBookId, setOverrideBookId] = useState(undefined);
+
+  useEffect(() => {
+    setOverrideReadAt(undefined);
+    setOverrideRating(undefined);
+    setOverrideBookId(undefined);
+  }, [issue?.id, issue?.series_name, issue?.issue_number]);
+
+  const queryPath = useMemo(() => {
+    if (!issue?.series_name) return null;
+    const qs = new URLSearchParams({ series: issue.series_name, number: String(issue.issue_number || '1') });
+    if (issue.series_year) qs.set('year', String(issue.series_year));
+    if (issue.collected_in) qs.set('collected_in', issue.collected_in);
+    if (issue.publisher) qs.set('publisher', issue.publisher);
+    if (issue.id && (guideId || issue.guide_id)) qs.set('item_id', String(issue.id));
+    if (issue.gcd_series_id) qs.set('gcd_series_id', String(issue.gcd_series_id));
+    if (issue.gcd_issue_id) qs.set('gcd_issue_id', String(issue.gcd_issue_id));
+    return `/comics/issue?${qs.toString()}`;
+  }, [issue?.series_name, issue?.series_year, issue?.issue_number, issue?.collected_in, issue?.publisher, issue?.id, guideId, issue?.guide_id, issue?.gcd_series_id, issue?.gcd_issue_id]);
+
+  const { data, loading } = useFetch(queryPath);
+  const effGuideId = guideId || issue?.guide_id || data?.guide_id || null;
+  const effItemId = (effGuideId && (issue?.id || data?.guide_item_id)) || null;
+  const localReadAt = overrideReadAt !== undefined ? overrideReadAt : (data?.read_at ?? issue?.read_at ?? null);
+  const localRating = overrideRating !== undefined ? overrideRating : (data?.rating ?? issue?.rating ?? null);
+  const bookId = overrideBookId !== undefined ? overrideBookId : (data?.book_id ?? issue?.book_id ?? null);
+  const ref = formatIssueRef(data || issue);
+  const storyTitle = data?.title || issue?.title || null;
+  const publisher = data?.publisher || issue?.publisher || null;
+  const collectedIn = data?.collected_in || issue?.collected_in || null;
+  const note = data?.note || issue?.note || null;
+  const cover = data?.cover || issue?.cover || null;
+  const coverKind = data?.cover_kind || issue?.cover_kind || null;
+  const credits = data?.credits || {};
+  const authors = [...new Set([...(credits.writer || []), ...(credits.artist || [])])];
+
+  const coverBook = {
+    id: bookId || `issue:${ref}`,
+    title: ref,
+    authors: authors.length ? authors : [publisher || 'Quadrinho'],
+    cover,
+  };
+
+  const toggleRead = async () => {
+    if (offline || !effGuideId || !effItemId || busyRead) return;
+    const nextRead = !localReadAt;
+    setBusyRead(true);
+    const ok = await act(
+      () => api(`/comics/guides/${effGuideId}/items/${effItemId}`, { method: 'PATCH', body: { read: nextRead } }),
+      nextRead ? `${ref} marcada como lida.` : `${ref} desmarcada.`,
+    );
+    setBusyRead(false);
+    if (ok) setOverrideReadAt(nextRead ? new Date().toLocaleDateString('en-CA') : null);
+  };
+
+  const setRating = async (val) => {
+    if (offline || !effGuideId || !effItemId) return;
+    setOverrideRating(val);
+    await act(() => api(`/comics/guides/${effGuideId}/items/${effItemId}`, { method: 'PATCH', body: { rating: val } }));
+  };
+
+  const addToShelf = async () => {
+    if (offline || busyImport) return;
+    setBusyImport(true);
+    const created = await act(
+      () => api('/comics/from-issue', {
+        method: 'POST',
+        body: {
+          series_name: issue.series_name,
+          series_year: data?.series_year || issue.series_year || null,
+          issue_number: issue.issue_number || '1',
+          collected_in: collectedIn,
+          publisher,
+          guide_item_id: effItemId,
+        },
+      }),
+      'Edição adicionada à estante de quadrinhos.',
+    );
+    setBusyImport(false);
+    if (created?.id) setOverrideBookId(created.id);
+  };
+
+  return html`<${Sheet} title=${ref} onClose=${onClose}>
+    <div class="issue-sheet-hero">
+      <div class="issue-sheet-cover">
+        <${Cover} book=${coverBook} size="L" />
+        ${coverKind === 'collected' && html`<span class="issue-cover-tag">Capa do encadernado</span>`}
+      </div>
+      <div class="issue-sheet-meta">
+        ${storyTitle && html`<h3 class="issue-sheet-story">${storyTitle}</h3>`}
+        <div class="comic-pills" style="margin-top:6px">
+          ${publisher && html`<span class="comic-pill strong">${publisher}</span>`}
+          ${data?.release_date && html`<span class="comic-pill">${data.release_date}</span>`}
+          ${data?.pages && html`<span class="comic-pill">${data.pages} pág.</span>`}
+          ${issue?.optional && html`<span class="comic-pill opt">Opcional</span>`}
+        </div>
+        ${(issue?.arc || data?.arc || issue?.guide_title || data?.guide_title) && html`<p class="muted" style="font-size:13px;margin-top:8px">
+          ${[data?.guide_title || issue?.guide_title, data?.arc || issue?.arc].filter(Boolean).join(' · ')}
+        </p>`}
+        ${loading && !data && html`<p class="muted" style="font-size:13px;margin-top:8px">Buscando capa e detalhes da edição…</p>`}
+        ${credits.writer?.length > 0 && html`<p class="issue-sheet-credit"><strong>Roteiro:</strong> ${credits.writer.join(', ')}</p>`}
+        ${credits.artist?.length > 0 && html`<p class="issue-sheet-credit"><strong>Arte:</strong> ${credits.artist.join(', ')}</p>`}
+        ${credits.colorist?.length > 0 && html`<p class="issue-sheet-credit"><strong>Cores:</strong> ${credits.colorist.join(', ')}</p>`}
+        ${credits.cover_artist?.length > 0 && html`<p class="issue-sheet-credit"><strong>Capa:</strong> ${credits.cover_artist.join(', ')}</p>`}
+      </div>
+    </div>
+
+    ${(!cover || coverKind === 'collected') && data && html`<div class="issue-cover-hint">
+      <span>${coverKind === 'collected'
+        ? 'Mostrando a capa do encadernado.'
+        : 'Capa desta edição avulsa indisponível sem chave de catálogo.'}</span>
+      <span class="issue-cover-links">
+        ${data.external_url && html`<a href=${data.external_url} target="_blank" rel="noopener noreferrer">Ver edição na wiki</a>`}
+        ${!data.has_single_issue_cover_source && html`<a href="/ajustes" onClick=${onClose}>Ativar capas avulsas</a>`}
+      </span>
+    </div>`}
+
+    ${collectedIn && html`<p class="comic-collects" style="margin-top:12px">Encadernado: <strong>${collectedIn}</strong></p>`}
+    ${note && html`<p class="muted" style="font-size:13.5px;margin-top:8px">${note}</p>`}
+    ${data?.synopsis && html`<p class="prose" style="font-size:14.5px;margin-top:12px">${data.synopsis}</p>`}
+
+    ${data?.characters?.length > 0 && html`<div class="tags" style="margin-top:12px">
+      ${data.characters.slice(0, 10).map((c) => html`<span key=${c} class="tag">${c}</span>`)}
+    </div>`}
+
+    ${effGuideId && effItemId && html`<div class="issue-sheet-guide-actions">
+      <button type="button" class=${`btn ${localReadAt ? '' : 'primary'} block`} disabled=${offline || busyRead} onClick=${toggleRead}>
+        <${Icon.check} /> ${busyRead ? 'Salvando…' : localReadAt ? `Lida${localReadAt ? ` em ${formatDate(localReadAt)}` : ''} · Desmarcar` : 'Marcar edição como lida'}
+      </button>
+      ${!offline && html`<div style="margin-top:10px">
+        <${StarInput} value=${localRating} onChange=${setRating} />
+      </div>`}
+    </div>`}
+
+    <div class="btn-row" style="margin-top:14px">
+      ${bookId
+        ? html`<a class="btn small primary" href=${`/livro/${encodeURIComponent(bookId)}`} onClick=${onClose}><${Icon.open} /> Abrir na estante</a>`
+        : html`<button type="button" class="btn small" disabled=${offline || busyImport} onClick=${addToShelf}><${Icon.plus} /> ${busyImport ? 'Salvando…' : 'Adicionar à estante de HQs'}</button>`}
+      ${effGuideId && !guideId && html`<a class="btn small" href=${`/quadrinhos/guia/${effGuideId}`} onClick=${onClose}><${Icon.guide} /> Abrir guia</a>`}
+      <a class="btn small" href=${`/buscar?tipo=quadrinhos&gcd=1&q=${encodeURIComponent(`${issue.series_name}${issue.series_year ? ` ${issue.series_year}` : ''}`)}`} onClick=${onClose}><${Icon.search} /> Ver série</a>
+    </div>
+  <//>`;
+}
+
+function PresetPreviewSheet({ slug, onInstall, installing, onSelectIssue, onClose }) {
+  const { data: preset, error, loading } = useFetch(slug ? `/comics/presets/${encodeURIComponent(slug)}` : null);
+  const [hideOptional, setHideOptional] = useState(false);
+
+  const groupedArcs = useMemo(() => {
+    if (!preset?.items) return [];
+    const map = new Map();
+    for (const item of preset.items) {
+      if (hideOptional && item.optional) continue;
+      const name = item.arc || 'Leitura principal';
+      let entry = map.get(name);
+      if (!entry) {
+        entry = { name, order: item.arc_order ?? 0, items: [] };
+        map.set(name, entry);
+      }
+      entry.items.push(item);
+    }
+    return [...map.values()].sort((a, b) => a.order - b.order);
+  }, [preset?.items, hideOptional]);
+
+  return html`<${Sheet} title=${preset?.title || 'Prévia do guia'} onClose=${onClose}>
+    ${error && !preset && html`<${ErrorBox} error=${error} onRetry=${invalidate} />`}
+    ${loading && !preset && html`<p class="muted" style="padding:14px 0">Carregando edições do guia…</p>`}
+    ${preset && html`
+      ${preset.subtitle && html`<p class="result-meta">${preset.subtitle}</p>`}
+      ${preset.description && html`<p class="preset-desc" style="margin-top:8px">${preset.description}</p>`}
+      <div class="comic-pills" style="margin-top:10px">
+        <span class="comic-pill strong">${plural(preset.core_total, 'edição essencial', 'edições essenciais')}</span>
+        ${preset.optional_count > 0 && html`<span class="comic-pill">+${preset.optional_count} opcionais</span>`}
+        <span class="comic-pill">${plural(preset.arcs?.length || 0, 'arco', 'arcos')}</span>
+      </div>
+      ${preset.optional_count > 0 && html`<div class="guide-opt-toggle" style="margin-top:10px">
+        <${Toggle} label=${`Ocultar opcionais (${preset.optional_count})`} checked=${hideOptional} onChange=${setHideOptional} />
+      </div>`}
+      <p class="muted" style="font-size:12.5px;margin-top:8px">Toque em qualquer edição para ver capa e detalhes antes de começar.</p>
+
+      <div class="preset-preview-list">
+        ${groupedArcs.map((arc, idx) => html`<details key=${`${arc.name}-${hideOptional}`} class="preset-preview-arc" open=${idx === 0 || groupedArcs.length <= 3}>
+          <summary class="preset-preview-head">
+            <span><strong>${idx + 1}. ${arc.name}</strong></span>
+            <span class="muted" style="font-size:12.5px">${plural(arc.items.length, 'edição', 'edições')}</span>
+          </summary>
+          <div class="preset-preview-items">
+            ${arc.items.map((item, j) => html`<button key=${`${arc.name}-${j}`} type="button" class="preset-preview-row"
+              onClick=${() => onSelectIssue({ ...item, publisher: preset.publisher })}>
+              <span style="min-width:0;text-align:left">
+                <span class="issue-title-line">
+                  <span class="issue-ref" style="font-size:14px">${formatIssueRef(item)}</span>
+                  ${item.optional && html`<span class="comic-pill opt">Opcional</span>`}
+                </span>
+                ${(item.title || item.note || item.collected_in) && html`<span class="issue-meta" style="display:block">
+                  ${[item.title, item.note, item.collected_in ? `Encadernado: ${item.collected_in}` : null].filter(Boolean).join(' · ')}
+                </span>`}
+              </span>
+              <span class="issue-open-chevron"><${Icon.chevron} /></span>
+            </button>`)}
+          </div>
+        </details>`)}
+      </div>
+
+      <div class="sticky-save">
+        <button type="button" class="btn primary block" disabled=${installing} onClick=${() => onInstall(preset)}>
+          ${installing ? 'Adicionando…' : preset.installed_guide_id ? 'Abrir guia ativo' : 'Começar este guia'}
+        </button>
+      </div>
+    `}
+  <//>`;
 }
 
 export function BeginnerGlossarySheet({ glossary = [], onClose }) {
@@ -332,6 +551,8 @@ function GuidesTab({ onOpenGlossary }) {
   const { data: presetData } = useFetch('/comics/presets');
   const offline = useOfflineState();
   const [creating, setCreating] = useState(false);
+  const [previewSlug, setPreviewSlug] = useState(null);
+  const [previewIssue, setPreviewIssue] = useState(null);
   const [busyItemId, setBusyItemId] = useState(null);
   const [installingSlug, setInstallingSlug] = useState(null);
 
@@ -393,7 +614,7 @@ function GuidesTab({ onOpenGlossary }) {
           return html`<article key=${p.slug} class="preset-card">
             <div class="preset-head">
               <div>
-                <h3>${p.title}</h3>
+                <h3><button type="button" class="preset-title-btn" onClick=${() => setPreviewSlug(p.slug)}>${p.title}</button></h3>
                 <p class="result-meta">${p.subtitle}</p>
               </div>
               <span class="comic-pill">${plural(p.core_total, 'edição', 'edições')}</span>
@@ -404,9 +625,12 @@ function GuidesTab({ onOpenGlossary }) {
             </div>
             <div class="preset-foot">
               <span class="muted" style="font-size:12px">${plural(p.arcs.length, 'arco', 'arcos')}${p.optional_count > 0 ? ` · +${p.optional_count} opcionais` : ''}</span>
-              <button type="button" class=${`btn small ${installed ? '' : 'primary'}`} disabled=${installingSlug === p.slug} onClick=${() => installPreset(p)}>
-                ${installingSlug === p.slug ? 'Adicionando…' : installed ? 'Abrir guia' : 'Começar guia'}
-              </button>
+              <div class="btn-row" style="gap:6px">
+                <button type="button" class="btn small" onClick=${() => setPreviewSlug(p.slug)}>Ver edições</button>
+                <button type="button" class=${`btn small ${installed ? '' : 'primary'}`} disabled=${installingSlug === p.slug} onClick=${() => installPreset(p)}>
+                  ${installingSlug === p.slug ? 'Adicionando…' : installed ? 'Abrir guia' : 'Começar guia'}
+                </button>
+              </div>
             </div>
           </article>`;
         })}
@@ -414,6 +638,11 @@ function GuidesTab({ onOpenGlossary }) {
     </section>`}
 
     ${creating && html`<${NewGuideSheet} onClose=${() => setCreating(false)} />`}
+    ${previewSlug && html`<${PresetPreviewSheet} slug=${previewSlug} installing=${installingSlug === previewSlug}
+      onInstall=${(p) => { setPreviewSlug(null); installPreset(p); }}
+      onSelectIssue=${(it) => setPreviewIssue(it)}
+      onClose=${() => setPreviewSlug(null)} />`}
+    ${previewIssue && html`<${IssueDetailSheet} issue=${previewIssue} onClose=${() => setPreviewIssue(null)} />`}
   </div>`;
 }
 
@@ -678,6 +907,7 @@ export function ComicGuideView({ id }) {
   const [hideOptional, setHideOptional] = useState(false);
   const [editing, setEditing] = useState(false);
   const [appending, setAppending] = useState(false);
+  const [selectedIssue, setSelectedIssue] = useState(null);
   const [busyIds, setBusyIds] = useState(() => new Set());
   const [busyArc, setBusyArc] = useState(null);
 
@@ -783,20 +1013,20 @@ export function ComicGuideView({ id }) {
     ${offline && html`<p class="muted" style="font-size:13px;margin-top:10px">Sem conexão: marque ou edite as edições deste guia quando o servidor voltar.</p>`}
 
     ${nextItem && html`<section class="guide-next-hero" aria-label="Próxima edição">
-      <div style="min-width:0">
+      <button type="button" class="guide-next-open" onClick=${() => setSelectedIssue({ ...nextItem, publisher: guide.publisher, guide_title: guide.title })}>
         <p class="forecast-kicker">Próxima da ordem${nextItem.arc ? ` · ${nextItem.arc}` : ''}</p>
         <h2 class="guide-next-title">${formatIssueRef(nextItem)}</h2>
         ${nextItem.title && html`<p class="guide-next-sub">${nextItem.title}</p>`}
         ${nextItem.note && html`<p class="guide-next-note">${nextItem.note}</p>`}
         ${nextItem.collected_in && html`<p class="muted" style="font-size:12px;margin-top:4px">Encadernado: ${nextItem.collected_in}</p>`}
-      </div>
+      </button>
       <div class="btn-row" style="flex:none">
         <button type="button" class="btn primary" disabled=${offline || busyIds.has(nextItem.id)} title=${offline ? 'Sem conexão com o servidor' : undefined} onClick=${() => toggleItem(nextItem)}>
           <${Icon.check} /> ${busyIds.has(nextItem.id) ? 'Salvando…' : 'Marcar como lida'}
         </button>
-        <a class="btn" href=${`/buscar?tipo=quadrinhos&gcd=1&q=${encodeURIComponent(`${nextItem.series_name}${nextItem.series_year ? ` ${nextItem.series_year}` : ''}`)}`}>
-          <${Icon.search} /> Buscar
-        </a>
+        <button type="button" class="btn" onClick=${() => setSelectedIssue({ ...nextItem, publisher: guide.publisher, guide_title: guide.title })}>
+          Ver capa e detalhes
+        </button>
       </div>
     </section>`}
 
@@ -864,21 +1094,27 @@ export function ComicGuideView({ id }) {
                   onClick=${() => toggleItem(item)}>
                   ${checked && html`<${Icon.check} />`}
                 </button>
-                <div class="issue-body">
-                  <div class="issue-title-line">
-                    <span class="issue-ref">${formatIssueRef(item)}</span>
-                    ${item.optional && html`<span class="comic-pill opt">Opcional</span>`}
-                    ${isNext && html`<span class="comic-pill next-pill">Próxima</span>`}
-                  </div>
-                  ${item.title && html`<div class="issue-sub">${item.title}</div>`}
-                  ${(item.note || item.collected_in || item.read_at) && html`<div class="issue-meta">
-                    ${[
-                      item.note,
-                      item.collected_in ? `Encadernado: ${item.collected_in}` : null,
-                      item.read_at ? `Lida em ${formatDate(item.read_at)}` : null,
-                    ].filter(Boolean).join(' · ')}
-                  </div>`}
-                </div>
+                <button type="button" class="issue-open-btn"
+                  aria-label=${`Ver capa e detalhes de ${formatIssueRef(item)}`}
+                  onClick=${() => setSelectedIssue({ ...item, publisher: guide.publisher, guide_title: guide.title })}>
+                  <span class="issue-body">
+                    <span class="issue-title-line">
+                      <span class="issue-ref">${formatIssueRef(item)}</span>
+                      ${item.optional && html`<span class="comic-pill opt">Opcional</span>`}
+                      ${isNext && html`<span class="comic-pill next-pill">Próxima</span>`}
+                      ${item.rating && html`<${Stars} value=${item.rating} size=${11} />`}
+                    </span>
+                    ${item.title && html`<span class="issue-sub" style="display:block">${item.title}</span>`}
+                    ${(item.note || item.collected_in || item.read_at) && html`<span class="issue-meta" style="display:block">
+                      ${[
+                        item.note,
+                        item.collected_in ? `Encadernado: ${item.collected_in}` : null,
+                        item.read_at ? `Lida em ${formatDate(item.read_at)}` : null,
+                      ].filter(Boolean).join(' · ')}
+                    </span>`}
+                  </span>
+                  <span class="issue-open-chevron"><${Icon.chevron} /></span>
+                </button>
                 <div class="issue-actions">
                   ${item.book_id && html`<a class="icon-btn" href=${`/livro/${encodeURIComponent(item.book_id)}`} aria-label="Abrir HQ vinculada" title="Abrir HQ"><${Icon.open} /></a>`}
                   <button type="button" class="icon-btn" onClick=${() => removeItem(item)} aria-label=${`Remover ${formatIssueRef(item)}`} title="Remover do guia"><${Icon.close} /></button>
@@ -892,5 +1128,6 @@ export function ComicGuideView({ id }) {
 
     ${editing && html`<${NewGuideSheet} guide=${guide} onClose=${() => setEditing(false)} />`}
     ${appending && html`<${AppendIssuesSheet} guide=${guide} onClose=${() => setAppending(false)} />`}
+    ${selectedIssue && html`<${IssueDetailSheet} issue=${selectedIssue} guideId=${guide.id} onClose=${() => setSelectedIssue(null)} />`}
   </main>`;
 }

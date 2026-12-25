@@ -10,7 +10,7 @@ import {
   presentBook,
   requireBook,
 } from './shared.js';
-import { appleCoversEnabled, comicModeEnabled, exportSettings, homeQuoteSource, readingTimerEnabled } from './settings.js';
+import { appleCoversEnabled, comicModeEnabled, comicVineApiKey, exportSettings, homeQuoteSource, metronCredentials, readingTimerEnabled } from './settings.js';
 import { comicCounts } from './comics.js';
 
 export function setFavorite(slot, bookId) {
@@ -81,7 +81,13 @@ export function profile() {
     reading_timer: readingTimerEnabled(),
     apple_covers: appleCoversEnabled(),
     comic_mode: comicsOn,
-    ...(comicsOn ? { comic_counts: comicCounts() } : {}),
+    ...(comicsOn ? {
+      comic_counts: comicCounts(),
+      comic_cover_sources: {
+        comicvine: !!comicVineApiKey(),
+        metron: !!metronCredentials(),
+      },
+    } : {}),
     recap_years: recapYears,
     demo: hasDemoData(),
   };

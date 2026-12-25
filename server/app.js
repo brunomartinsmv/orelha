@@ -34,6 +34,7 @@ const MIME = {
 
 const normalizeIp = (ip) => ip.trim().toLowerCase().replace(/^::ffff:/, '');
 const UPLOADED_COVER_RE = /^up-[0-9a-f-]+\.(jpg|png|webp)$/;
+const SERVABLE_COVER_FILE_RE = /^(?:up-[0-9a-f-]+|ci-[0-9a-f]{16})\.(jpg|png|webp)$/;
 
 export function createApp(config, { fetchImpl = fetch } = {}) {
   const allowedIps = new Set(Object.values(config.allowedDevices || {}).flat().map(normalizeIp));
@@ -102,6 +103,17 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
     fetchImpl,
     includeGcd: query.get('gcd') !== '0',
   }));
+  route('GET', '/api/comics/issue', ({ query }) => lib.getComicIssue({
+    series: query.get('series'),
+    year: query.get('year'),
+    number: query.get('number'),
+    collected_in: query.get('collected_in'),
+    publisher: query.get('publisher'),
+    item_id: query.get('item_id'),
+    gcd_series_id: query.get('gcd_series_id'),
+    gcd_issue_id: query.get('gcd_issue_id'),
+  }, { fetchImpl }));
+  route('POST', '/api/comics/from-issue', ({ body }) => lib.importComicIssue(body, { fetchImpl }));
   route('GET', '/api/comics/gcd/series/:id', ({ params }) => lib.getGcdSeries(id(params.id), { fetchImpl }));
   route('POST', '/api/comics/from-gcd', ({ body }) => lib.importFromGcd(body, { fetchImpl }));
   route('GET', '/api/comics/shelf', ({ query }) => lib.comicShelfList({
@@ -113,6 +125,7 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
   }));
   route('GET', '/api/comics/stats', ({ query }) => lib.comicStats({ year: query.get('year') }));
   route('GET', '/api/comics/presets', () => lib.listPresetGuides());
+  route('GET', '/api/comics/presets/:slug', ({ params }) => lib.getPresetGuide(params.slug));
   route('GET', '/api/comics/guides', () => lib.listReadingGuides());
   route('POST', '/api/comics/guides', ({ body }) => lib.createReadingGuide(body));
   route('POST', '/api/comics/guides/preset/:slug', ({ params }) => lib.installPresetGuide(params.slug));
@@ -455,7 +468,7 @@ async function serveCover(req, res, url, fetchImpl = fetch) {
   if (parts.length !== 3) throw new HttpError(404, 'Capa não encontrada.');
 
   if (kind === 'file') {
-    if (!UPLOADED_COVER_RE.test(value)) throw new HttpError(404, 'Capa não encontrada.');
+    if (!SERVABLE_COVER_FILE_RE.test(value)) throw new HttpError(404, 'Capa não encontrada.');
     const path = join(COVERS_DIR, value);
     if (!existsSync(path)) throw new HttpError(404, 'Capa não encontrada.');
     return sendImage(req, res, path);

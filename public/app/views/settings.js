@@ -12,6 +12,10 @@ export function SettingsView() {
   const [importing, setImporting] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPace, setSavingPace] = useState(false);
+  const [cvKey, setCvKey] = useState('');
+  const [metronUser, setMetronUser] = useState('');
+  const [metronPass, setMetronPass] = useState('');
+  const [savingComicKeys, setSavingComicKeys] = useState(false);
   const [ambiguous, setAmbiguous] = useState([]);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const session = useReadingSession();
@@ -116,6 +120,33 @@ export function SettingsView() {
     }
   };
 
+  const saveComicKeys = async (e) => {
+    e.preventDefault();
+    if (savingComicKeys) return;
+    const body = {};
+    if (cvKey.trim()) body.comicvine_api_key = cvKey.trim();
+    if (metronUser.trim() && metronPass) {
+      body.metron_username = metronUser.trim();
+      body.metron_password = metronPass;
+    }
+    if (!Object.keys(body).length) return;
+    setSavingComicKeys(true);
+    const ok = await act(() => api('/settings', { method: 'PUT', body }), 'Credenciais salvas localmente.');
+    setSavingComicKeys(false);
+    if (ok) {
+      setCvKey('');
+      setMetronUser('');
+      setMetronPass('');
+    }
+  };
+
+  const clearComicSource = (which) => {
+    const body = which === 'comicvine'
+      ? { comicvine_api_key: null }
+      : { metron_username: null, metron_password: null };
+    saveOption(body);
+  };
+
   const currentYear = new Date().getFullYear();
 
   return html`<main class="page">
@@ -178,7 +209,27 @@ export function SettingsView() {
         <h2>Modo quadrinhos</h2>
         <p>Libera busca em catálogo de HQs (Grand Comics Database e Apple Books), guias de leitura de sagas edição por edição, créditos de roteiro e arte, editora e personagens. Livros e quadrinhos ficam separados na estante e na meta anual.</p>
         <${Toggle} label="Ativar modo quadrinhos" checked=${data.comic_mode} onChange=${(on) => saveOption({ comic_mode: on })} />
-        ${data.comic_mode && html`<div style="margin-top:10px"><a class="btn small" href="/quadrinhos">Abrir quadrinhos</a></div>`}
+        ${data.comic_mode && html`
+          <div style="margin-top:10px"><a class="btn small" href="/quadrinhos">Abrir quadrinhos</a></div>
+          <details class="comic-keys-box">
+            <summary>Capas de cada edição avulsa (opcional)</summary>
+            <p class="muted" style="font-size:13px;margin:8px 0">Sem chave, o Orelha mostra detalhes das edições e a capa do encadernado quando existe. Para baixar e guardar localmente a capa exata de cada edição (#1, #2, #13…), informe uma conta gratuita do <a href="https://metron.cloud" style="text-decoration:underline" target="_blank" rel="noreferrer">Metron</a> ou uma chave gratuita da <a href="https://comicvine.gamespot.com/api/" style="text-decoration:underline" target="_blank" rel="noreferrer">Comic Vine</a>. Elas ficam só no seu banco local e não entram no backup JSON.</p>
+            <div class="comic-pills" style="margin-bottom:8px">
+              <span class=${`comic-pill ${data.comic_cover_sources?.metron ? 'strong' : ''}`}>Metron: ${data.comic_cover_sources?.metron ? 'configurado' : 'desligado'}</span>
+              ${data.comic_cover_sources?.metron && html`<button type="button" class="link-btn" onClick=${() => clearComicSource('metron')}>Remover</button>`}
+              <span class=${`comic-pill ${data.comic_cover_sources?.comicvine ? 'strong' : ''}`}>Comic Vine: ${data.comic_cover_sources?.comicvine ? 'configurada' : 'desligada'}</span>
+              ${data.comic_cover_sources?.comicvine && html`<button type="button" class="link-btn" onClick=${() => clearComicSource('comicvine')}>Remover</button>`}
+            </div>
+            <form onSubmit=${saveComicKeys}>
+              <label class="field"><span>Chave da Comic Vine (opcional)</span><input class="input" type="password" autocomplete="off" placeholder="Cole sua API key da Comic Vine" value=${cvKey} onInput=${(e) => setCvKey(e.target.value)} /></label>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                <label class="field"><span>Usuário Metron</span><input class="input" autocomplete="off" placeholder="usuário" value=${metronUser} onInput=${(e) => setMetronUser(e.target.value)} /></label>
+                <label class="field"><span>Senha Metron</span><input class="input" type="password" autocomplete="off" placeholder="senha" value=${metronPass} onInput=${(e) => setMetronPass(e.target.value)} /></label>
+              </div>
+              <button class="btn small primary" style="margin-top:10px" disabled=${savingComicKeys || (!cvKey.trim() && !(metronUser.trim() && metronPass))}>${savingComicKeys ? 'Salvando…' : 'Salvar credenciais'}</button>
+            </form>
+          </details>
+        `}
       </div>
 
       <div class="setting-block">
