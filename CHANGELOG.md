@@ -7,6 +7,23 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
+### Adicionado
+
+- Modo quadrinhos opcional em Ajustes (`comic_mode`, desligado por padrão) com aba dedicada `/quadrinhos` (Guias e sagas, Estante de HQs e Números), atalho `g q`, glossário para iniciantes e isolamento completo da estante, diário, trechos da tela inicial, meta anual e estatísticas de livros.
+- Guias de leitura por arco e edição (incluindo os presets da Saga Guerras Secretas de Jonathan Hickman, Doutor Destino e X-Men), importação via texto ou arquivos `.cbl`, marcação rápida de próxima edição e marcação de arco em lote.
+- Busca dedicada de quadrinhos com alternância `Livros | Quadrinhos`, consulta sob demanda de séries e edições no Grand Comics Database (API pública CC-BY-SA, sem chave) e busca de encadernados na Apple Books (BR/US) e Open Library.
+- Metadados de quadrinhos (`comic_format`, editora, série, edição/faixa, progresso por edição, `collects`, créditos separados de roteiro/arte/cores, personagens, universo/selo), formatos de posse `cbz` e `subscription`, conversão entre Livro e Quadrinho na edição e exportação/restauração completa em JSON e CSV (`Tipo de obra`).
+
+### Modificado
+
+- O banco passa para a versão 4 do esquema, adicionando colunas de quadrinhos em `books` e as tabelas `reading_guides` e `reading_guide_items`. A migração é automática e preserva todos os livros existentes.
+- Projeção otimista da fila offline (`public/app/sync.js`) passa a isolar quadrinhos de `/home`, `/shelf`, `/diary`, `/diary/calendar`, coleções e contadores/meta de livros em `/profile`, projetando em `home.comics.reading`, `/comics/shelf` e `profile.comic_counts`.
+- Service Worker atualizado para `orelha-v20`.
+
+### Corrigido
+
+- Busca na Open Library com siglas pontuadas (como `s.h.i.e.l.d.`) deixa de retornar clássicos em português sem relação com a consulta, preservando consultas normais em português por radical (como `conto` -> `Contos fluminenses`).
+
 ## [1.4.1] - 2026-12-24
 
 ### Modificado

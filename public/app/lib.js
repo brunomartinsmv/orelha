@@ -34,7 +34,7 @@ function markStorageFallback() {
 
 async function apiDetailed(path, { method = 'GET', body, raw, signal } = {}) {
   let res;
-  const isSlowUpstream = /\/(series|refresh)(\?|$)/.test(path);
+  const isSlowUpstream = /\/(series|refresh)(\?|$)|^\/comics\/(gcd|from-gcd|search)(\/|\?|$)/.test(path);
   // Com o servidor fora do ar o Tailscale não recusa a conexão, ela só fica pendurada: precisa de prazo.
   const deadline = AbortSignal.timeout(raw ? 120_000 : isSlowUpstream ? 60_000 : 25_000);
   try {
@@ -180,6 +180,7 @@ async function invalidateDataCacheForMutation(path, body) {
   let includeLists = false;
   let includeBooks = false;
   let includeDiaryOrStats = false;
+  let includeComics = false;
 
   const bookMatch = pathname.match(/^\/books\/([^/]+)(?:\/cover)?$/);
   if (bookMatch || pathname === '/books') {
@@ -188,6 +189,7 @@ async function invalidateDataCacheForMutation(path, body) {
     includeCollections = true;
     includeLists = true;
     includeDiaryOrStats = true;
+    includeComics = true;
   } else if (pathname.startsWith('/lists')) {
     basePaths.push('/lists');
     includeLists = true;
@@ -200,16 +202,24 @@ async function invalidateDataCacheForMutation(path, body) {
   } else if (pathname === '/settings' || pathname.startsWith('/favorites/')) {
     includeDiaryOrStats = true;
     // Estas opções mudam o que as telas de livros mostram.
-    if (body?.reading_timer !== undefined || body?.apple_covers !== undefined) {
+    if (body?.reading_timer !== undefined || body?.apple_covers !== undefined || body?.comic_mode !== undefined) {
       includeBooks = true;
       includeShelf = true;
       includeCollections = true;
       includeLists = true;
+      includeComics = true;
     }
+  } else if (pathname.startsWith('/comics')) {
+    basePaths.push('/comics/guides', '/comics/presets', '/comics/shelf?status=all', '/comics/stats?year=all');
+    const guideMatch = pathname.match(/^\/comics\/guides\/(\d+)/);
+    if (guideMatch) basePaths.push(`/comics/guides/${guideMatch[1]}`);
+    includeBooks = true;
+    includeComics = true;
   } else if (pathname.startsWith('/loans/')) {
     includeShelf = true;
     includeCollections = true;
     includeBooks = true;
+    includeComics = true;
   } else {
     return;
   }
@@ -220,6 +230,7 @@ async function invalidateDataCacheForMutation(path, body) {
     includeLists,
     includeBooks,
     includeDiaryOrStats,
+    includeComics,
     skipActive: true,
   });
 }
@@ -231,6 +242,7 @@ async function revalidateCachePaths(basePaths, {
   includeDiaryOrStats = false,
   includeLists = false,
   includeBooks = false,
+  includeComics = false,
   updateMemory = false,
   skipActive = false,
 } = {}) {
@@ -268,6 +280,9 @@ async function revalidateCachePaths(basePaths, {
         if (includeDiaryOrStats && (pathname === '/api/diary' || pathname === '/api/diary/calendar' || pathname === '/api/stats')) {
           paths.add(`${pathname.slice(4)}${search}`);
         }
+        if (includeComics && pathname.startsWith('/api/comics/')) {
+          paths.add(`${pathname.slice(4)}${search}`);
+        }
       }
     }
     let patchedMemory = false;
@@ -303,6 +318,7 @@ async function revalidateAffectedCaches(confirmedOps) {
     includeCollections: true,
     includeShelf: true,
     includeDiaryOrStats: affectsDiaryOrStats,
+    includeComics: true,
     skipActive: true,
   });
 }
@@ -314,6 +330,7 @@ export function refreshLoanCaches(bookId) {
     includeCollections: true,
     includeShelf: true,
     includeCalendar: true,
+    includeComics: true,
     updateMemory: true,
   });
 }
@@ -869,7 +886,27 @@ export const OWNED_FORMATS = [
   ['audio', 'Áudio'],
 ];
 
-export const OWNED_LABEL = Object.fromEntries(OWNED_FORMATS);
+export const COMIC_OWNED_FORMATS = [
+  ['physical', 'Físico'],
+  ['ebook', 'E-book'],
+  ['pdf', 'PDF'],
+  ['cbz', 'CBZ/CBR'],
+  ['subscription', 'Assinatura'],
+];
+
+export const COMIC_FORMATS = [
+  ['issue', 'Edição avulsa'],
+  ['tpb', 'Encadernado'],
+  ['hardcover', 'Capa dura'],
+  ['omnibus', 'Omnibus'],
+  ['graphic_novel', 'Graphic novel'],
+  ['manga', 'Mangá'],
+  ['series', 'Série'],
+];
+
+export const COMIC_FORMAT_LABEL = Object.fromEntries(COMIC_FORMATS);
+
+export const OWNED_LABEL = Object.fromEntries([...OWNED_FORMATS, ...COMIC_OWNED_FORMATS]);
 
 export function ownedSummary(formats) {
   if (!formats?.length) return 'Ainda não tenho';

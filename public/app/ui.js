@@ -39,6 +39,10 @@ export const Icon = {
   sliders: () => svg(html`<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>`),
   timer: () => svg(html`<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M9.500 2.500h5"/>`),
   loan: () => svg(html`<path d="M8 16L17 7"/><path d="M10 7h7v7"/><path d="M5 12v7h14v-3"/>`),
+  comic: () => svg(html`<rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M3.5 11.5h17M11.5 4v7.5M14.5 11.5V20"/>`),
+  guide: () => svg(html`<path d="M5 6h14M5 12h9M5 18h6"/><path d="M16 15.5l2 2 3.5-4"/>`),
+  help: () => svg(html`<circle cx="12" cy="12" r="9"/><path d="M9.5 9.2a2.6 2.6 0 0 1 5 .8c0 1.8-2.5 2.2-2.5 3.6"/><path d="M12 17h.01" stroke-width="2.4"/>`),
+  upload: () => svg(html`<path d="M12 15V4M8 8l4-4 4 4"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>`),
   logo: () => html`<svg viewBox="0 0 28 24" fill="none" aria-hidden="true">
     <path d="M3.4 4.2C6.7 3.5 10.3 4 12.9 5.8v14.6c-2.6-1.5-6.2-2-9.5-1.4a1.2 1.2 0 0 1-1.4-1.2V5.4c0-.6.5-1.1 1.4-1.2Z" fill="currentColor" opacity=".82"/>
     <path d="M15.1 5.8c1.3-.9 2.8-1.5 4.4-1.7v4.3c0 1.2 1 2.2 2.2 2.2h4.3v7.2c0 .7-.6 1.3-1.4 1.2-3.3-.6-6.9-.1-9.5 1.4V5.8Z" fill="currentColor"/>

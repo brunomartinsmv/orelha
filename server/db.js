@@ -8,7 +8,7 @@ mkdirSync(COVERS_DIR, { recursive: true });
 
 export const db = new DatabaseSync(join(DATA_DIR, 'orelha.sqlite'));
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 db.exec(`
 PRAGMA busy_timeout = 5000;
@@ -72,6 +72,20 @@ CREATE TABLE IF NOT EXISTS books (
   color TEXT,
   description TEXT,
   subjects TEXT NOT NULL DEFAULT '[]',
+  media_type TEXT NOT NULL DEFAULT 'book' CHECK (media_type IN ('book','comic')),
+  comic_format TEXT CHECK (comic_format IS NULL OR comic_format IN ('issue','tpb','hardcover','omnibus','graphic_novel','manga','series')),
+  publisher TEXT,
+  series_name TEXT,
+  series_year INTEGER,
+  issue_number TEXT,
+  issues_count INTEGER,
+  current_issue INTEGER,
+  collects TEXT,
+  credits_json TEXT,
+  characters TEXT NOT NULL DEFAULT '[]',
+  universe TEXT,
+  gcd_series_id INTEGER,
+  gcd_issue_id INTEGER,
   source TEXT NOT NULL DEFAULT 'openlibrary',
   user_edited INTEGER NOT NULL DEFAULT 0,
   details_at TEXT,
@@ -221,6 +235,43 @@ CREATE TABLE IF NOT EXISTS sync_ops (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS sync_ops_created ON sync_ops(created_at);
+
+CREATE TABLE IF NOT EXISTS reading_guides (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug TEXT UNIQUE,
+  title TEXT NOT NULL,
+  subtitle TEXT,
+  description TEXT,
+  publisher TEXT,
+  creator TEXT,
+  characters TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL DEFAULT 'manual',
+  demo INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS reading_guide_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guide_id INTEGER NOT NULL REFERENCES reading_guides(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  arc TEXT,
+  arc_order INTEGER NOT NULL DEFAULT 0,
+  series_name TEXT NOT NULL,
+  series_year INTEGER,
+  issue_number TEXT NOT NULL,
+  title TEXT,
+  collected_in TEXT,
+  optional INTEGER NOT NULL DEFAULT 0,
+  note TEXT,
+  book_id TEXT REFERENCES books(id) ON DELETE SET NULL,
+  read_at TEXT,
+  rating INTEGER CHECK (rating BETWEEN 1 AND 10),
+  gcd_series_id INTEGER,
+  gcd_issue_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS reading_guide_items_guide ON reading_guide_items(guide_id, position);
+CREATE INDEX IF NOT EXISTS reading_guide_items_read ON reading_guide_items(read_at);
+CREATE INDEX IF NOT EXISTS reading_guide_items_book ON reading_guide_items(book_id);
 `);
 
   // Se `drops` foi criada com `dropped_on` ou `created_at` NOT NULL, recria permitindo NULL
@@ -270,6 +321,29 @@ CREATE INDEX IF NOT EXISTS sync_ops_created ON sync_ops(created_at);
   const quoteColumns = db.prepare('PRAGMA table_info(quotes)').all().map((c) => c.name);
   if (!quoteColumns.includes('source_key')) db.exec('ALTER TABLE quotes ADD COLUMN source_key TEXT');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS quotes_source_key ON quotes(source_key)');
+
+  const bookColumns = db.prepare('PRAGMA table_info(books)').all().map((c) => c.name);
+  const comicCols = [
+    ['media_type', `TEXT NOT NULL DEFAULT 'book'`],
+    ['comic_format', 'TEXT'],
+    ['publisher', 'TEXT'],
+    ['series_name', 'TEXT'],
+    ['series_year', 'INTEGER'],
+    ['issue_number', 'TEXT'],
+    ['issues_count', 'INTEGER'],
+    ['current_issue', 'INTEGER'],
+    ['collects', 'TEXT'],
+    ['credits_json', 'TEXT'],
+    ['characters', `TEXT NOT NULL DEFAULT '[]'`],
+    ['universe', 'TEXT'],
+    ['gcd_series_id', 'INTEGER'],
+    ['gcd_issue_id', 'INTEGER'],
+  ];
+  for (const [col, def] of comicCols) {
+    if (!bookColumns.includes(col)) db.exec(`ALTER TABLE books ADD COLUMN ${col} ${def}`);
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS books_media_type ON books(media_type)');
+  db.exec('CREATE INDEX IF NOT EXISTS books_gcd_series ON books(gcd_series_id)');
   if (shelfColumns.includes('dropped_on')) {
     db.exec(`INSERT INTO drops (book_id, dropped_on, demo, created_at)
       SELECT s.book_id, s.dropped_on, s.demo, NULL FROM shelf s

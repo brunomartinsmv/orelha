@@ -1,5 +1,5 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, formatDate, goBack, invalidate, localDate, num, OWNED_FORMATS, plural, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch, usePageTitle } from '../lib.js';
+import { act, api, authorLine, COMIC_FORMAT_LABEL, COMIC_FORMATS, COMIC_OWNED_FORMATS, formatDate, goBack, invalidate, localDate, num, OWNED_FORMATS, plural, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch, usePageTitle } from '../lib.js';
 import { durationText } from '../timer.js';
 import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, Stars } from '../ui.js';
 import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteActions, QuoteSheet, GenrePicker, ReadingTime, TimerControl, useReadingSession } from '../sheets.js';
@@ -84,25 +84,45 @@ export function rebuildSubjects(book, { genres, initialGenres, allGenres, otherS
 function About({ book }) {
   const [open, setOpen] = useState(false);
   const tags = visibleBookSubjects(book);
-  if (!book.description && !tags.length) return null;
+  const isComic = book.media_type === 'comic';
+  const characters = isComic ? (book.characters || []) : [];
+  if (!book.description && !tags.length && !characters.length && !(isComic && book.collects)) return null;
   const isLong = (book.description || '').length > 340;
   return html`<section class="section">
-    <h2 class="section-title" style="margin-bottom:8px">Sobre o livro</h2>
+    <h2 class="section-title" style="margin-bottom:8px">${isComic ? 'Sobre o quadrinho' : 'Sobre o livro'}</h2>
+    ${isComic && book.collects && html`<p class="comic-collects"><strong>Reúne:</strong> ${book.collects}</p>`}
     ${book.description && html`<p class=${`prose ${isLong && !open ? 'clamped' : ''}`}>${book.description}</p>`}
     ${isLong && html`<button class="more-btn" onClick=${() => setOpen(!open)}>${open ? 'Mostrar menos' : 'Continuar lendo'}</button>`}
+    ${characters.length > 0 && html`<div class="comic-chars">
+      <small class="muted">Personagens e equipes</small>
+      <div class="tags">${characters.map((c) => html`<a key=${c} class="tag tag-link" href=${`/quadrinhos?aba=estante&personagem=${encodeURIComponent(c)}`}>${c}</a>`)}</div>
+    </div>`}
     ${tags.length > 0 && html`<div class="tags">${tags.slice(0, 8).map((s) => html`<span key=${s} class="tag">${s}</span>`)}</div>`}
   </section>`;
 }
 
-function EditSheet({ book, onClose }) {
+function EditSheet({ book, comicMode = false, onClose }) {
   const { data: allGenres } = useFetch('/genres');
   const initialForm = {
+    media_type: book.media_type || 'book',
     title: book.title,
     authors: book.authors.join(', '),
     pages: book.pages ?? '',
     year: book.year ?? '',
     isbn: book.isbn ?? '',
     description: book.description ?? '',
+    comic_format: book.comic_format || 'tpb',
+    publisher: book.publisher ?? '',
+    writer: (book.credits?.writer || []).join(', '),
+    artist: (book.credits?.artist || []).join(', '),
+    colorist: (book.credits?.colorist || []).join(', '),
+    series_name: book.series_name ?? '',
+    series_year: book.series_year ?? '',
+    issue_number: book.issue_number ?? '',
+    issues_count: book.issues_count ?? '',
+    collects: book.collects ?? '',
+    characters: (book.characters || []).join(', '),
+    universe: book.universe ?? '',
   };
   const initialGenres = book.genres || [];
   const initialOther = (book.other_subjects || []).join(', ');
@@ -114,6 +134,8 @@ function EditSheet({ book, onClose }) {
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
   const toggleGenre = (id) => setGenres((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   const fileRef = useRef(null);
+  const isComic = form.media_type === 'comic';
+  const showTypeSwitch = comicMode || book.media_type === 'comic';
   const upload = async (e) => {
     const file = e.target.files?.[0];
     if (!file || uploading) return;
@@ -138,6 +160,22 @@ function EditSheet({ book, onClose }) {
     for (const k of ['title', 'authors', 'pages', 'year', 'isbn', 'description']) {
       if (String(form[k]) !== String(initialForm[k])) body[k] = form[k];
     }
+    if (form.media_type !== initialForm.media_type) body.media_type = form.media_type;
+    if (isComic) {
+      for (const k of ['comic_format', 'publisher', 'series_name', 'series_year', 'issue_number', 'issues_count', 'collects', 'universe']) {
+        if (String(form[k]) !== String(initialForm[k]) || form.media_type !== initialForm.media_type) {
+          body[k] = form[k] === '' ? null : form[k];
+        }
+      }
+      if (form.characters !== initialForm.characters) body.characters = form.characters;
+      if (form.writer !== initialForm.writer || form.artist !== initialForm.artist || form.colorist !== initialForm.colorist) {
+        const nextCredits = {};
+        if (form.writer.trim()) nextCredits.writer = form.writer;
+        if (form.artist.trim()) nextCredits.artist = form.artist;
+        if (form.colorist.trim()) nextCredits.colorist = form.colorist;
+        body.credits = Object.keys(nextCredits).length ? nextCredits : null;
+      }
+    }
     const genresChanged = genres.length !== initialGenres.length || genres.some((g) => !initialGenres.includes(g));
     const otherChanged = otherSubjects !== initialOther;
     if (genresChanged || otherChanged) {
@@ -145,16 +183,50 @@ function EditSheet({ book, onClose }) {
     }
     if (!Object.keys(body).length) { onClose(); return; }
     setSaving(true);
-    const ok = await act(() => api(`/books/${encodeURIComponent(book.id)}`, { method: 'PATCH', body }), 'Livro atualizado.');
+    const ok = await act(() => api(`/books/${encodeURIComponent(book.id)}`, { method: 'PATCH', body }), isComic ? 'Quadrinho atualizado.' : 'Livro atualizado.');
     setSaving(false);
     if (ok) onClose();
   };
-  return html`<${Sheet} title="Ajustar livro" onClose=${onClose}>
+  return html`<${Sheet} title=${isComic ? 'Ajustar quadrinho' : 'Ajustar livro'} onClose=${onClose}>
     <button type="button" class="btn block" disabled=${uploading || saving} onClick=${() => fileRef.current.click()}><${Icon.camera} /> ${uploading ? 'Enviando foto…' : 'Usar foto da minha edição'}</button>
     <input ref=${fileRef} type="file" accept="image/jpeg,image/png,image/webp" hidden onChange=${upload} />
     <form onSubmit=${save}>
+      ${showTypeSwitch && html`<div class="field">
+        <span class="field-label">Tipo na estante</span>
+        <div class="seg" role="group" aria-label="Tipo de obra">
+          <button type="button" class=${!isComic ? 'on' : ''} aria-pressed=${!isComic} onClick=${() => setForm({ ...form, media_type: 'book' })}>Livro</button>
+          <button type="button" class=${isComic ? 'on' : ''} aria-pressed=${isComic} onClick=${() => setForm({ ...form, media_type: 'comic' })}>Quadrinho</button>
+        </div>
+      </div>`}
       <label class="field"><span>Título</span><input class="input" required value=${form.title} onInput=${set('title')} /></label>
       <label class="field"><span>Autoria (separe por vírgula)</span><input class="input" value=${form.authors} onInput=${set('authors')} /></label>
+      ${isComic && html`
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <label class="field">
+            <span>Formato</span>
+            <select class="input" value=${form.comic_format} onChange=${set('comic_format')}>
+              ${COMIC_FORMATS.map(([id, label]) => html`<option key=${id} value=${id}>${label}</option>`)}
+            </select>
+          </label>
+          <label class="field"><span>Editora</span><input class="input" placeholder="Ex.: Marvel, DC, Panini" value=${form.publisher} onInput=${set('publisher')} /></label>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <label class="field"><span>Roteiro</span><input class="input" value=${form.writer} onInput=${set('writer')} /></label>
+          <label class="field"><span>Arte</span><input class="input" value=${form.artist} onInput=${set('artist')} /></label>
+        </div>
+        <label class="field"><span>Cores (opcional)</span><input class="input" value=${form.colorist} onInput=${set('colorist')} /></label>
+        <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px">
+          <label class="field"><span>Série</span><input class="input" value=${form.series_name} onInput=${set('series_name')} /></label>
+          <label class="field"><span>Ano da série</span><input class="input" type="number" inputmode="numeric" min="1900" value=${form.series_year} onInput=${set('series_year')} /></label>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <label class="field"><span>Edição / Faixa</span><input class="input" value=${form.issue_number} onInput=${set('issue_number')} /></label>
+          <label class="field"><span>Total de edições</span><input class="input" type="number" inputmode="numeric" min="1" value=${form.issues_count} onInput=${set('issues_count')} /></label>
+        </div>
+        <label class="field"><span>Edições reunidas</span><input class="input" placeholder="Ex.: S.H.I.E.L.D. (2010) #1-6" value=${form.collects} onInput=${set('collects')} /></label>
+        <label class="field"><span>Personagens ou equipes (vírgula)</span><input class="input" value=${form.characters} onInput=${set('characters')} /></label>
+        <label class="field"><span>Universo / Selo</span><input class="input" value=${form.universe} onInput=${set('universe')} /></label>
+      `}
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <label class="field"><span>Páginas</span><input class="input" type="number" inputmode="numeric" min="1" value=${form.pages} onInput=${set('pages')} /></label>
         <label class="field"><span>Ano</span><input class="input" type="number" inputmode="numeric" min="1" value=${form.year} onInput=${set('year')} /></label>
@@ -252,12 +324,15 @@ function SeriesBanner({ book, savedCollections, onAddCollection }) {
 }
 
 function BookLoaded({ data, sheet, setSheet }) {
-  const { book, community, logs, loans = [], progress, quotes, lists, collections = [], favorite_slot: favoriteSlot } = data;
+  const { book, community, logs, loans = [], progress, quotes, lists, collections = [], guides = [], comic_mode: comicMode = false, favorite_slot: favoriteSlot } = data;
+  const isComic = book.media_type === 'comic';
+  const ownedChoices = isComic ? COMIC_OWNED_FORMATS : OWNED_FORMATS;
   const tone = useBookTone(book);
   const session = useReadingSession();
   const [editLog, setEditLog] = useState(null);
   const [editLoan, setEditLoan] = useState(null);
   const [savingStatus, setSavingStatus] = useState(false);
+  const [savingIssue, setSavingIssue] = useState(false);
   const [returningLoan, setReturningLoan] = useState(false);
   const ownedKey = (book.owned_formats || []).join(',');
   const [ownedLocal, setOwnedLocal] = useState(() => [...(book.owned_formats || [])]);
@@ -293,7 +368,7 @@ function BookLoaded({ data, sheet, setSheet }) {
     }
     if (cur.has(formatId)) cur.delete(formatId);
     else cur.add(formatId);
-    const next = OWNED_FORMATS.map(([f]) => f).filter((f) => cur.has(f));
+    const next = ownedChoices.map(([f]) => f).filter((f) => cur.has(f));
     const reqSeq = ++ownedSeqRef.current;
     ownedRef.current = next;
     setOwnedLocal(next);
@@ -321,8 +396,24 @@ function BookLoaded({ data, sheet, setSheet }) {
   };
   const removeFavorite = () => act(() => api(`/favorites/${favoriteSlot}`, { method: 'PUT', body: { book_id: null } }), 'Saiu dos 4 favoritos.');
 
+  const stepIssue = async (delta) => {
+    if (savingIssue || !book.issues_count) return;
+    const nextIssue = Math.max(0, Math.min(book.issues_count, (book.current_issue || 0) + delta));
+    if (nextIssue === (book.current_issue || 0)) return;
+    setSavingIssue(true);
+    await act(() => api(`/books/${encodeURIComponent(book.id)}`, { method: 'PATCH', body: { current_issue: nextIssue } }));
+    setSavingIssue(false);
+    if (nextIssue >= book.issues_count) setSheet('log');
+  };
+
   const pct = book.pages && book.current_page ? Math.min(100, Math.round((book.current_page / book.pages) * 100)) : 0;
+  const issuePct = isComic && book.issues_count > 1 && book.current_issue
+    ? Math.min(100, Math.round((book.current_issue / book.issues_count) * 100))
+    : 0;
   const ownedSet = new Set(ownedLocal);
+  const showCommunity = community && (!isComic || (community.count || 0) >= 10);
+  const credits = isComic ? book.credits : null;
+  const hasCredits = !!(credits && (credits.writer?.length || credits.artist?.length || credits.colorist?.length));
 
   return html`<main class="page flush-top" style=${{ '--tone': tone }}>
     <div class="book-hero">
@@ -330,13 +421,32 @@ function BookLoaded({ data, sheet, setSheet }) {
       <div class="book-head">
         <div class="book-cover"><${Cover} book=${book} size="L" /></div>
         <div class="book-summary">
+          ${isComic && html`<div class="comic-pills" style="margin-bottom:8px">
+            <span class="comic-pill strong">${book.comic_format ? COMIC_FORMAT_LABEL[book.comic_format] : 'Quadrinho'}</span>
+            ${book.publisher && html`<span class="comic-pill">${book.publisher}</span>`}
+            ${book.universe && html`<span class="comic-pill">${book.universe}</span>`}
+          </div>`}
           <h1 class="book-title">${book.title}</h1>
           ${book.subtitle && html`<p class="book-sub">${book.subtitle}</p>`}
           ${book.original_title && html`<p class="book-sub">${book.original_title}</p>`}
-          <p class="book-author">${authorLine(book)}</p>
+          ${hasCredits
+            ? html`<p class="book-author comic-credits-line">
+                ${[
+                  credits.writer?.length ? `Roteiro: ${credits.writer.join(', ')}` : null,
+                  credits.artist?.length ? `Arte: ${credits.artist.join(', ')}` : null,
+                  credits.colorist?.length ? `Cores: ${credits.colorist.join(', ')}` : null,
+                ].filter(Boolean).join(' · ')}
+              </p>`
+            : html`<p class="book-author">${authorLine(book)}</p>`}
           <p class="book-meta">
-            ${[book.year, book.pages ? `${num(book.pages)} páginas` : null, book.isbn ? `ISBN ${book.isbn}` : null].filter(Boolean).join(' · ')}
-            ${!book.pages && html`${book.year || book.isbn ? ' · ' : ''}<button type="button" class="meta-alert-btn" onClick=${() => setSheet('edit')}><${Icon.alert} /> sem páginas</button>`}
+            ${[
+              isComic && book.series_name ? `${book.series_name}${book.series_year ? ` (${book.series_year})` : ''}${book.issue_number ? ` ${book.issue_number.startsWith('#') ? book.issue_number : `#${book.issue_number}`}` : ''}` : null,
+              isComic && book.issues_count > 1 ? plural(book.issues_count, 'edição', 'edições') : null,
+              book.year,
+              book.pages ? `${num(book.pages)} páginas` : null,
+              book.isbn ? `ISBN ${book.isbn}` : null,
+            ].filter(Boolean).join(' · ')}
+            ${!book.pages && !isComic && html`${book.year || book.isbn ? ' · ' : ''}<button type="button" class="meta-alert-btn" onClick=${() => setSheet('edit')}><${Icon.alert} /> sem páginas</button>`}
           </p>
           ${book.rating && html`<div class="my-rating"><${Stars} value=${book.rating} size=${20} /><span class="muted" style="font-size:14px">${ratingText(book.rating)}, sua nota</span></div>`}
 
@@ -355,7 +465,7 @@ function BookLoaded({ data, sheet, setSheet }) {
                 <small>${ownedSet.size ? `${ownedSet.size === 1 ? '1 formato' : `${ownedSet.size} formatos`}${activeLoan ? ' · emprestado' : ''}` : 'Ainda não tenho'}</small>
               </div>
               <div class="genre-picker" role="group" aria-label="Formatos que você possui">
-                ${OWNED_FORMATS.map(([id, label]) => {
+                ${ownedChoices.map(([id, label]) => {
                   const on = ownedSet.has(id);
                   const locked = id === 'physical' && !!activeLoan;
                   return html`<button key=${id} type="button" class=${`chip ${on ? 'on' : ''}`} aria-pressed=${on}
@@ -381,8 +491,25 @@ function BookLoaded({ data, sheet, setSheet }) {
                     <button type="button" class="book-loan-trigger" onClick=${() => setSheet('loan')}><${Icon.loan} /> Emprestar exemplar</button>
                   </div>`}
             </div>
-            <${SeriesBanner} book=${book} savedCollections=${collections} onAddCollection=${() => setSheet('add-collection')} />
-            ${book.status === 'reading' && html`<div>
+            ${!isComic && html`<${SeriesBanner} book=${book} savedCollections=${collections} onAddCollection=${() => setSheet('add-collection')} />`}
+            ${guides.length > 0 && html`<div class="book-series-block">
+              ${guides.map((g) => html`<a key=${g.id} class="series-pill" href=${`/quadrinhos/guia/${g.id}`}>
+                <${Icon.guide} />
+                <span><strong>${g.title}</strong><small>Guia de leitura</small></span>
+                <${Icon.chevron} />
+              </a>`)}
+            </div>`}
+            ${isComic && book.status === 'reading' && book.issues_count > 1 && html`<div class="issue-stepper">
+              <div class="progress"><i style=${{ width: `${issuePct}%` }}></i></div>
+              <div class="progress-row">
+                <span>${book.current_issue ? `Edição ${num(book.current_issue)} de ${num(book.issues_count)} · ${issuePct}%` : `0 de ${num(book.issues_count)} edições`}</span>
+                <div class="btn-row">
+                  <button type="button" class="btn small" disabled=${savingIssue || !(book.current_issue > 0)} onClick=${() => stepIssue(-1)}>−1</button>
+                  <button type="button" class="btn small primary" disabled=${savingIssue} onClick=${() => stepIssue(1)}>+1 edição</button>
+                </div>
+              </div>
+            </div>`}
+            ${book.status === 'reading' && (!isComic || !(book.issues_count > 1) || book.pages) && html`<div>
               <div class="progress"><i style=${{ width: `${pct}%` }}></i></div>
               <div class="progress-row">
                 <span>${book.current_page ? `pág. ${num(book.current_page)}${book.pages ? ` de ${num(book.pages)} · ${pct}%` : ''}` : 'Ainda no começo'}</span>
@@ -456,17 +583,17 @@ function BookLoaded({ data, sheet, setSheet }) {
       </div>
 
       <aside style="min-width:0">
-        ${community && html`<div class="section"><${Community} data=${community} /></div>`}
+        ${showCommunity && html`<div class="section"><${Community} data=${community} /></div>`}
         <div class="section" style="display:grid;gap:8px">
-          ${favoriteSlot
+          ${!isComic && (favoriteSlot
             ? html`<button class="btn" onClick=${removeFavorite}>Tirar dos 4 favoritos</button>`
-            : html`<button class="btn" onClick=${() => setSheet('favorite')}>Adicionar aos 4 favoritos</button>`}
+            : html`<button class="btn" onClick=${() => setSheet('favorite')}>Adicionar aos 4 favoritos</button>`)}
           ${lists.length > 0 && html`<p class="muted" style="font-size:13px;text-align:center">Nas listas: ${lists.map((l, i) => html`${i ? ', ' : ''}<a href=${`/listas/${l.id}`} style="text-decoration:underline">${l.title}</a>`)}</p>`}
         </div>
       </aside>
     </div>
 
-    <${Related} id=${book.id} />
+    ${!isComic && html`<${Related} id=${book.id} />`}
 
     ${sheet === 'log' && html`<${LogSheet} book=${book} logs=${logs} onClose=${() => setSheet(null)} />`}
     ${editLog && html`<${LogSheet} book=${book} log=${editLog} logs=${logs} onClose=${() => setEditLog(null)} />`}
@@ -475,7 +602,7 @@ function BookLoaded({ data, sheet, setSheet }) {
     ${sheet === 'progress' && html`<${ProgressSheet} book=${book} onClose=${() => setSheet(null)} onFinish=${() => setSheet('log')} />`}
     ${sheet === 'quote' && html`<${QuoteSheet} book=${book} onClose=${() => setSheet(null)} />`}
     ${sheet === 'list' && html`<${ListPickerSheet} book=${book} memberOf=${lists} onClose=${() => setSheet(null)} />`}
-    ${sheet === 'edit' && html`<${EditSheet} book=${book} onClose=${() => setSheet(null)} />`}
+    ${sheet === 'edit' && html`<${EditSheet} book=${book} comicMode=${comicMode} onClose=${() => setSheet(null)} />`}
     ${sheet === 'favorite' && html`<${FavoritePicker} book=${book} onClose=${() => setSheet(null)} />`}
     ${(sheet === 'add' || sheet === 'add-collection') && html`<${AddBookSheet} book=${book} initialMode=${sheet === 'add-collection' ? 'collection' : 'book'} onClose=${() => setSheet(null)} />`}
   </main>`;

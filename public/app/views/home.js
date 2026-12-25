@@ -1,7 +1,8 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, invalidate, num, useBookTone, useFetch } from '../lib.js';
+import { act, api, authorLine, invalidate, num, plural, useBookTone, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, ReadingEstimate, ThemeToggle } from '../ui.js';
 import { GoalLine, LogSheet, ProgressSheet, TimerControl } from '../sheets.js';
+import { formatIssueRef, useOfflineState } from './comics.js';
 
 export function DemoNotice() {
   const clear = async () => {
@@ -111,12 +112,66 @@ function NextReadCard() {
   </div>`;
 }
 
+function HomeComicsSection({ comics }) {
+  const [busyId, setBusyId] = useState(null);
+  const offline = useOfflineState();
+  const reading = comics?.reading || [];
+  const guides = comics?.guides || [];
+  if (!reading.length && !guides.length) return null;
+
+  const markNext = async (guide) => {
+    const item = guide.next_item;
+    if (offline || !item || busyId) return;
+    setBusyId(item.id);
+    await act(
+      () => api(`/comics/guides/${guide.id}/items/${item.id}`, { method: 'PATCH', body: { read: true } }),
+      `${formatIssueRef(item)} marcada como lida.`,
+    );
+    setBusyId(null);
+  };
+
+  return html`<section class="section home-comics">
+    <div class="section-head">
+      <h2 class="section-title">Nos seus quadrinhos</h2>
+      <a class="section-link" href="/quadrinhos">Ver tudo</a>
+    </div>
+    ${guides.length > 0 && html`<div class="home-guides">
+      ${guides.map((g) => {
+        const total = g.core_total || g.total;
+        const read = g.core_total ? g.core_read : g.read;
+        const pct = total > 0 ? Math.min(100, Math.round((read / total) * 100)) : 0;
+        return html`<div key=${g.id} class="home-guide-row">
+          <a href=${`/quadrinhos/guia/${g.id}`} style="min-width:0;flex:1">
+            <div class="home-guide-title">${g.title}</div>
+            <div class="home-guide-next">Próxima: <strong>${formatIssueRef(g.next_item)}</strong>${g.next_item?.arc ? ` · ${g.next_item.arc}` : ''}</div>
+            <div class="progress collection-bar" style="margin:6px 0 3px"><i style=${{ width: `${pct}%` }}></i></div>
+            <div class="muted" style="font-size:12px">${num(read)} de ${plural(total, 'edição', 'edições')}</div>
+          </a>
+          <button type="button" class="btn small primary" disabled=${offline || busyId === g.next_item?.id} title=${offline ? 'Sem conexão com o servidor' : undefined} onClick=${() => markNext(g)}>
+            <${Icon.check} /> ${busyId === g.next_item?.id ? '…' : 'Li'}
+          </button>
+        </div>`;
+      })}
+    </div>`}
+    ${reading.length > 0 && html`<div class="rail" style="margin-top:10px">
+      ${reading.map((b) => html`<a key=${b.id} class="rail-item cover-link" href=${`/livro/${encodeURIComponent(b.id)}`}>
+        <${Cover} book=${b} />
+        <div class="rail-caption">
+          <div class="t">${b.title}</div>
+          <div class="a">${b.issues_count > 1 && b.current_issue ? `Ed. ${b.current_issue}/${b.issues_count}` : (b.publisher || authorLine(b))}</div>
+        </div>
+      </a>`)}
+    </div>`}
+  </section>`;
+}
+
 // A página inicial cabe em uma tela: o livro aberto, um trecho e a meta. O resto mora nas abas.
 export function HomeView() {
   const { data, error } = useFetch('/home');
   if (error && !data) return html`<main class="page"><${ErrorBox} error=${error} onRetry=${invalidate} /></main>`;
   if (!data) return html`<main class="page"><div class="skel" style="height:140px;margin-top:40px"></div></main>`;
-  const isEmpty = !data.has_books && !data.reading.length && !data.recent.length;
+  const hasComics = !!(data.comic_mode && (data.comics?.reading?.length || data.comics?.guides?.length));
+  const isEmpty = !data.has_books && !data.reading.length && !data.recent.length && !hasComics;
 
   return html`<main class="page home">
     <div class="topbar mobile-only">
@@ -142,7 +197,9 @@ export function HomeView() {
       <div class=${`reading-list ${data.reading.length > 1 ? 'many' : ''}`}>${data.reading.map((b) => html`<${ReadingCard} key=${b.id} book=${b} single=${data.reading.length === 1} timer=${data.reading_timer} />`)}</div>
     </section>`}
 
-    ${!isEmpty && !data.reading.length && html`<${NextReadCard} />`}
+    ${!isEmpty && !data.reading.length && !hasComics && html`<${NextReadCard} />`}
+
+    ${hasComics && html`<${HomeComicsSection} comics=${data.comics} />`}
 
     ${data.quote && html`<${HomeQuote} quote=${data.quote} />`}
 

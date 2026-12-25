@@ -53,7 +53,7 @@ test('a migração preserva progresso e trechos de um banco da 1.3.0', () => {
   assert.deepEqual(migrated, {
     progress: { page: 10, start_page: null, duration_seconds: null, created_at: null },
     quote: { text: 'Trecho antigo', source_key: null },
-    version: 3,
+    version: 4,
   });
 });
 

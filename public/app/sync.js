@@ -99,11 +99,21 @@ function applyQuoteOpToHome(data, op) {
   return { ...data, quote: applyUpdateQuoteRow(data.quote, op) };
 }
 
+function isComicOp(op, serverResult = null) {
+  const media = serverResult?.media_type ?? serverResult?.book?.media_type ?? op?.book_snapshot?.media_type;
+  return media === 'comic';
+}
+
 export function bookSnapshot(book) {
   if (!book) return null;
   return {
     id: book.id,
     ol_key: book.ol_key ?? null,
+    media_type: book.media_type === 'comic' ? 'comic' : 'book',
+    comic_format: book.comic_format ?? null,
+    publisher: book.publisher ?? null,
+    issues_count: book.issues_count ?? null,
+    current_issue: book.current_issue ?? null,
     title: book.title ?? '',
     original_title: book.original_title ?? null,
     subtitle: book.subtitle ?? null,
@@ -160,6 +170,7 @@ export function applyBookOp(book, op) {
       }
       if (status !== 'reading' && status !== 'dropped') {
         next.current_page = null;
+        if ('current_issue' in next) next.current_issue = null;
       }
     }
     if (op.payload.liked !== undefined) next.liked = !!op.payload.liked;
@@ -179,6 +190,7 @@ export function applyBookOp(book, op) {
       ...book,
       status: 'read',
       current_page: null,
+      ...('current_issue' in book ? { current_issue: null } : {}),
       started_on: null,
       rating: nextRating,
       last_finished: nextFinished,
@@ -259,6 +271,10 @@ function parseApiPath(path) {
     const params = new URLSearchParams(search);
     return { route: 'shelf', status: params.get('status') || 'all', q: params.get('q') || '' };
   }
+  if (pathname === '/comics/shelf') {
+    const params = new URLSearchParams(search);
+    return { route: 'comic_shelf', status: params.get('status') || 'all', q: params.get('q') || '' };
+  }
   if (pathname === '/collections') return { route: 'collections' };
   const colMatch = pathname.match(/^\/collections\/(\d+)$/);
   if (colMatch) return { route: 'collection', collectionId: colMatch[1] };
@@ -321,6 +337,17 @@ function applyBookToHome(data, bookId, updateFn) {
   const nextReading = updated.status === 'reading' ? sortReading([...rest, updated]) : rest;
   const hasBooks = data.has_books || (updated.status !== null && updated.status !== undefined);
   return { ...data, reading: nextReading, has_books: hasBooks };
+}
+
+function applyComicToHome(data, bookId, updateFn) {
+  if (!data?.comics || !Array.isArray(data.comics.reading)) return data;
+  const current = data.comics.reading.find((b) => b.id === bookId) || null;
+  const updated = updateFn(current);
+  if (!updated) return data;
+
+  const rest = data.comics.reading.filter((b) => b.id !== bookId);
+  const nextReading = updated.status === 'reading' ? sortReading([...rest, updated]) : rest;
+  return { ...data, comics: { ...data.comics, reading: nextReading } };
 }
 
 function matchesShelfQuery(book, q) {
@@ -668,42 +695,56 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
   let quotesDelta = 0;
   let pagesDelta = 0;
   let goalDoneDelta = 0;
+  let comicsReadDelta = 0;
+  let comicsWantDelta = 0;
+  let comicsReadingDelta = 0;
   const goalYear = data.goal?.year != null ? String(data.goal.year) : null;
   const statusByBook = new Map();
   const readByBook = new Map();
   let favorites = data.favorites;
 
   for (const op of ops) {
+    const confirmed = confirmedMap?.get(op.op_id);
+    const comic = isComicOp(op, confirmed);
+
     if (op.kind === 'quote') {
-      quotesDelta += 1;
+      if (!comic) quotesDelta += 1;
       continue;
     }
     if (op.kind === 'delete_quote') {
-      quotesDelta -= 1;
+      if (!comic) quotesDelta -= 1;
       continue;
     }
     const favBook = Array.isArray(favorites) ? favorites.find((f) => f && f.id === op.book_id) : null;
-    const confirmed = confirmedMap?.get(op.op_id);
 
     if (op.kind === 'log') {
       const prevStatus = statusByBook.has(op.book_id)
         ? statusByBook.get(op.book_id)
         : (favBook?.status ?? op.book_snapshot?.status ?? null);
       const d = statusDelta(prevStatus, 'read');
-      wantDelta += d.want;
-      readingDelta += d.reading;
       statusByBook.set(op.book_id, 'read');
 
       const alreadyRead = readByBook.has(op.book_id)
         ? readByBook.get(op.book_id)
         : (prevStatus === 'read' || !!op.meta?.had_log);
-      if (!alreadyRead) {
-        booksDelta += 1;
-        readByBook.set(op.book_id, true);
+      if (comic) {
+        comicsWantDelta += d.want;
+        comicsReadingDelta += d.reading;
+        if (!alreadyRead) {
+          comicsReadDelta += 1;
+          readByBook.set(op.book_id, true);
+        }
+      } else {
+        wantDelta += d.want;
+        readingDelta += d.reading;
+        if (!alreadyRead) {
+          booksDelta += 1;
+          readByBook.set(op.book_id, true);
+        }
+        pagesDelta += op.book_snapshot?.pages || 0;
+        const finished = confirmed?.finished_on ?? op.payload?.finished_on ?? null;
+        if (goalYear && yearOf(finished) === goalYear) goalDoneDelta += 1;
       }
-      pagesDelta += op.book_snapshot?.pages || 0;
-      const finished = confirmed?.finished_on ?? op.payload?.finished_on ?? null;
-      if (goalYear && yearOf(finished) === goalYear) goalDoneDelta += 1;
       if (Array.isArray(favorites)) {
         favorites = mapIfChanged(favorites, (f) => (f && f.id === op.book_id ? applyBookOp(f, op) : f));
       }
@@ -711,7 +752,7 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
     }
 
     if (op.kind === 'update_log') {
-      if (goalYear) {
+      if (!comic && goalYear) {
         const wasIn = yearOf(op.meta?.prev_finished_on) === goalYear;
         const isIn = yearOf(confirmed?.finished_on ?? op.payload?.finished_on ?? null) === goalYear;
         if (!wasIn && isIn) goalDoneDelta += 1;
@@ -729,12 +770,15 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
         : (favBook?.status ?? op.book_snapshot?.status ?? null);
       const remaining = confirmed && confirmed.has_log != null ? (confirmed.has_log ? 1 : 0) : op.meta?.remaining_logs;
       if (remaining === 0) {
-        booksDelta -= 1;
+        if (comic) comicsReadDelta -= 1;
+        else booksDelta -= 1;
         readByBook.set(op.book_id, false);
         statusByBook.set(op.book_id, confirmed?.book ? (confirmed.book.status ?? null) : (prevStatus === 'read' ? null : prevStatus));
       }
-      pagesDelta -= op.book_snapshot?.pages || 0;
-      if (goalYear && yearOf(op.meta?.finished_on) === goalYear) goalDoneDelta -= 1;
+      if (!comic) {
+        pagesDelta -= op.book_snapshot?.pages || 0;
+        if (goalYear && yearOf(op.meta?.finished_on) === goalYear) goalDoneDelta -= 1;
+      }
       if (Array.isArray(favorites)) {
         favorites = mapIfChanged(favorites, (f) => (f && f.id === op.book_id
           ? (confirmed?.book ? mergeConfirmedBook(f, confirmed.book, 'delete_log') : applyBookOp(f, op))
@@ -757,8 +801,15 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
     const nextStatus = nextBook.status ?? null;
 
     const d = statusDelta(prevStatus, nextStatus);
-    wantDelta += d.want;
-    readingDelta += d.reading;
+    if (comic) {
+      comicsWantDelta += d.want;
+      comicsReadingDelta += d.reading;
+      if (prevStatus !== 'read' && nextStatus === 'read') comicsReadDelta += 1;
+      else if (prevStatus === 'read' && nextStatus !== 'read') comicsReadDelta -= 1;
+    } else {
+      wantDelta += d.want;
+      readingDelta += d.reading;
+    }
     statusByBook.set(op.book_id, nextStatus);
 
     if (Array.isArray(favorites)) {
@@ -769,9 +820,10 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
   }
 
   const nextGoal = data.goal ? adjustGoal(data.goal, goalDoneDelta) : data.goal;
+  const comicCountsChanged = !!(data.comic_counts && (comicsReadDelta || comicsWantDelta || comicsReadingDelta));
   if (
     !booksDelta && !wantDelta && !readingDelta && !quotesDelta && !pagesDelta
-    && nextGoal === data.goal && favorites === data.favorites
+    && !comicCountsChanged && nextGoal === data.goal && favorites === data.favorites
   ) {
     return data;
   }
@@ -786,6 +838,14 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
       quotes: Math.max(0, (data.counts.quotes || 0) + quotesDelta),
       pages: Math.max(0, (data.counts.pages || 0) + pagesDelta),
     },
+    ...(comicCountsChanged ? {
+      comic_counts: {
+        ...data.comic_counts,
+        comics_read: Math.max(0, (data.comic_counts.comics_read || 0) + comicsReadDelta),
+        comics_want: Math.max(0, (data.comic_counts.comics_want || 0) + comicsWantDelta),
+        comics_reading: Math.max(0, (data.comic_counts.comics_reading || 0) + comicsReadingDelta),
+      },
+    } : {}),
     ...(data.goal ? { goal: nextGoal } : {}),
     favorites,
   };
@@ -802,7 +862,17 @@ export function applyPendingToPath(path, data, items) {
 
   let next = data;
   for (const op of items) {
+    const comic = isComicOp(op);
     if (parsed.route === 'home') {
+      if (comic) {
+        if (op.kind === 'progress' || op.kind === 'shelf' || op.kind === 'log') {
+          next = applyComicToHome(next, op.book_id, (cur) => {
+            const base = cur || op.book_snapshot;
+            return base ? applyBookOp(base, op) : null;
+          });
+        }
+        continue;
+      }
       if (op.kind === 'progress' || op.kind === 'shelf') {
         next = applyBookToHome(next, op.book_id, (cur) => {
           const base = cur || op.book_snapshot;
@@ -818,6 +888,7 @@ export function applyPendingToPath(path, data, items) {
         next = applyQuoteOpToHome(next, op);
       }
     } else if (parsed.route === 'diary') {
+      if (comic) continue;
       if (op.kind === 'log') {
         next = applyLogToDiary(next, parsed.year, op, pendingLogRow(op));
       } else if (op.kind === 'update_log') {
@@ -826,6 +897,7 @@ export function applyPendingToPath(path, data, items) {
         next = applyDeleteLogToDiary(next, parsed.year, op);
       }
     } else if (parsed.route === 'calendar') {
+      if (comic) continue;
       if (op.kind === 'log') {
         next = applyLogToCalendar(next, parsed.month, op, pendingLogRow(op));
       } else if (op.kind === 'update_log') {
@@ -866,6 +938,15 @@ export function applyPendingToPath(path, data, items) {
         next = { ...next, quotes: next.quotes.filter((q) => q.id !== op.target_id) };
       }
     } else if (parsed.route === 'shelf') {
+      if (comic) continue;
+      if (op.kind === 'progress' || op.kind === 'shelf' || op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {
+        next = applyBookToShelf(next, op.book_id, parsed.status, parsed.q, (cur) => {
+          const base = cur || op.book_snapshot;
+          return base ? applyBookOp(base, op) : null;
+        });
+      }
+    } else if (parsed.route === 'comic_shelf') {
+      if (!comic) continue;
       if (op.kind === 'progress' || op.kind === 'shelf' || op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {
         next = applyBookToShelf(next, op.book_id, parsed.status, parsed.q, (cur) => {
           const base = cur || op.book_snapshot;
@@ -873,10 +954,12 @@ export function applyPendingToPath(path, data, items) {
         });
       }
     } else if (parsed.route === 'collections') {
+      if (comic) continue;
       if ((op.kind === 'progress' || op.kind === 'shelf' || op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') && Array.isArray(next)) {
         next = mapIfChanged(next, (col) => patchCollectionPending(col, op));
       }
     } else if (parsed.route === 'collection') {
+      if (comic) continue;
       if (op.kind === 'progress' || op.kind === 'shelf' || op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {
         next = patchCollectionPending(next, op);
       }
@@ -898,8 +981,21 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
   const parsed = parseApiPath(path);
   if (!parsed) return data;
   const { progress_entry: progressEntry, ...result } = serverResult;
+  const comic = isComicOp(op, serverResult);
 
   if (parsed.route === 'home') {
+    if (comic) {
+      if (op.kind === 'progress' || op.kind === 'shelf') {
+        return applyComicToHome(data, op.book_id, (cur) => mergeConfirmedBook(cur || op.book_snapshot, result, op.kind));
+      }
+      if (op.kind === 'log') {
+        return applyComicToHome(data, op.book_id, (cur) => {
+          const base = cur || op.book_snapshot;
+          return base ? applyBookOp(base, op) : null;
+        });
+      }
+      return data;
+    }
     if (op.kind === 'progress' || op.kind === 'shelf') {
       return applyBookToHome(data, op.book_id, (cur) => mergeConfirmedBook(cur || op.book_snapshot, result, op.kind));
     }
@@ -909,11 +1005,13 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
     if (op.kind === 'update_quote' || op.kind === 'delete_quote') return applyQuoteOpToHome(data, op);
   }
   if (parsed.route === 'diary') {
+    if (comic) return data;
     if (op.kind === 'log') return applyLogToDiary(data, parsed.year, op, { ...serverResult, confirmed_op_id: op.op_id });
     if (op.kind === 'update_log') return applyUpdateLogToDiary(data, parsed.year, op, serverResult);
     if (op.kind === 'delete_log') return applyDeleteLogToDiary(data, parsed.year, op);
   }
   if (parsed.route === 'calendar') {
+    if (comic) return data;
     if (op.kind === 'progress') {
       const day = op.payload.on_day;
       if (day?.slice(0, 7) === parsed.month && Array.isArray(data.progress_days) && !data.progress_days.includes(day)) {
@@ -961,7 +1059,9 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
       return quotes.length !== data.quotes.length ? { ...data, quotes } : data;
     }
   }
-  if (parsed.route === 'shelf') {
+  if (parsed.route === 'shelf' || parsed.route === 'comic_shelf') {
+    if (parsed.route === 'shelf' && comic) return data;
+    if (parsed.route === 'comic_shelf' && !comic) return data;
     if (op.kind === 'progress' || op.kind === 'shelf') {
       return applyBookToShelf(data, op.book_id, parsed.status, parsed.q, (cur) => mergeConfirmedBook(cur || op.book_snapshot, result));
     }
@@ -980,9 +1080,11 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
     }
   }
   if (parsed.route === 'collections' && Array.isArray(data)) {
+    if (comic) return data;
     return mapIfChanged(data, (col) => patchCollectionConfirmed(col, op, serverResult, result));
   }
   if (parsed.route === 'collection') {
+    if (comic) return data;
     return patchCollectionConfirmed(data, op, serverResult, result);
   }
   if (parsed.route === 'quotes') {
@@ -1003,8 +1105,26 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
 }
 
 export function affectedPathsForOp(op) {
+  const comic = isComicOp(op);
   if (op.kind === 'delete_quote' || op.kind === 'update_quote') {
     return ['/home', '/quotes', '/profile', `/books/${encodeURIComponent(op.book_id)}`];
+  }
+  if (comic) {
+    const paths = [
+      '/home',
+      '/profile',
+      '/comics/shelf?status=all',
+      '/comics/stats?year=all',
+      `/books/${encodeURIComponent(op.book_id)}`,
+    ];
+    if (op.kind === 'quote') paths.push('/quotes');
+    if (op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {
+      const dates = [op.payload?.finished_on, op.meta?.prev_finished_on, op.meta?.finished_on].filter(Boolean);
+      for (const day of new Set(dates)) {
+        paths.push(`/comics/stats?year=${day.slice(0, 4)}`);
+      }
+    }
+    return paths;
   }
   const paths = [
     '/home',
@@ -1035,6 +1155,7 @@ export function loanAffectedPaths(bookId) {
     '/shelf?status=all',
     '/shelf?status=want',
     '/shelf?status=lent',
+    '/comics/shelf?status=all',
     '/collections',
     `/books/${encodeURIComponent(bookId)}`,
   ];

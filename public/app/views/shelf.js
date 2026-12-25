@@ -367,7 +367,8 @@ export function ShelfView({ search, focus }) {
   return html`<main class="page">
     <${PageHeader} title="Estante" sub=${showCollections
       ? (collections ? plural(collections.length, 'coleção', 'coleções') : '\u00a0')
-      : (allBooks ? plural(hasFilter ? books.length : tabBooks.length, 'livro', 'livros') : '\u00a0')} />
+      : (allBooks ? plural(hasFilter ? books.length : tabBooks.length, 'livro', 'livros') : '\u00a0')}
+      right=${profile?.comic_mode && html`<a class="btn small mobile-only-inline" href="/quadrinhos"><${Icon.comic} /> Quadrinhos</a>`} />
 
     <div class="shelf-controls">
       <div class="shelf-primary-row">

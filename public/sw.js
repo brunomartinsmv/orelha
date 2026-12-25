@@ -1,5 +1,5 @@
 // Mantém o app abrindo e mostrando a última cópia dos dados quando o servidor está fora do ar.
-const VERSION = 'orelha-v19';
+const VERSION = 'orelha-v20';
 const SHELL = `${VERSION}-shell`;
 // O shell novo continua lendo os dados guardados antes da atualização.
 const DATA = 'orelha-v9-data';
@@ -14,7 +14,7 @@ const SHELL_FILES = [
   '/app/main.js', '/app/lib.js', '/app/sync.js', '/app/forecast.js', '/app/ui.js', '/app/sheets.js', '/app/peek.js', '/app/spine.js', '/app/shortcuts.js', '/app/timer.js',
   '/app/views/home.js', '/app/views/search.js', '/app/views/book.js', '/app/views/shelf.js',
   '/app/views/diary.js', '/app/views/discover.js', '/app/views/you.js', '/app/views/stats.js', '/app/views/lists.js',
-  '/app/views/collections.js', '/app/views/settings.js',
+  '/app/views/collections.js', '/app/views/comics.js', '/app/views/settings.js',
   '/fonts/young-serif.woff2', '/fonts/literata.woff2', '/fonts/literata-italic.woff2', '/fonts/instrument-sans.woff2',
   '/fonts/bebas-neue.woff2', '/fonts/syncopate-bold.woff2', '/fonts/cinzel.woff', '/fonts/abril-fatface.woff2', '/fonts/playfair-italic.woff',
   '/icons/icon.svg', '/icons/apple-touch-icon.png', '/icons/icon-192.png', '/icons/icon-512.png',
@@ -116,7 +116,9 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   if (url.pathname.startsWith('/api/')) {
-    if (url.pathname.startsWith('/api/export') || url.pathname === '/api/search' || /^\/api\/books\/[^/]+\/series$/.test(url.pathname)) return;
+    if (url.pathname.startsWith('/api/export') || url.pathname === '/api/search'
+      || url.pathname === '/api/comics/search' || url.pathname.startsWith('/api/comics/gcd/')
+      || /^\/api\/books\/[^/]+\/series$/.test(url.pathname)) return;
     event.respondWith(networkFirst(request, DATA, 3500, request, event, MAX_DATA_ENTRIES));
     return;
   }

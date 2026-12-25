@@ -1213,6 +1213,9 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
   const libStubUrl = `data:text/javascript,${encodeURIComponent(`
     const c = () => globalThis.__ORELHA_VIEW_TEST__;
     export const OWNED_FORMATS = [['physical', 'Físico'], ['ebook', 'E-book'], ['pdf', 'PDF'], ['audio', 'Áudio']];
+    export const COMIC_OWNED_FORMATS = [['physical', 'Físico'], ['ebook', 'E-book'], ['pdf', 'PDF'], ['cbz', 'CBZ/CBR'], ['subscription', 'Assinatura']];
+    export const COMIC_FORMATS = [['issue', 'Edição avulsa'], ['tpb', 'Encadernado']];
+    export const COMIC_FORMAT_LABEL = { issue: 'Edição avulsa', tpb: 'Encadernado' };
     export const ownedSummary = (f) => (f?.length ? f.join(', ') : 'Ainda não tenho');
     export const act = async (fn) => fn();
     export const api = (...args) => c().apiImpl(...args);
