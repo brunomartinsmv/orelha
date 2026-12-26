@@ -747,8 +747,8 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
           if (volComic) booksDelta += 1;
           readByBook.set(op.book_id, true);
         }
+        if (comicsOn) pagesDelta += op.book_snapshot?.pages || 0;
         if (volComic) {
-          pagesDelta += op.book_snapshot?.pages || 0;
           const finished = confirmed?.finished_on ?? op.payload?.finished_on ?? null;
           if (goalYear && yearOf(finished) === goalYear) goalDoneDelta += 1;
         }
@@ -798,9 +798,11 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
         loggedByBook.delete(op.book_id);
         statusByBook.set(op.book_id, confirmed?.book ? (confirmed.book.status ?? null) : (prevStatus === 'read' ? null : prevStatus));
       }
-      if (!comic || volComic) {
+      if (!comic || comicsOn) {
         pagesDelta -= op.book_snapshot?.pages || 0;
-        if (goalYear && yearOf(op.meta?.finished_on) === goalYear) goalDoneDelta -= 1;
+      }
+      if ((!comic || volComic) && goalYear && yearOf(op.meta?.finished_on) === goalYear) {
+        goalDoneDelta -= 1;
       }
       if (Array.isArray(favorites)) {
         favorites = mapIfChanged(favorites, (f) => (f && f.id === op.book_id
@@ -1178,12 +1180,10 @@ export function affectedPathsForOp(op) {
       paths.push('/stats?year=all', `/stats?year=${op.payload.on_day.slice(0, 4)}`);
     }
     if (op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {
-      paths.push('/diary');
-      if (isVolumeComicOp(op)) paths.push('/stats');
+      paths.push('/diary', '/stats');
       const dates = [op.payload?.finished_on, op.meta?.prev_finished_on, op.meta?.finished_on].filter(Boolean);
       for (const day of new Set(dates)) {
-        paths.push(`/diary?year=${day.slice(0, 4)}`, `/diary/calendar?month=${day.slice(0, 7)}`, `/comics/stats?year=${day.slice(0, 4)}`);
-        if (isVolumeComicOp(op)) paths.push(`/stats?year=${day.slice(0, 4)}`);
+        paths.push(`/diary?year=${day.slice(0, 4)}`, `/diary/calendar?month=${day.slice(0, 7)}`, `/comics/stats?year=${day.slice(0, 4)}`, `/stats?year=${day.slice(0, 4)}`);
       }
     }
     return paths;

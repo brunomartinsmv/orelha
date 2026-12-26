@@ -37,9 +37,11 @@ export function favorites() {
 }
 
 // Encadernados, capa dura, omnibus, graphic novels e mangás somam em "livros lidos" e na meta
-// quando o modo quadrinhos está ligado; edições avulsas (#1, #2...) ficam só nos números de HQs.
+// quando o modo quadrinhos está ligado; páginas somam todas as HQs (inclusive edições avulsas).
 const VOLUME_COMIC_COND = `(b.media_type = 'comic' AND b.comic_format IN ('tpb', 'hardcover', 'omnibus', 'graphic_novel', 'manga'))`;
+const NON_VOLUME_COMIC_COND = `(b.media_type = 'comic' AND COALESCE(b.comic_format, '') NOT IN ('tpb', 'hardcover', 'omnibus', 'graphic_novel', 'manga'))`;
 const bookOrVolumeSql = (includeComics) => (includeComics ? `(b.media_type = 'book' OR ${VOLUME_COMIC_COND})` : `b.media_type = 'book'`);
+const bookOrAnyComicSql = (includeComics) => (includeComics ? `b.media_type IN ('book', 'comic')` : `b.media_type = 'book'`);
 
 // Guias/sagas concluídas: todos os itens essenciais lidos (ou todos os itens se o guia só tiver opcionais).
 function completedGuides({ year = null } = {}) {
@@ -88,6 +90,7 @@ export function readingPace() {
 export function profile() {
   const comicsOn = comicModeEnabled();
   const mediaSql = bookOrVolumeSql(comicsOn);
+  const pagesSql = bookOrAnyComicSql(comicsOn);
   const counts = db.prepare(`SELECT
       (SELECT COUNT(*) FROM (
         SELECT l.book_id FROM logs l JOIN books b ON b.id = l.book_id WHERE ${mediaSql}
@@ -99,7 +102,7 @@ export function profile() {
       (SELECT COUNT(*) FROM lists) AS lists,
       (SELECT COUNT(*) FROM collections) AS collections,
       (SELECT COUNT(*) FROM quotes q JOIN books b ON b.id = q.book_id WHERE b.media_type = 'book') AS quotes,
-      (SELECT COALESCE(SUM(b.pages), 0) FROM logs l JOIN books b ON b.id = l.book_id WHERE ${mediaSql}) AS pages`).get();
+      (SELECT COALESCE(SUM(b.pages), 0) FROM logs l JOIN books b ON b.id = l.book_id WHERE ${pagesSql}) AS pages`).get();
   const doneGuides = comicsOn ? completedGuides() : [];
   if (doneGuides.length) counts.books += doneGuides.length;
 
@@ -174,6 +177,13 @@ export function stats({ year }) {
     WHERE ${mediaSql} AND l.finished_on IS NOT NULL ${allTime ? '' : 'AND substr(l.finished_on, 1, 4) = ?'}
     ORDER BY l.finished_on, l.id`).all(...(allTime ? [] : [yearStr]));
 
+  const extraComicPageRows = comicsOn
+    ? db.prepare(`SELECT l.finished_on, b.pages FROM logs l JOIN books b ON b.id = l.book_id
+        WHERE ${NON_VOLUME_COMIC_COND} AND l.finished_on IS NOT NULL AND b.pages > 0
+          ${allTime ? '' : 'AND substr(l.finished_on, 1, 4) = ?'}
+        ORDER BY l.finished_on, l.id`).all(...(allTime ? [] : [yearStr]))
+    : [];
+
   const allDoneGuides = comicsOn ? completedGuides() : [];
   const doneGuides = allTime
     ? allDoneGuides
@@ -181,6 +191,7 @@ export function stats({ year }) {
 
   const yearSet = new Set(db.prepare(`SELECT DISTINCT y FROM (
       SELECT substr(l.finished_on, 1, 4) AS y FROM logs l JOIN books b ON b.id = l.book_id WHERE ${mediaSql} AND l.finished_on IS NOT NULL
+      ${comicsOn ? `UNION SELECT substr(l.finished_on, 1, 4) AS y FROM logs l JOIN books b ON b.id = l.book_id WHERE ${NON_VOLUME_COMIC_COND} AND l.finished_on IS NOT NULL AND b.pages > 0` : ''}
       UNION
       SELECT substr(d.dropped_on, 1, 4) AS y FROM drops d JOIN books b ON b.id = d.book_id WHERE b.media_type = 'book' AND d.dropped_on IS NOT NULL
       ${readingTimerEnabled() ? `UNION SELECT substr(p.on_day, 1, 4) AS y FROM progress p JOIN books b ON b.id = p.book_id WHERE ${mediaSql} AND p.duration_seconds IS NOT NULL` : ''}
@@ -252,6 +263,15 @@ export function stats({ year }) {
       const days = (Date.parse(r.finished_on) - Date.parse(r.started_on)) / 86_400_000;
       if (days >= 0) { daysSum += days + 1; daysCount++; }
     }
+  }
+
+  for (const r of extraComicPageRows) {
+    const p = r.pages || 0;
+    pages += p;
+    const m = months[Number(r.finished_on.slice(5, 7)) - 1];
+    if (m) m.pages += p;
+    const y = byYear.get(Number(r.finished_on.slice(0, 4)));
+    if (y) y.pages += p;
   }
 
   for (const g of doneGuides) {

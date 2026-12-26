@@ -160,7 +160,7 @@ test('encadernados somam em livros lidos, meta e números enquanto edições avu
   assert.equal(home.comics.reading.length, 1);
   assert.equal(home.comics.reading[0].id, comic.id);
 
-  // Concluir o encadernado (tpb) soma em livros lidos, páginas, meta e Números; edição avulsa (issue) fica só em quadrinhos e Diário.
+  // Concluir o encadernado (tpb) soma em livros lidos, páginas, meta e Números; edição avulsa (issue) soma páginas em Você/Números sem entrar em livros lidos nem na meta.
   const comicLog = await call('POST', `/books/${comic.id}/logs`, { started_on: `${currentYear}-05-01`, finished_on: `${currentYear}-05-12`, rating: 9 });
   assert.equal(comicLog.status, 200);
   const issueLog = await call('POST', `/books/${singleIssue.id}/logs`, { finished_on: `${currentYear}-05-13`, rating: 8 });
@@ -168,7 +168,7 @@ test('encadernados somam em livros lidos, meta e números enquanto edições avu
 
   const profile = (await call('GET', '/profile')).json;
   assert.equal(profile.counts.books, 2);
-  assert.equal(profile.counts.pages, 448);
+  assert.equal(profile.counts.pages, 472);
   assert.equal(profile.goal.done, 2);
   assert.equal(profile.comic_counts.comics_read, 2);
 
@@ -181,7 +181,11 @@ test('encadernados somam em livros lidos, meta e números enquanto edições avu
 
   const bookStats = (await call('GET', `/stats?year=${currentYear}`)).json;
   assert.equal(bookStats.books, 2);
-  assert.equal(bookStats.pages, 448);
+  assert.equal(bookStats.pages, 472);
+  assert.equal(bookStats.months[4].books, 2);
+  assert.equal(bookStats.months[4].pages, 472);
+  assert.equal(bookStats.shortest.id, comic.id);
+  assert.equal(bookStats.stack.some((b) => b.id === singleIssue.id), false);
 
   const comicStats = (await call('GET', `/comics/stats?year=${currentYear}`)).json;
   assert.equal(comicStats.comics_finished, 2);
@@ -733,7 +737,7 @@ test('projeção offline soma encadernados em livros lidos/meta e mantém ediç�
   assert.equal(calProjected.finishes.length, 1);
   assert.equal(calProjected.finishes[0].book.id, 'c1');
 
-  // Perfil: edição avulsa deixa counts e goal intocados; TPB soma books, pages e goal mantendo want/reading/quotes intocados.
+  // Perfil: edição avulsa soma páginas sem mexer em livros lidos nem meta; TPB soma books, pages e goal mantendo want/reading/quotes intocados.
   const profile0 = {
     comic_mode: true,
     counts: { books: 5, want: 3, reading: 1, quotes: 2, pages: 1200 },
@@ -742,14 +746,18 @@ test('projeção offline soma encadernados em livros lidos/meta e mantém ediç�
     favorites: [null, null, null, null],
   };
   const profileIssueOnly = sync.applyPendingToPath('/profile', profile0, [issueLogOp]);
-  assert.deepEqual(profileIssueOnly.counts, profile0.counts);
+  assert.equal(profileIssueOnly.counts.books, 5);
+  assert.equal(profileIssueOnly.counts.pages, 1224);
+  assert.equal(profileIssueOnly.counts.want, 3);
+  assert.equal(profileIssueOnly.counts.reading, 1);
+  assert.equal(profileIssueOnly.counts.quotes, 2);
   assert.equal(profileIssueOnly.goal.done, 2);
   assert.equal(profileIssueOnly.comic_counts.comics_read, 1);
   assert.equal(profileIssueOnly.comic_counts.comics_want, 1);
 
   const profilePending = sync.applyPendingToPath('/profile', profile0, [shelfOp, logOp, issueLogOp, quoteOp]);
   assert.equal(profilePending.counts.books, 6);
-  assert.equal(profilePending.counts.pages, 1512);
+  assert.equal(profilePending.counts.pages, 1536);
   assert.equal(profilePending.counts.want, 3);
   assert.equal(profilePending.counts.reading, 1);
   assert.equal(profilePending.counts.quotes, 2);
@@ -758,8 +766,8 @@ test('projeção offline soma encadernados em livros lidos/meta e mantém ediç�
   assert.equal(profilePending.comic_counts.comics_want, 0);
   assert.equal(profilePending.comic_counts.comics_reading, 0);
 
-  // Com comic_mode desligado, nem TPB altera books/pages/goal na projeção.
-  const profileOff = sync.applyPendingToPath('/profile', { ...profile0, comic_mode: false }, [logOp]);
+  // Com comic_mode desligado, nem TPB nem edição avulsa alteram books/pages/goal na projeção.
+  const profileOff = sync.applyPendingToPath('/profile', { ...profile0, comic_mode: false }, [logOp, issueLogOp]);
   assert.deepEqual(profileOff.counts, profile0.counts);
   assert.equal(profileOff.goal.done, 2);
 
@@ -787,7 +795,8 @@ test('projeção offline soma encadernados em livros lidos/meta e mantém ediç�
   assert.ok(sync.affectedPathsForOp(shelfOp).includes('/comics/shelf?status=all'));
   assert.ok(sync.affectedPathsForOp(logOp).includes('/stats'));
   assert.ok(sync.affectedPathsForOp(logOp).includes('/stats?year=2026'));
-  assert.ok(!sync.affectedPathsForOp(issueLogOp).includes('/stats'));
+  assert.ok(sync.affectedPathsForOp(issueLogOp).includes('/stats'));
+  assert.ok(sync.affectedPathsForOp(issueLogOp).includes('/stats?year=2026'));
 });
 
 test('restauração JSON não mescla HQ em livro homônimo e preserva colunas de HQ sobre cache (#4)', async () => {
@@ -1370,7 +1379,10 @@ test('histórico (Diário e calendário) inclui quadrinhos lidos e edições de 
   assert.equal(diary.entries[0].issues_count, 2);
   assert.equal(diary.entries[0].book.title, 'S.H.I.E.L.D. (2010) #1–#2');
   assert.equal(diary.entries[1].book.id, tpb.id);
+  assert.equal(diary.entries[1].guide_id, undefined);
+  assert.deepEqual(diary.entries[1].guides, [{ id: guide.id, title: guide.title }]);
   assert.equal(diary.entries[2].book.id, book.id);
+  assert.equal(diary.entries[2].guides, undefined);
 
   // Calendário de dezembro inclui o encadernado (dia 20) e as edições do guia (dia 25).
   const cal = (await call('GET', '/diary/calendar?month=2026-12')).json;
@@ -1473,4 +1485,59 @@ test('guias concluídos somam em livros lidos, meta anual e números da leitura 
   assert.equal(profile.counts.books, 0);
   assert.equal(profile.goal.done, 0);
   assert.equal((await call('GET', `/stats?year=${currentYear}`)).json.books, 0);
+});
+
+test('edição avulsa vinculada a saga aparece com nome da saga no Diário, sincroniza leitura/desmarcação e soma páginas nas estatísticas mesmo com zero livros no ano', async () => {
+  await call('PUT', '/settings', { comic_mode: true, goal: 10 });
+  const guide = (await call('POST', '/comics/guides/preset/hickman-secret-wars')).json;
+  const sw2 = guide.items.find((i) => i.series_name === 'Secret Wars' && i.issue_number === '2');
+
+  const issue = (await call('POST', '/books', {
+    title: 'Secret Wars (2015) #2: Doom Messiah',
+    media_type: 'comic',
+    comic_format: 'issue',
+    publisher: 'Marvel',
+    series_name: 'Secret Wars',
+    series_year: 2015,
+    issue_number: '2',
+    pages: 34,
+    status: 'want',
+    owned_formats: ['pdf'],
+  })).json;
+
+  // Vincula e marca como lida pelo guia -> cria log da edição e soma páginas sem somar livros.
+  await call('PATCH', `/comics/guides/${guide.id}/items/${sw2.id}`, { book_id: issue.id, read_at: '2026-12-26' });
+
+  const diary = (await call('GET', '/diary?year=2026')).json;
+  assert.equal(diary.entries.length, 1);
+  assert.equal(diary.entries[0].book.id, issue.id);
+  assert.equal(diary.entries[0].guide_id, undefined);
+  assert.deepEqual(diary.entries[0].guides, [{ id: guide.id, title: guide.title }]);
+
+  const detail = (await call('GET', `/comics/issue?item_id=${sw2.id}`)).json;
+  assert.equal(detail.pages, 34);
+  assert.deepEqual(detail.book.owned_formats, ['pdf']);
+
+  const profile = (await call('GET', '/profile')).json;
+  assert.equal(profile.counts.books, 0);
+  assert.equal(profile.counts.pages, 34);
+  assert.equal(profile.goal.done, 0);
+
+  const stats = (await call('GET', '/stats?year=2026')).json;
+  assert.equal(stats.books, 0);
+  assert.equal(stats.pages, 34);
+  assert.equal(stats.months[11].pages, 34);
+  assert.ok(stats.years.includes(2026));
+
+  // Desmarcar no guia remove o log correspondente da edição avulsa.
+  await call('PATCH', `/comics/guides/${guide.id}/items/${sw2.id}`, { read: false });
+  assert.equal((await call('GET', '/diary?year=2026')).json.entries.length, 0);
+  assert.equal((await call('GET', '/profile')).json.counts.pages, 0);
+
+  // Remarcar e apagar o log pela página da HQ também desmarca no guia.
+  await call('PATCH', `/comics/guides/${guide.id}/items/${sw2.id}`, { read_at: '2026-12-26' });
+  const logId = (await call('GET', `/books/${issue.id}`)).json.logs[0].id;
+  await call('DELETE', `/logs/${logId}`);
+  const refreshed = (await call('GET', `/comics/guides/${guide.id}`)).json;
+  assert.equal(refreshed.items.find((i) => i.id === sw2.id).read_at, null);
 });

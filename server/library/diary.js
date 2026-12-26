@@ -107,6 +107,14 @@ export function deleteLog(id, rawOpId = null) {
       return result;
     }
     db.prepare('DELETE FROM logs WHERE id = ?').run(id);
+    const bookRow = getBookRow(existing.book_id);
+    if (existing.finished_on && bookRow?.media_type === 'comic' && bookRow.comic_format === 'issue') {
+      const sameDayLeft = db.prepare('SELECT 1 FROM logs WHERE book_id = ? AND finished_on = ? LIMIT 1').get(existing.book_id, existing.finished_on);
+      if (!sameDayLeft) {
+        db.prepare('UPDATE reading_guide_items SET read_at = NULL WHERE book_id = ? AND read_at = ?')
+          .run(existing.book_id, existing.finished_on);
+      }
+    }
     const left = db.prepare('SELECT COUNT(*) AS n FROM logs WHERE book_id = ?').get(existing.book_id).n;
     if (!left) db.prepare(`UPDATE shelf SET status = NULL WHERE book_id = ? AND status = 'read'`).run(existing.book_id);
     const result = { ok: true, id, book_id: existing.book_id, has_log: left > 0, book: presentBook(getBookRow(existing.book_id)) };
@@ -188,6 +196,29 @@ function buildGuideDiaryEntries(rows, loggedBookDays) {
   });
 }
 
+function getBookGuidesMap(bookIds) {
+  const unique = [...new Set(bookIds.filter(Boolean))];
+  const map = new Map();
+  if (!unique.length) return map;
+  for (let i = 0; i < unique.length; i += 500) {
+    const chunk = unique.slice(i, i + 500);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = db.prepare(`SELECT i.book_id, g.id, g.title,
+        MAX(CASE WHEN i.read_at IS NOT NULL THEN 1 ELSE 0 END) AS has_read
+      FROM reading_guide_items i
+      JOIN reading_guides g ON g.id = i.guide_id
+      WHERE i.book_id IN (${placeholders})
+      GROUP BY i.book_id, g.id
+      ORDER BY has_read DESC, g.title COLLATE NOCASE, g.id`).all(...chunk);
+    for (const r of rows) {
+      let arr = map.get(r.book_id);
+      if (!arr) { arr = []; map.set(r.book_id, arr); }
+      arr.push({ id: r.id, title: r.title });
+    }
+  }
+  return map;
+}
+
 export function diary({ year, media } = {}) {
   const effectiveMedia = resolveDiaryMedia(media);
   const mediaFilter = effectiveMedia === 'all' ? '' : effectiveMedia === 'comic' ? `AND b.media_type = 'comic'` : `AND b.media_type = 'book'`;
@@ -195,7 +226,17 @@ export function diary({ year, media } = {}) {
     WHERE l.finished_on IS NOT NULL ${mediaFilter} ${year ? 'AND substr(l.finished_on, 1, 4) = ?' : ''}
     ORDER BY l.finished_on DESC, l.id DESC`).all(...(year ? [String(year)] : []));
   const booksById = getBookRowsMap(rows.map((r) => r.book_id));
-  const logEntries = rows.map((r) => ({ ...presentLog(r), book: presentBook(booksById.get(r.book_id)) }));
+  const guidesByBook = effectiveMedia !== 'book'
+    ? getBookGuidesMap(rows.filter((r) => booksById.get(r.book_id)?.media_type === 'comic').map((r) => r.book_id))
+    : new Map();
+  const logEntries = rows.map((r) => {
+    const guides = guidesByBook.get(r.book_id);
+    return {
+      ...presentLog(r),
+      book: presentBook(booksById.get(r.book_id)),
+      ...(guides?.length ? { guides } : {}),
+    };
+  });
 
   let guideEntries = [];
   if (effectiveMedia !== 'book') {

@@ -438,16 +438,19 @@ function BookLoaded({ data, sheet, setSheet }) {
                 ].filter(Boolean).join(' · ')}
               </p>`
             : html`<p class="book-author">${authorLine(book)}</p>`}
-          <p class="book-meta">
-            ${[
+          ${(() => {
+            const metaParts = [
               isComic && book.series_name ? `${book.series_name}${book.series_year ? ` (${book.series_year})` : ''}${book.issue_number ? ` ${book.issue_number.startsWith('#') ? book.issue_number : `#${book.issue_number}`}` : ''}` : null,
               isComic && book.issues_count > 1 ? plural(book.issues_count, 'edição', 'edições') : null,
               book.year,
               book.pages ? `${num(book.pages)} páginas` : null,
               book.isbn ? `ISBN ${book.isbn}` : null,
-            ].filter(Boolean).join(' · ')}
-            ${!book.pages && !isComic && html`${book.year || book.isbn ? ' · ' : ''}<button type="button" class="meta-alert-btn" onClick=${() => setSheet('edit')}><${Icon.alert} /> sem páginas</button>`}
-          </p>
+            ].filter(Boolean);
+            return html`<p class="book-meta">
+              ${metaParts.join(' · ')}
+              ${!book.pages && html`${metaParts.length ? ' · ' : ''}<button type="button" class="meta-alert-btn" onClick=${() => setSheet('edit')}><${Icon.alert} /> sem páginas</button>`}
+            </p>`;
+          })()}
           ${book.rating && html`<div class="my-rating"><${Stars} value=${book.rating} size=${20} /><span class="muted" style="font-size:14px">${ratingText(book.rating)}, sua nota</span></div>`}
 
           <div class="book-actions">

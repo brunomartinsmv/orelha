@@ -9,11 +9,16 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ### Modificado
 
+- HQs vinculadas a guias/sagas agora exibem o nome da saga no Diário no lugar da editora, mantendo o clique abrindo a página da HQ.
+- A sincronização do Komga agora salva também as edições de guias na Estante de HQs com capa, número de páginas e posse (`PDF` ou `CBZ/CBR`), completando edições já marcadas sem sobrescrever capas nem desfazer edições manuais.
+- O total de páginas em Você, em Números da leitura e na projeção offline passa a somar todas as HQs lidas (inclusive edições avulsas) quando o modo quadrinhos está ativo, mantendo "livros lidos" e a meta restritos a volumes fechados e guias concluídos.
 - Vídeo novo no site, de 30 segundos, que acompanha um livro da busca aos números do ano.
 - README reduzido ao essencial. A instalação como serviço, a segurança e os backups passam para `docs/instalacao.md`; a estrutura do código e o lançamento de versões, para `docs/desenvolvimento.md`.
+- Service Worker atualizado para `orelha-v26`.
 
 ### Corrigido
 
+- Desmarcar uma edição avulsa no guia ou apagar seu registro do Diário mantém guia e histórico sincronizados sem recriar entradas duplicadas; a ficha da edição no guia agora mostra páginas e posse da HQ vinculada, e a página da HQ exibe o atalho "sem páginas" quando o campo estiver vazio.
 - `npm run demo` não encerra mais no meio quando a Open Library pede para esperar (respostas 429 e 503).
 
 ## [1.5.0] - 2026-12-26

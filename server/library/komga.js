@@ -9,7 +9,7 @@ import { USER_AGENT } from '../version.js';
 import { comicIssueId, issueCoverFile } from './comics.js';
 import { createLog } from './diary.js';
 import { comicModeEnabled, komgaCredentials, settingsEvents } from './settings.js';
-import { HttpError, getBookRow, parseJsonSafe, today } from './shared.js';
+import { HttpError, ensureShelf, getBookRow, normalizeOwnedFormats, parseJsonSafe, parseOwnedFormats, today } from './shared.js';
 
 const PAGE_SIZE = 500;
 const MAX_PAGES = 100;
@@ -148,42 +148,84 @@ function findGuideItems(reading, guideItems) {
   };
 }
 
+function komgaOwnedFormat(book) {
+  const profile = String(book.media?.mediaProfile || '').toUpperCase();
+  if (profile === 'PDF') return 'pdf';
+  if (profile === 'DIVINA') return 'cbz';
+  return null;
+}
+
+function mergeOwnedFormat(bookId, fmt) {
+  if (!fmt) return false;
+  ensureShelf(bookId);
+  const row = db.prepare('SELECT owned_formats FROM shelf WHERE book_id = ?').get(bookId);
+  const current = parseOwnedFormats(row?.owned_formats);
+  if (current.includes(fmt)) return false;
+  const next = normalizeOwnedFormats([...current, fmt]);
+  db.prepare(`UPDATE shelf SET owned_formats = ?, demo = 0, updated_at = datetime('now') WHERE book_id = ?`)
+    .run(JSON.stringify(next), bookId);
+  return true;
+}
+
 function findIssueBook(reading, items) {
   for (const item of items) {
     const linked = item.book_id ? getBookRow(item.book_id) : null;
     if (linked?.comic_format === 'issue') return linked; // um encadernado ligado ao item não foi lido por inteiro
   }
+  const candidates = [
+    { keys: reading.keys, year: reading.year, number: reading.number },
+    ...(reading.special ? [{ keys: new Set([reading.special.key]), year: reading.year, number: reading.special.number }] : []),
+    ...items.map((item) => ({ keys: new Set([item.key]), year: item.series_year, number: item.number })),
+  ];
   const match = db.prepare(`SELECT id, series_name, series_year, issue_number FROM books
       WHERE media_type = 'comic' AND comic_format = 'issue' AND series_name IS NOT NULL`).all()
-    .find((b) => reading.keys.has(seriesKey(b.series_name)) && yearFits(b.series_year, reading.year)
-      && cleanNumber(b.issue_number) === reading.number);
+    .find((b) => {
+      const bKey = seriesKey(b.series_name);
+      const bNum = cleanNumber(b.issue_number);
+      return candidates.some((c) => c.keys.has(bKey) && yearFits(b.series_year, c.year) && bNum === c.number);
+    });
+  if (match) return getBookRow(match.id);
+  for (const item of items) {
+    const byItem = getBookRow(comicIssueId(item.series_name, item.series_year, item.issue_number));
+    if (byItem) return byItem;
+  }
   // Pelo id, acha também a que o leitor converteu em encadernado.
-  return getBookRow(match?.id ?? comicIssueId(reading.series, reading.year, reading.number)) || null;
+  return getBookRow(comicIssueId(reading.series, reading.year, reading.number)) || null;
 }
 
 // ---- Gravação ----
 
-function createIssueBook({ book, series, year, number }) {
-  const id = comicIssueId(series, year, number);
+function createIssueBook({ book, series, year, number }, primaryItem = null) {
+  const targetSeries = primaryItem?.series_name || series;
+  const targetYear = primaryItem?.series_year ?? year;
+  const targetNumber = primaryItem?.issue_number || number;
+  const id = comicIssueId(targetSeries, targetYear, targetNumber);
+  const existing = getBookRow(id);
+  if (existing) return existing;
   const authors = book.metadata?.authors || [];
   const named = (...roles) => [...new Set(authors.filter((a) => roles.includes(a.role)).map((a) => a.name))].slice(0, 12);
   const credits = { writer: named('writer'), artist: named('penciller', 'inker'), colorist: named('colorist') };
-  const issueTitle = book.metadata?.title && book.metadata.title !== book.name ? `: ${book.metadata.title}` : '';
+  const metaTitle = book.metadata?.title && book.metadata.title !== book.name ? book.metadata.title : null;
+  const storyTitle = metaTitle || primaryItem?.title || null;
+  const issueTitle = storyTitle ? `: ${storyTitle}` : '';
   db.prepare(`INSERT INTO books (
       id, title, title_is_pt, authors, year, pages, description, subjects,
-      media_type, comic_format, series_name, series_year, issue_number, issues_count, credits_json, source
-    ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, 'comic', 'issue', ?, ?, ?, 1, ?, 'komga')`)
+      media_type, comic_format, publisher, series_name, series_year,
+      issue_number, issues_count, collects, credits_json, source
+    ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, 'comic', 'issue', ?, ?, ?, ?, 1, ?, ?, 'komga')`)
     .run(
       id,
-      `${series}${year ? ` (${year})` : ''} #${number}${issueTitle}`.slice(0, 300),
+      `${targetSeries}${targetYear ? ` (${targetYear})` : ''} #${targetNumber}${issueTitle}`.slice(0, 300),
       JSON.stringify([...new Set([...credits.writer, ...credits.artist])].slice(0, 6)),
-      Number(book.metadata?.releaseDate?.slice(0, 4)) || year,
+      Number(book.metadata?.releaseDate?.slice(0, 4)) || targetYear,
       book.media?.pagesCount || null,
       book.metadata?.summary || null,
       JSON.stringify(['Quadrinhos']),
-      series,
-      year,
-      number,
+      primaryItem?.guide_publisher || null,
+      targetSeries,
+      targetYear,
+      targetNumber,
+      primaryItem?.collected_in || null,
       JSON.stringify(Object.fromEntries(Object.entries(credits).filter(([, names]) => names.length))),
     );
   return getBookRow(id);
@@ -200,7 +242,9 @@ function applyReadings(books) {
   const remember = db.prepare('INSERT OR IGNORE INTO komga_reads (komga_book_id, target) VALUES (?, ?)');
   const markItem = db.prepare('UPDATE reading_guide_items SET read_at = ? WHERE id = ? AND read_at IS NULL');
   const linkItem = db.prepare('UPDATE reading_guide_items SET book_id = ? WHERE id = ? AND book_id IS NULL');
-  const guideItems = db.prepare('SELECT id, series_name, series_year, issue_number, book_id, read_at FROM reading_guide_items').all()
+  const guideItems = db.prepare(`SELECT i.id, i.series_name, i.series_year, i.issue_number, i.title, i.collected_in,
+      i.book_id, i.read_at, g.publisher AS guide_publisher
+    FROM reading_guide_items i JOIN reading_guides g ON g.id = i.guide_id`).all()
     .map((i) => ({ ...i, key: seriesKey(i.series_name), number: cleanNumber(i.issue_number) }));
 
   const pending = [];
@@ -221,10 +265,15 @@ function applyReadings(books) {
       continue;
     }
     const fresh = items.filter((i) => !done.has(`item:${i.id}`));
-    if (!fresh.length && (items.length || done.size)) continue;
+    let issue = findIssueBook(reading, items);
+    const onlyNonIssueLinked = items.length > 0 && !issue && items.every((i) => !!i.book_id);
+    const hasRecordedBook = [...done].some((t) => t.startsWith('book:'));
+    const hasReadItem = items.some((i) => !!i.read_at);
+    const needsShelfBackfill = !onlyNonIssueLinked && !hasRecordedBook && hasReadItem && (!issue || items.some((i) => !i.book_id));
+    const needsMetaBackfill = !!issue && !done.has(`meta:${issue.id}`) && (items.length === 0 || hasReadItem || fresh.length > 0);
+    if (!fresh.length && !needsShelfBackfill && !needsMetaBackfill && (items.length || done.size)) continue;
 
     // Reabrir a última página muda a data no Komga; a que o Orelha já tem fica.
-    let issue = findIssueBook(reading, items);
     const readOn = items.find((i) => i.read_at)?.read_at || issue?.last_finished || reading.readOn;
     let changed = false;
     for (const item of fresh) {
@@ -235,22 +284,43 @@ function applyReadings(books) {
       remember.run(book.id, `item:${item.id}`);
     }
 
-    if (!issue && !items.length) {
-      issue = createIssueBook(reading);
+    if (!issue && !onlyNonIssueLinked && !hasRecordedBook) {
+      issue = createIssueBook(reading, items[0] || null);
       created.push({ id: issue.id, komgaId: book.id });
+      changed = true;
     }
     if (issue) {
       // Mesmo vínculo da ficha da edição: Diário e Números contam a leitura uma vez só.
-      for (const item of fresh) linkItem.run(issue.id, item.id);
+      for (const item of items) {
+        if (!item.book_id && (item.read_at || fresh.includes(item))) {
+          linkItem.run(issue.id, item.id);
+          item.book_id = issue.id;
+        }
+      }
       const target = `book:${issue.id}`;
-      const onShelf = issue.status === 'want' || issue.status === 'reading';
       const hasLog = !!db.prepare('SELECT 1 FROM logs WHERE book_id = ? LIMIT 1').get(issue.id);
       const restarted = issue.started_on && issue.started_on > readOn;
-      if (!done.has(target) && !hasLog && !restarted && (onShelf || (!items.length && !issue.status))) {
+      if (!done.has(target) && !hasLog && !restarted && issue.status !== 'dropped') {
         createLog(issue.id, { finished_on: readOn, format: 'ebook' });
         changed = true;
       }
       remember.run(book.id, target);
+
+      const metaTarget = `meta:${issue.id}`;
+      if (!done.has(metaTarget)) {
+        const pages = book.media?.pagesCount || null;
+        if (pages && issue.pages == null) {
+          db.prepare('UPDATE books SET pages = ? WHERE id = ? AND pages IS NULL').run(pages, issue.id);
+          changed = true;
+        }
+        if (mergeOwnedFormat(issue.id, komgaOwnedFormat(book))) {
+          changed = true;
+        }
+        if (!issue.cover_file && !issue.cover_id && !issue.cover_isbn && !created.some((c) => c.id === issue.id)) {
+          created.push({ id: issue.id, komgaId: book.id });
+        }
+        remember.run(book.id, metaTarget);
+      }
     }
     if (changed) added++;
   }
