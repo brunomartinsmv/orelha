@@ -6,10 +6,7 @@ const RETRY_STATUSES = new Set([429, 503]);
 const RETRY_DELAYS_MS = [250, 600];
 const inFlight = new Map();
 
-export const sleep = (ms) => new Promise((resolve) => {
-  const timer = setTimeout(resolve, ms);
-  timer.unref?.();
-});
+export const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 function retryDelayMs(res, attempt) {
   const header = res.headers?.get?.('retry-after');

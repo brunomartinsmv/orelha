@@ -7,6 +7,15 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
+### Modificado
+
+- Vídeo novo no site, de 30 segundos, que acompanha um livro da busca aos números do ano.
+- README reduzido ao essencial. A instalação como serviço, a segurança e os backups passam para `docs/instalacao.md`; a estrutura do código e o lançamento de versões, para `docs/desenvolvimento.md`.
+
+### Corrigido
+
+- `npm run demo` não encerra mais no meio quando a Open Library pede para esperar (respostas 429 e 503).
+
 ## [1.5.0] - 2026-12-26
 
 ### Adicionado
