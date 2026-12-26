@@ -136,6 +136,8 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
   route('PATCH', '/api/comics/guides/:id/items/:itemId', ({ params, body }) => lib.updateGuideItem(id(params.id), id(params.itemId), body));
   route('DELETE', '/api/comics/guides/:id/items/:itemId', ({ params }) => lib.deleteGuideItem(id(params.id), id(params.itemId)));
 
+  route('POST', '/api/comics/komga/sync', () => lib.syncKomga({ fetchImpl }));
+
   route('POST', '/api/books', ({ body }) => lib.createManualBook(body));
   route('GET', '/api/books/:id', ({ params }) => lib.bookPage(params.id));
   route('GET', '/api/books/:id/related', ({ params }) => lib.relatedRails(params.id));

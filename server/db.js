@@ -8,7 +8,7 @@ mkdirSync(COVERS_DIR, { recursive: true });
 
 export const db = new DatabaseSync(join(DATA_DIR, 'orelha.sqlite'));
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 db.exec(`
 PRAGMA busy_timeout = 5000;
@@ -272,6 +272,14 @@ CREATE TABLE IF NOT EXISTS reading_guide_items (
 CREATE INDEX IF NOT EXISTS reading_guide_items_guide ON reading_guide_items(guide_id, position);
 CREATE INDEX IF NOT EXISTS reading_guide_items_read ON reading_guide_items(read_at);
 CREATE INDEX IF NOT EXISTS reading_guide_items_book ON reading_guide_items(book_id);
+
+-- Leituras do Komga já aplicadas. target é 'item:<id>' (edição de guia) ou 'book:<id>'.
+CREATE TABLE IF NOT EXISTS komga_reads (
+  komga_book_id TEXT NOT NULL,
+  target TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (komga_book_id, target)
+);
 `);
 
   // Se `drops` foi criada com `dropped_on` ou `created_at` NOT NULL, recria permitindo NULL

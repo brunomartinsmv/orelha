@@ -3,6 +3,63 @@ import { act, api, invalidate, num, onTheme, plural, savedTheme, setTheme, toast
 import { ErrorBox, PageHeader, Toggle } from '../ui.js';
 import { discardReadingSession, ShortcutsSheet, useReadingSession } from '../sheets.js';
 
+const KOMGA_PENDING_REASONS = {
+  number: 'sem número de edição no nome do arquivo',
+  year: 'há mais de uma série com esse nome nos guias, falta o ano na pasta',
+};
+
+function KomgaBox({ komga }) {
+  const [url, setUrl] = useState(komga.url ?? '');
+  const [apiKey, setApiKey] = useState('');
+  const [busy, setBusy] = useState(null);
+  const last = komga.last_sync;
+
+  const sync = async () => {
+    const result = await act(() => api('/comics/komga/sync', { method: 'POST' }));
+    if (!result) return invalidate(); // mostra o motivo da falha gravado no servidor
+    toast(result.added ? `Komga: ${plural(result.added, 'leitura nova', 'leituras novas')}.` : 'Komga: nada novo.');
+  };
+  const run = (kind, fn) => async (e) => {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(kind);
+    try { await fn(); } finally { setBusy(null); }
+  };
+  const connect = run('connect', async () => {
+    const saved = await act(() => api('/settings', { method: 'PUT', body: { komga_url: url, komga_api_key: apiKey } }));
+    if (!saved) return;
+    setApiKey('');
+    await sync();
+  });
+  const disconnect = run('disconnect', () => act(
+    () => api('/settings', { method: 'PUT', body: { komga_url: null, komga_api_key: null } }),
+    'Komga desconectado. As leituras já trazidas continuam aqui.',
+  ));
+
+  return html`<details class="comic-keys-box">
+    <summary>Leituras do Komga: ${komga.configured ? 'conectado' : 'desligado'}</summary>
+    <p class="muted" style="font-size:13px;margin:8px 0">Cada edição concluída no Komga é marcada nos seus guias. A que não está em nenhum guia entra na estante de HQs e no Diário. O Orelha confere a cada 5 minutos, só lê do Komga e não traz de volta o que você desmarcar aqui.</p>
+    ${komga.configured && html`<div role="status" style="font-size:13px;margin:8px 0">
+      ${!last && 'Ainda não sincronizado.'}
+      ${last && (last.ok
+        ? `Última conferência em ${new Date(last.at).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })}: ${plural(last.read, 'edição concluída', 'edições concluídas')} no Komga.`
+        : `Falhou em ${new Date(last.at).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })}: ${last.error}`)}
+      ${last?.pending_count > 0 && html`<p style="margin:8px 0 4px">${plural(last.pending_count, 'edição ficou de fora', 'edições ficaram de fora')}. Corrija o título da série para <code>Nome (ano)</code>, ou o número da edição, no próprio Komga:</p>
+        <ul style="margin:0;padding-left:18px">${last.pending.map((p) => html`<li key=${p.label}>${p.label} (${KOMGA_PENDING_REASONS[p.reason]})</li>`)}</ul>`}
+      <div class="btn-row" style="margin-top:10px">
+        <button type="button" class="btn small" disabled=${!!busy} onClick=${run('sync', sync)}>${busy === 'sync' ? 'Sincronizando…' : 'Sincronizar agora'}</button>
+        <button type="button" class="link-btn" disabled=${!!busy} onClick=${disconnect}>Desconectar</button>
+      </div>
+    </div>`}
+    <form onSubmit=${connect}>
+      <label class="field"><span>Endereço do Komga</span><input class="input" type="url" autocomplete="off" placeholder="http://127.0.0.1:25600" value=${url} onInput=${(e) => setUrl(e.target.value)} /></label>
+      <label class="field"><span>Chave de API</span><input class="input" type="password" autocomplete="off" placeholder="Komga: Account Settings, API Keys" value=${apiKey} onInput=${(e) => setApiKey(e.target.value)} /></label>
+      <p class="muted" style="font-size:13px;margin:8px 0 0">O endereço é visto do computador que roda o Orelha. A chave fica no banco local e não entra no backup JSON.</p>
+      <button class="btn small primary" style="margin-top:10px" disabled=${!!busy || !url.trim() || !apiKey.trim()}>${busy === 'connect' ? 'Conectando…' : komga.configured ? 'Trocar conexão' : 'Conectar'}</button>
+    </form>
+  </details>`;
+}
+
 export function SettingsView() {
   const { data, error } = useFetch('/profile');
   const [name, setName] = useState('');
@@ -229,6 +286,7 @@ export function SettingsView() {
               <button class="btn small primary" style="margin-top:10px" disabled=${savingComicKeys || (!cvKey.trim() && !(metronUser.trim() && metronPass))}>${savingComicKeys ? 'Salvando…' : 'Salvar credenciais'}</button>
             </form>
           </details>
+          ${data.komga && html`<${KomgaBox} komga=${data.komga} />`}
         `}
       </div>
 

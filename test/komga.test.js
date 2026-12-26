@@ -1,0 +1,306 @@
+import assert from 'node:assert/strict';
+import { after, before, beforeEach, test } from 'node:test';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createApiCaller } from './api-caller.js';
+import { freePort } from './free-port.js';
+
+const dir = mkdtempSync(join(tmpdir(), 'orelha-komga-'));
+process.env.ORELHA_DATA_DIR = dir;
+process.env.ORELHA_NO_ENRICH = '1';
+process.env.ORELHA_NO_QUOTES = '1';
+
+const { db } = await import('../server/db.js');
+const { createApp } = await import('../server/app.js');
+const { startKomgaSync } = await import('../server/library/komga.js');
+
+const URL_KOMGA = 'http://127.0.0.1:25600';
+const KEY = 'chave-de-teste';
+const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(2000, 7)]);
+const YEAR = new Date().getFullYear();
+
+let server;
+let call;
+let library = [];
+let requests = [];
+let respond = null;
+
+const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
+
+// Mesmo formato do POST /api/v1/books/list do Komga 1.30.3.
+async function komga(url, opts = {}) {
+  requests.push({ url: String(url), ...opts });
+  if (respond) return respond(url, opts);
+  if (opts.headers['X-API-Key'] !== KEY) return json({}, 401);
+  const u = new URL(url);
+  if (u.pathname.endsWith('/thumbnail')) return new Response(JPEG);
+  assert.equal(u.pathname, '/api/v1/books/list');
+  assert.deepEqual(JSON.parse(opts.body), { condition: { readStatus: { operator: 'is', value: 'READ' } } });
+  const page = Number(u.searchParams.get('page'));
+  const size = Number(u.searchParams.get('size'));
+  const content = library.slice(page * size, (page + 1) * size);
+  return json({ content, last: (page + 1) * size >= library.length });
+}
+
+let nextId = 0;
+// `position` é o lugar do arquivo na pasta, que o Komga usa como número quando não há ComicInfo.xml.
+function read(seriesTitle, name, { position = 1, number = String(position), day = `${YEAR}-02-10`, ...rest } = {}) {
+  const { metadata, ...book } = rest;
+  return {
+    id: `K${++nextId}`,
+    seriesTitle,
+    name,
+    number: position,
+    oneshot: false,
+    media: { mediaProfile: 'PDF', pagesCount: 24 },
+    metadata: { title: name, number, numberLock: false, authors: [], releaseDate: null, summary: '', ...metadata },
+    readProgress: { page: 24, completed: true, readDate: `${day}T15:00:00Z` },
+    ...book,
+  };
+}
+
+const sync = async () => {
+  const res = await call('POST', '/comics/komga/sync');
+  assert.equal(res.status, 200, res.text);
+  return res.json;
+};
+const installSaga = async () => (await call('POST', '/comics/guides/preset/hickman-secret-wars')).json;
+const readItems = () => db.prepare(`SELECT series_name || ' ' || series_year || ' #' || issue_number AS ref, read_at
+  FROM reading_guide_items WHERE read_at IS NOT NULL ORDER BY position`).all().map((r) => [r.ref, r.read_at]);
+const itemId = (series, year, number) => db.prepare(`SELECT id FROM reading_guide_items
+  WHERE series_name = ? AND series_year = ? AND issue_number = ?`).get(series, year, number).id;
+
+before(async () => {
+  const port = await freePort();
+  server = createApp({ port, allowedDevices: {} }, { fetchImpl: komga });
+  await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
+  call = createApiCaller(`http://127.0.0.1:${port}/api`);
+});
+
+after(() => {
+  server.close();
+  db.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+beforeEach(async () => {
+  library = [];
+  requests = [];
+  respond = null;
+  db.exec(`DELETE FROM komga_reads; DELETE FROM reading_guide_items; DELETE FROM reading_guides;
+    DELETE FROM logs; DELETE FROM shelf; DELETE FROM books; DELETE FROM settings;`);
+  await call('PUT', '/settings', { comic_mode: true, komga_url: `${URL_KOMGA}/`, komga_api_key: KEY });
+});
+
+test('marca nos guias a edição do nome do arquivo, não a posição que o Komga devolve para PDFs', async () => {
+  await installSaga();
+  library = [
+    read('Secret Wars (2015)', 'Guerras Secretas #0', { position: 1 }),
+    read('Secret Wars (2015)', 'Guerras Secretas #2', { position: 3, number: '2' }),
+    read('Novos Vingadores 👁️ 🌍', 'Novos Vingadores #06', { position: 3 }),
+    read('Quarteto Fantástico 4️⃣', 'Quarteto Fantástico #570', { position: 1 }),
+    read('Ultimate Comics: Thor (2010)', 'Ultimate Comics Thor 003 (2010) (Digital)', { position: 1 }),
+    read('S.H.I.E.L.D. (2011)', 'SHIELD Infinity', { position: 1, number: '0' }),
+    read('Avengers (2012)', 'Avengers 34.1', { position: 1, number: '34.1' }),
+  ];
+  const result = await sync();
+  assert.equal(result.added, 7);
+  assert.equal(result.pending_count, 0);
+  const day = `${YEAR}-02-10`;
+  assert.deepEqual(new Map(readItems()), new Map([
+    ['Free Comic Book Day 2015: Secret Wars 2015 #0', day],
+    ['Secret Wars 2015 #2', day],
+    ['New Avengers 2013 #6', day],
+    ['Fantastic Four 1998 #570', day],
+    ['Ultimate Thor 2010 #3', day],
+    ['S.H.I.E.L.D.: Infinity 2011 #1', day],
+    ['Avengers 2012 #34.1', day],
+  ]));
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM books').get().n, 0, 'edição de guia não duplica na estante');
+});
+
+test('repetir a sincronização não duplica nem refaz o que o leitor desmarcou', async () => {
+  const guide = await installSaga();
+  library = [read('Secret Wars (2015)', 'Guerras Secretas #1'), read('Saga (2012)', 'Saga #5')];
+  assert.equal((await sync()).added, 2);
+
+  await call('PATCH', `/comics/guides/${guide.id}/items/${itemId('Secret Wars', 2015, '1')}`, { read: false });
+  await call('DELETE', `/logs/${db.prepare('SELECT id FROM logs').get().id}`);
+  // Reabrir a última página muda a data no Komga sem ser leitura nova.
+  for (const b of library) b.readProgress.readDate = `${YEAR}-03-01T15:00:00Z`;
+  assert.equal((await sync()).added, 0);
+  assert.deepEqual(readItems(), []);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM logs').get().n, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM books').get().n, 1);
+});
+
+test('edição fora dos guias vira HQ avulsa com capa e não mexe em livros nem na meta', async () => {
+  await call('PUT', '/settings', { goal: 10 });
+  library = [read('Saga (2012)', 'Saga #5', {
+    media: { mediaProfile: 'DIVINA', pagesCount: 30 },
+    metadata: { title: 'Capítulo Cinco', authors: [{ name: 'Brian K. Vaughan', role: 'writer' }, { name: 'Fiona Staples', role: 'penciller' }], releaseDate: '2012-07-11' },
+  })];
+  assert.equal((await sync()).added, 1);
+
+  const shelf = (await call('GET', '/comics/shelf?status=read')).json;
+  assert.equal(shelf.length, 1);
+  assert.equal(shelf[0].title, 'Saga (2012) #5: Capítulo Cinco');
+  assert.equal(shelf[0].comic_format, 'issue');
+  assert.deepEqual(shelf[0].authors, ['Brian K. Vaughan', 'Fiona Staples']);
+  assert.equal(shelf[0].pages, 30);
+  assert.match(shelf[0].cover, /^\/covers\/file\/ci-[0-9a-f]{16}\.jpg$/);
+  assert.ok(existsSync(join(dir, 'covers', shelf[0].cover.split('/').at(-1))));
+
+  assert.equal((await call('GET', '/shelf')).json.length, 0);
+  const profile = (await call('GET', '/profile')).json;
+  assert.equal(profile.counts.books, 0);
+  assert.equal(profile.goal.done, 0);
+  const { entries } = (await call('GET', '/diary')).json;
+  assert.deepEqual(entries.map((e) => [e.finished_on, e.format]), [[`${YEAR}-02-10`, 'ebook']]);
+});
+
+test('edição que já estava em Quero ler é concluída e conta uma vez no Diário e nos Números', async () => {
+  await installSaga();
+  const wanted = (await call('POST', '/books', {
+    title: 'Secret Wars (2015) #2', media_type: 'comic', comic_format: 'issue', series_name: 'Secret Wars', series_year: 2015, issue_number: '2', status: 'want',
+  })).json;
+  library = [read('Secret Wars (2015)', 'Guerras Secretas #2')];
+  assert.equal((await sync()).added, 1);
+
+  assert.equal((await call('GET', `/books/${wanted.id}`)).json.book.status, 'read');
+  assert.equal((await call('GET', '/diary')).json.entries.length, 1);
+  assert.equal((await call('GET', '/comics/stats?year=all')).json.total_issues, 1);
+});
+
+test('encadernado ligado ao item do guia não é dado como lido por causa de uma edição', async () => {
+  const guide = await installSaga();
+  const tpb = (await call('POST', '/books', { title: 'Secret Wars', media_type: 'comic', comic_format: 'tpb', status: 'want' })).json;
+  await call('PATCH', `/comics/guides/${guide.id}/items/${itemId('Secret Wars', 2015, '1')}`, { book_id: tpb.id });
+  library = [read('Secret Wars (2015)', 'Guerras Secretas #1')];
+  await sync();
+  assert.equal(readItems().length, 1);
+  assert.equal((await call('GET', `/books/${tpb.id}`)).json.book.status, 'want');
+});
+
+test('guia adicionado depois recebe as leituras antigas, na data que o Orelha já tinha', async () => {
+  library = [read('Secret Wars (2015)', 'Guerras Secretas #1')];
+  await sync();
+  library[0].readProgress.readDate = `${YEAR}-04-01T15:00:00Z`;
+  await installSaga();
+  assert.equal((await sync()).added, 1);
+  assert.deepEqual(readItems(), [['Secret Wars 2015 #1', `${YEAR}-02-10`]]);
+  assert.equal((await call('GET', '/diary')).json.entries.length, 1);
+});
+
+test('leitura marcada à mão no guia mantém a data', async () => {
+  const guide = await installSaga();
+  await call('PATCH', `/comics/guides/${guide.id}/items/${itemId('Secret Wars', 2015, '1')}`, { read_at: `${YEAR}-01-05` });
+  library = [read('Secret Wars (2015)', 'Guerras Secretas #1')];
+  assert.equal((await sync()).added, 0);
+  assert.deepEqual(readItems(), [['Secret Wars 2015 #1', `${YEAR}-01-05`]]);
+});
+
+test('sem número, ou com nome que serve a duas séries, fica pendente em vez de marcar a errada', async () => {
+  await installSaga();
+  await call('POST', '/comics/guides/preset/doctor-doom-essentials');
+  library = [
+    read('Quarteto Fantástico', 'Quarteto Fantástico #570'),
+    read('Infinity (2013)', 'Infinity Prólogo', { position: 2 }),
+    read('Secret Wars (1984)', 'Secret Wars #1'),
+  ];
+  const result = await sync();
+  assert.deepEqual(result.pending.map((p) => p.reason), ['year', 'number']);
+  assert.deepEqual(readItems(), [], 'a série de 1984 não marca a de 2015');
+  assert.equal(db.prepare('SELECT series_year FROM books').get().series_year, 1984);
+
+  // Corrigir o título da série no Komga resolve na rodada seguinte.
+  library[0].seriesTitle = 'Fantastic Four (1998)';
+  assert.equal((await sync()).added, 1);
+  assert.deepEqual(readItems().map(([ref]) => ref), ['Fantastic Four 1998 #570']);
+});
+
+test('número travado no Komga vale mais que o nome do arquivo; EPUB fica de fora', async () => {
+  await installSaga();
+  library = [
+    read('Infinity (2013)', 'Infinito #1', { number: '4', metadata: { numberLock: true } }),
+    read('Romance', 'Romance #1', { media: { mediaProfile: 'EPUB', pagesCount: 300 } }),
+  ];
+  await sync();
+  assert.deepEqual(readItems().map(([ref]) => ref), ['Infinity 2013 #4']);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM books').get().n, 0);
+});
+
+test('avulsa convertida em encadernado não quebra a sincronização num banco sem histórico', async () => {
+  library = [read('Saga (2012)', 'Saga #5')];
+  await sync();
+  await call('PATCH', `/books/${db.prepare('SELECT id FROM books').get().id}`, { comic_format: 'tpb' });
+  db.exec('DELETE FROM komga_reads');
+  assert.equal((await sync()).added, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM logs').get().n, 1);
+});
+
+test('percorre todas as páginas da resposta', async () => {
+  library = Array.from({ length: 501 }, (_, i) => read('Tex', `Tex #${i + 1}`));
+  assert.equal((await sync()).added, 501);
+});
+
+test('chave não sai na API nem no backup, e trocar o endereço a descarta', async () => {
+  const profile = await call('GET', '/profile');
+  assert.equal(profile.json.komga.configured, true);
+  assert.equal(profile.json.komga.url, URL_KOMGA);
+  library = [read('Saga (2012)', 'Saga #5')];
+  await sync();
+  for (const path of ['/profile', '/home', '/export.json']) {
+    const { text } = await call('GET', path);
+    assert.ok(!text.includes(KEY), path);
+  }
+  assert.equal((await call('GET', '/export.json')).json.settings?.komga_url, undefined);
+  assert.ok(requests.every((r) => r.redirect === 'error' && r.url.startsWith(URL_KOMGA)));
+
+  await call('PUT', '/settings', { komga_url: 'https://outro.example.com' });
+  assert.equal((await call('GET', '/profile')).json.komga.configured, false);
+  assert.equal((await call('POST', '/comics/komga/sync')).status, 409);
+
+  for (const bad of ['ftp://x', 'nada', 'http://u:p@host']) {
+    assert.equal((await call('PUT', '/settings', { komga_url: bad })).status, 400, bad);
+  }
+  assert.equal((await call('PUT', '/settings', { komga_api_key: 'com espaço' })).status, 400);
+});
+
+test('falhas do Komga viram mensagem no status sem alterar nada', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  await installSaga();
+  const cases = [
+    [() => json({}, 401), /recusou a chave/],
+    [() => json({}, 500), /erro 500/],
+    [() => new Response('<html>'), /Resposta inesperada/],
+    [() => Promise.reject(new Error(`segredo ${KEY}`)), /Não consegui falar/],
+  ];
+  for (const [fn, message] of cases) {
+    respond = fn;
+    const res = await call('POST', '/comics/komga/sync');
+    assert.equal(res.status, 502);
+    assert.match(res.json.error, message);
+    const { last_sync: last } = (await call('GET', '/profile')).json.komga;
+    assert.equal(last.ok, false);
+    assert.match(last.error, message);
+  }
+  assert.deepEqual(readItems(), []);
+});
+
+test('rodada automática sincroniza sozinha e fica parada com o modo quadrinhos desligado', async () => {
+  await installSaga();
+  library = [read('Secret Wars (2015)', 'Guerras Secretas #1')];
+  await call('PUT', '/settings', { comic_mode: false });
+  let stop = startKomgaSync({ fetchImpl: komga, everyMs: 5 });
+  await new Promise((r) => setTimeout(r, 40));
+  stop();
+  assert.equal(requests.length, 0);
+
+  await call('PUT', '/settings', { comic_mode: true });
+  stop = startKomgaSync({ fetchImpl: komga, everyMs: 60_000 });
+  for (let i = 0; i < 100 && !readItems().length; i++) await new Promise((r) => setTimeout(r, 10));
+  stop();
+  assert.equal(readItems().length, 1);
+});

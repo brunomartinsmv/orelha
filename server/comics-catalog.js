@@ -147,6 +147,10 @@ const PT_COMIC_ALIASES = new Map([
   ['triunfo e tormento', 'Doctor Strange & Doctor Doom: Triumph and Torment'],
 ]);
 
+const PT_ALIASES_BY_KEY = new Map([...PT_COMIC_ALIASES].map(([pt, en]) => [foldText(pt), en]));
+
+export const exactComicAlias = (name) => PT_ALIASES_BY_KEY.get(foldText(name)) ?? null;
+
 export function resolveComicSearchNames(rawName) {
   const clean = String(rawName || '').trim();
   if (!clean) return [];

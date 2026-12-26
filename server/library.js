@@ -128,6 +128,8 @@ export {
   comicStats,
 } from './library/comics.js';
 
+export { syncKomga } from './library/komga.js';
+
 // ---- Página do livro e recomendações relacionadas ----
 
 export async function bookPage(id) {
