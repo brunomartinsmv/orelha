@@ -155,6 +155,7 @@ export function IssueDetailSheet({ issue, guideId = null, onClose }) {
           ${publisher && html`<span class="comic-pill strong">${publisher}</span>`}
           ${data?.release_date && html`<span class="comic-pill">${data.release_date}</span>`}
           ${data?.pages && html`<span class="comic-pill">${data.pages} pág.</span>`}
+          ${data?.book?.owned_formats?.length > 0 && html`<span class="comic-pill">${ownedSummary(data.book.owned_formats)}</span>`}
           ${issue?.optional && html`<span class="comic-pill opt">Opcional</span>`}
         </div>
         ${(issue?.arc || data?.arc || issue?.guide_title || data?.guide_title) && html`<p class="muted" style="font-size:13px;margin-top:8px">

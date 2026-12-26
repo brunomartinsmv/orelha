@@ -117,7 +117,23 @@ test('marca nos guias a edição do nome do arquivo, não a posição que o Komg
     ['S.H.I.E.L.D.: Infinity 2011 #1', day],
     ['Avengers 2012 #34.1', day],
   ]));
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM books').get().n, 0, 'edição de guia não duplica na estante');
+  const shelf = (await call('GET', '/comics/shelf?status=read')).json;
+  assert.equal(shelf.length, 7, 'edições de guia vão para a estante de HQs com capa, páginas e posse');
+  for (const comic of shelf) {
+    assert.equal(comic.pages, 24);
+    assert.deepEqual(comic.owned_formats, ['pdf']);
+    assert.match(comic.cover, /^\/covers\/file\/ci-[0-9a-f]{16}\.jpg$/);
+  }
+  const diary = (await call('GET', '/diary')).json;
+  assert.equal(diary.entries.length, 7, 'cada edição aparece uma vez no Diário');
+  for (const entry of diary.entries) {
+    assert.equal(entry.guide_id, undefined);
+    assert.deepEqual(entry.guides.map((g) => g.title), ['Saga Guerras Secretas (Jonathan Hickman)']);
+  }
+  assert.equal((await call('GET', '/profile')).json.counts.pages, 7 * 24);
+  assert.equal((await call('GET', '/profile')).json.counts.books, 0);
+  assert.equal((await call('GET', '/comics/stats?year=all')).json.total_issues, 7);
+  assert.equal((await call('GET', '/comics/stats?year=all')).json.pages, 7 * 24);
 });
 
 test('repetir a sincronização não duplica nem refaz o que o leitor desmarcou', async () => {
@@ -132,7 +148,7 @@ test('repetir a sincronização não duplica nem refaz o que o leitor desmarcou'
   assert.equal((await sync()).added, 0);
   assert.deepEqual(readItems(), []);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM logs').get().n, 0);
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM books').get().n, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM books').get().n, 2);
 });
 
 test('edição fora dos guias vira HQ avulsa com capa e não mexe em livros nem na meta', async () => {
@@ -149,12 +165,14 @@ test('edição fora dos guias vira HQ avulsa com capa e não mexe em livros nem 
   assert.equal(shelf[0].comic_format, 'issue');
   assert.deepEqual(shelf[0].authors, ['Brian K. Vaughan', 'Fiona Staples']);
   assert.equal(shelf[0].pages, 30);
+  assert.deepEqual(shelf[0].owned_formats, ['cbz']);
   assert.match(shelf[0].cover, /^\/covers\/file\/ci-[0-9a-f]{16}\.jpg$/);
   assert.ok(existsSync(join(dir, 'covers', shelf[0].cover.split('/').at(-1))));
 
   assert.equal((await call('GET', '/shelf')).json.length, 0);
   const profile = (await call('GET', '/profile')).json;
   assert.equal(profile.counts.books, 0);
+  assert.equal(profile.counts.pages, 30);
   assert.equal(profile.goal.done, 0);
   const { entries } = (await call('GET', '/diary')).json;
   assert.deepEqual(entries.map((e) => [e.finished_on, e.format]), [[`${YEAR}-02-10`, 'ebook']]);
@@ -193,12 +211,74 @@ test('guia adicionado depois recebe as leituras antigas, na data que o Orelha j�
   assert.equal((await call('GET', '/diary')).json.entries.length, 1);
 });
 
-test('leitura marcada à mão no guia mantém a data', async () => {
+test('leitura marcada à mão no guia mantém a data ao completar estante, páginas e posse', async () => {
   const guide = await installSaga();
   await call('PATCH', `/comics/guides/${guide.id}/items/${itemId('Secret Wars', 2015, '1')}`, { read_at: `${YEAR}-01-05` });
-  library = [read('Secret Wars (2015)', 'Guerras Secretas #1')];
+  library = [read('Secret Wars (2015)', 'Guerras Secretas #1', { media: { mediaProfile: 'PDF', pagesCount: 44 } })];
+  assert.equal((await sync()).added, 1);
   assert.equal((await sync()).added, 0);
   assert.deepEqual(readItems(), [['Secret Wars 2015 #1', `${YEAR}-01-05`]]);
+  const diary = (await call('GET', '/diary')).json;
+  assert.equal(diary.entries.length, 1);
+  assert.equal(diary.entries[0].finished_on, `${YEAR}-01-05`);
+  assert.equal(diary.entries[0].book.pages, 44);
+  assert.deepEqual(diary.entries[0].book.owned_formats, ['pdf']);
+});
+
+test('sincronização completa edições de guia já marcadas antes e preenche páginas/posse sem sobrescrever capa nem desfazer edições manuais', async () => {
+  const guide = await installSaga();
+  const id0 = itemId('Free Comic Book Day 2015: Secret Wars', 2015, '0');
+  const id2 = itemId('Secret Wars', 2015, '2');
+
+  // Cenário legado: #0 marcada só no guia (sem book_id) e #2 já na estante sem páginas nem posse.
+  db.prepare('UPDATE reading_guide_items SET read_at = ? WHERE id = ?').run(`${YEAR}-12-26`, id0);
+  db.prepare('INSERT INTO komga_reads (komga_book_id, target) VALUES (?, ?)').run('K_OLD_0', `item:${id0}`);
+
+  const existing2 = (await call('POST', '/books', {
+    title: 'Secret Wars (2015) #2: Doom Messiah',
+    media_type: 'comic',
+    comic_format: 'issue',
+    publisher: 'Marvel',
+    series_name: 'Secret Wars',
+    series_year: 2015,
+    issue_number: '2',
+    status: 'want',
+  })).json;
+  db.prepare('UPDATE books SET cover_file = ? WHERE id = ?').run('capa-existente.jpg', existing2.id);
+  await call('PATCH', `/comics/guides/${guide.id}/items/${id2}`, { book_id: existing2.id, read_at: `${YEAR}-12-26` });
+  db.prepare('INSERT INTO komga_reads (komga_book_id, target) VALUES (?, ?), (?, ?)').run('K_OLD_2', `item:${id2}`, 'K_OLD_2', `book:${existing2.id}`);
+
+  library = [
+    read('Secret Wars (2015)', 'Guerras Secretas #0', { id: 'K_OLD_0', media: { mediaProfile: 'PDF', pagesCount: 16 }, day: `${YEAR}-12-27` }),
+    read('Secret Wars (2015)', 'Guerras Secretas #2', { id: 'K_OLD_2', media: { mediaProfile: 'DIVINA', pagesCount: 38 }, day: `${YEAR}-12-27` }),
+  ];
+
+  assert.equal((await sync()).added, 2);
+  const shelf = (await call('GET', '/comics/shelf?status=read')).json;
+  assert.equal(shelf.length, 2);
+
+  const book0 = shelf.find((b) => b.issue_number === '0');
+  assert.equal(book0.pages, 16);
+  assert.deepEqual(book0.owned_formats, ['pdf']);
+  assert.match(book0.cover, /^\/covers\/file\/ci-[0-9a-f]{16}\.jpg$/);
+
+  const book2 = (await call('GET', `/books/${existing2.id}`)).json.book;
+  assert.equal(book2.pages, 38);
+  assert.deepEqual(book2.owned_formats, ['cbz']);
+  assert.equal(book2.cover, '/covers/file/capa-existente.jpg', 'capa já salva não é trocada');
+
+  const diary = (await call('GET', '/diary')).json;
+  assert.equal(diary.entries.length, 2);
+  assert.ok(diary.entries.every((e) => e.finished_on === `${YEAR}-12-26`));
+  assert.ok(diary.entries.every((e) => e.guides?.[0]?.title === guide.title));
+  assert.equal((await call('GET', '/profile')).json.counts.pages, 54);
+
+  // Desmarcar PDF ou alterar páginas depois não é desfeito na próxima rodada.
+  assert.equal((await call('PUT', `/books/${book0.id}/shelf`, { owned_formats: [] })).status, 200);
+  assert.equal((await call('PATCH', `/books/${book2.id}`, { pages: 40 })).status, 200);
+  assert.equal((await sync()).added, 0);
+  assert.deepEqual((await call('GET', `/books/${book0.id}`)).json.book.owned_formats, []);
+  assert.equal((await call('GET', `/books/${book2.id}`)).json.book.pages, 40);
 });
 
 test('sem número, ou com nome que serve a duas séries, fica pendente em vez de marcar a errada', async () => {
@@ -228,7 +308,10 @@ test('anual na pasta da série mensal não marca a edição mensal de mesmo núm
   ];
   assert.equal((await sync()).added, 2);
   assert.deepEqual(readItems().map(([ref]) => ref), ['New Avengers Annual 2014 #1']);
-  assert.equal(db.prepare('SELECT title FROM books').get().title, 'Vingadores Anual #1');
+  assert.deepEqual(
+    db.prepare('SELECT title FROM books ORDER BY title').all().map((r) => r.title),
+    ['New Avengers Annual (2014) #1', 'Vingadores Anual #1'],
+  );
 
   db.exec('DELETE FROM komga_reads');
   library = [read('New Avengers Annual (2014)', 'New Avengers Annual #1')];
@@ -244,7 +327,7 @@ test('nomes das pastas do Quarteto em português casam com as três séries', as
   ];
   assert.equal((await sync()).added, 3);
   assert.deepEqual(readItems().map(([ref]) => ref).sort(), ['Dark Reign: Fantastic Four 2009 #5', 'FF 2011 #1', 'Fantastic Four 1998 #600']);
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM books').get().n, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM books').get().n, 3);
 });
 
 test('número travado no Komga vale mais que o nome do arquivo; EPUB fica de fora', async () => {
@@ -255,7 +338,7 @@ test('número travado no Komga vale mais que o nome do arquivo; EPUB fica de for
   ];
   await sync();
   assert.deepEqual(readItems().map(([ref]) => ref), ['Infinity 2013 #4']);
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM books').get().n, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM books').get().n, 1);
 });
 
 test('avulsa convertida em encadernado não quebra a sincronização num banco sem histórico', async () => {
@@ -350,14 +433,15 @@ test('sincroniza ao conectar e depois só quando o Komga avisa, juntando avisos 
   library.push(read('Secret Wars (2015)', 'Guerras Secretas #2'));
   streams[0].send(':heartbeat\n\nevent:TaskQueueStatus\ndata:{"count":0}\n\n');
   await wait(80);
-  assert.equal(requests.length, 1, 'sinal de vida não dispara conferência');
+  const listCalls = () => requests.filter((r) => r.url.includes('/api/v1/books/list')).length;
+  assert.equal(listCalls(), 1, 'sinal de vida não dispara conferência');
 
   streams[0].send('event:ReadProg');
   streams[0].send('ressChanged\ndata:{"bookId":"K1"}\n\n');
   for (let i = 0; i < 4; i++) streams[0].send('event:ReadProgressChanged\ndata:{}\n\n');
   await until(() => readItems().length === 2);
   await wait(80);
-  assert.equal(requests.length, 2);
+  assert.equal(listCalls(), 2);
 });
 
 test('reconecta e recupera o que terminou enquanto a conexão estava caída ou muda', async (t) => {

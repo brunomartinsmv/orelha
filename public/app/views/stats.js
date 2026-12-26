@@ -294,7 +294,7 @@ export function StatsView({ search }) {
 
   const chips = [...new Set([new Date().getFullYear(), ...data.years])].sort((a, b) => b - a);
   const hasPages = data.pages > 0;
-  const activeMetric = hasPages ? metric : 'books';
+  const activeMetric = hasPages ? (data.books === 0 ? 'pages' : metric) : 'books';
   const timeline = allTime
     ? data.by_year.map((y) => ({
       label: data.by_year.length <= 6 ? String(y.year) : String(y.year).slice(2),
@@ -313,7 +313,7 @@ export function StatsView({ search }) {
   const timelineTitle = activeMetric === 'pages'
     ? (allTime ? 'Páginas por ano' : 'Páginas por mês')
     : (allTime ? 'Livros por ano' : 'Livros por mês');
-  const timelineToggle = hasPages && html`<div class="seg seg-compact" role="group" aria-label="Métrica da linha do tempo">
+  const timelineToggle = hasPages && data.books > 0 && html`<div class="seg seg-compact" role="group" aria-label="Métrica da linha do tempo">
     <button type="button" class=${activeMetric === 'books' ? 'on' : ''} aria-pressed=${activeMetric === 'books'} onClick=${() => setMetric('books')}>Livros</button>
     <button type="button" class=${activeMetric === 'pages' ? 'on' : ''} aria-pressed=${activeMetric === 'pages'} onClick=${() => setMetric('pages')}>Páginas</button>
   </div>`;
@@ -335,7 +335,7 @@ export function StatsView({ search }) {
       <button type="button" class=${`chip ${allTime ? 'on' : ''}`} aria-pressed=${allTime} onClick=${() => selectYear('all')}>Sempre</button>
     </div>
 
-    ${data.books === 0
+    ${data.books === 0 && data.pages === 0
       ? html`<div class="empty" style="margin-top:22px">
           <h3>Nenhum livro terminado ${allTime ? 'ainda' : `em ${data.year}`}</h3>
           <p>Os números aparecem assim que o diário tiver registros com data.</p>

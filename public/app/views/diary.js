@@ -150,6 +150,9 @@ export function DiarySection({ onOpen, focus }) {
             const isGuide = !!entry.guide_id;
             const isComic = isGuide || entry.book?.media_type === 'comic';
             const href = isGuide ? `/quadrinhos/guia/${entry.guide_id}` : `/livro/${encodeURIComponent(entry.book.id)}`;
+            const guideLabel = isGuide
+              ? `${entry.guide_title}${entry.issues_count > 1 ? ` · ${plural(entry.issues_count, 'edição', 'edições')}` : ''}`
+              : (entry.guides?.length ? entry.guides.map((g) => g.title).join(' · ') : null);
             return html`<a key=${entry.id} class=${`diary-row ${entry.pending ? 'pending' : ''}`} href=${href} onClick=${isGuide ? undefined : open(entry.book)}>
               <div class="diary-day">${d}<small>${weekday}</small></div>
               <${Cover} book=${entry.book} />
@@ -157,8 +160,8 @@ export function DiarySection({ onOpen, focus }) {
                 <div class="diary-title">${entry.book.title}</div>
                 ${isComic && html`<div class="diary-comic-meta">
                   <span class="diary-hq-tag">HQ</span>
-                  ${isGuide
-                    ? html`<span>${entry.guide_title}${entry.issues_count > 1 ? ` · ${plural(entry.issues_count, 'edição', 'edições')}` : ''}</span>`
+                  ${guideLabel
+                    ? html`<span>${guideLabel}</span>`
                     : (entry.book.publisher && html`<span>${entry.book.publisher}</span>`)}
                 </div>`}
                 <${Stars} value=${entry.rating} size=${13} />
