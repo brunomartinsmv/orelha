@@ -99,9 +99,17 @@ function applyQuoteOpToHome(data, op) {
   return { ...data, quote: applyUpdateQuoteRow(data.quote, op) };
 }
 
+const VOLUME_COMIC_FORMATS = new Set(['tpb', 'hardcover', 'omnibus', 'graphic_novel', 'manga']);
+
 function isComicOp(op, serverResult = null) {
   const media = serverResult?.media_type ?? serverResult?.book?.media_type ?? op?.book_snapshot?.media_type;
   return media === 'comic';
+}
+
+function isVolumeComicOp(op, serverResult = null) {
+  if (!isComicOp(op, serverResult)) return false;
+  const fmt = serverResult?.comic_format ?? serverResult?.book?.comic_format ?? op?.book_snapshot?.comic_format;
+  return VOLUME_COMIC_FORMATS.has(fmt);
 }
 
 export function bookSnapshot(book) {
@@ -701,11 +709,14 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
   const goalYear = data.goal?.year != null ? String(data.goal.year) : null;
   const statusByBook = new Map();
   const readByBook = new Map();
+  const loggedByBook = new Set();
+  const comicsOn = data.comic_mode !== false;
   let favorites = data.favorites;
 
   for (const op of ops) {
     const confirmed = confirmedMap?.get(op.op_id);
     const comic = isComicOp(op, confirmed);
+    const volComic = comicsOn && isVolumeComicOp(op, confirmed);
 
     if (op.kind === 'quote') {
       if (!comic) quotesDelta += 1;
@@ -727,12 +738,19 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
       const alreadyRead = readByBook.has(op.book_id)
         ? readByBook.get(op.book_id)
         : (prevStatus === 'read' || !!op.meta?.had_log);
+      loggedByBook.add(op.book_id);
       if (comic) {
         comicsWantDelta += d.want;
         comicsReadingDelta += d.reading;
         if (!alreadyRead) {
           comicsReadDelta += 1;
+          if (volComic) booksDelta += 1;
           readByBook.set(op.book_id, true);
+        }
+        if (volComic) {
+          pagesDelta += op.book_snapshot?.pages || 0;
+          const finished = confirmed?.finished_on ?? op.payload?.finished_on ?? null;
+          if (goalYear && yearOf(finished) === goalYear) goalDoneDelta += 1;
         }
       } else {
         wantDelta += d.want;
@@ -752,7 +770,7 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
     }
 
     if (op.kind === 'update_log') {
-      if (!comic && goalYear) {
+      if ((!comic || volComic) && goalYear) {
         const wasIn = yearOf(op.meta?.prev_finished_on) === goalYear;
         const isIn = yearOf(confirmed?.finished_on ?? op.payload?.finished_on ?? null) === goalYear;
         if (!wasIn && isIn) goalDoneDelta += 1;
@@ -770,12 +788,17 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
         : (favBook?.status ?? op.book_snapshot?.status ?? null);
       const remaining = confirmed && confirmed.has_log != null ? (confirmed.has_log ? 1 : 0) : op.meta?.remaining_logs;
       if (remaining === 0) {
-        if (comic) comicsReadDelta -= 1;
-        else booksDelta -= 1;
+        if (comic) {
+          comicsReadDelta -= 1;
+          if (volComic) booksDelta -= 1;
+        } else {
+          booksDelta -= 1;
+        }
         readByBook.set(op.book_id, false);
+        loggedByBook.delete(op.book_id);
         statusByBook.set(op.book_id, confirmed?.book ? (confirmed.book.status ?? null) : (prevStatus === 'read' ? null : prevStatus));
       }
-      if (!comic) {
+      if (!comic || volComic) {
         pagesDelta -= op.book_snapshot?.pages || 0;
         if (goalYear && yearOf(op.meta?.finished_on) === goalYear) goalDoneDelta -= 1;
       }
@@ -804,8 +827,17 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
     if (comic) {
       comicsWantDelta += d.want;
       comicsReadingDelta += d.reading;
-      if (prevStatus !== 'read' && nextStatus === 'read') comicsReadDelta += 1;
-      else if (prevStatus === 'read' && nextStatus !== 'read') comicsReadDelta -= 1;
+      const hasLog = loggedByBook.has(op.book_id) || !!op.meta?.had_log || !!op.book_snapshot?.last_finished;
+      const alreadyRead = readByBook.has(op.book_id) ? readByBook.get(op.book_id) : (prevStatus === 'read' || hasLog);
+      if (!alreadyRead && nextStatus === 'read') {
+        comicsReadDelta += 1;
+        if (volComic) booksDelta += 1;
+        readByBook.set(op.book_id, true);
+      } else if (prevStatus === 'read' && nextStatus !== 'read' && !hasLog) {
+        comicsReadDelta -= 1;
+        if (volComic) booksDelta -= 1;
+        readByBook.set(op.book_id, false);
+      }
     } else {
       wantDelta += d.want;
       readingDelta += d.reading;
@@ -863,6 +895,7 @@ export function applyPendingToPath(path, data, items) {
   let next = data;
   for (const op of items) {
     const comic = isComicOp(op);
+    const volComic = isVolumeComicOp(op);
     if (parsed.route === 'home') {
       if (comic) {
         if (op.kind === 'progress' || op.kind === 'shelf' || op.kind === 'log') {
@@ -870,6 +903,19 @@ export function applyPendingToPath(path, data, items) {
             const base = cur || op.book_snapshot;
             return base ? applyBookOp(base, op) : null;
           });
+        }
+        if (volComic && next.comics && next.goal) {
+          const goalYear = String(next.goal.year);
+          if (op.kind === 'log' && yearOf(op.payload?.finished_on) === goalYear) {
+            next = { ...next, goal: adjustGoal(next.goal, 1) };
+          } else if (op.kind === 'update_log') {
+            const wasIn = yearOf(op.meta?.prev_finished_on) === goalYear;
+            const isIn = yearOf(op.payload?.finished_on) === goalYear;
+            if (!wasIn && isIn) next = { ...next, goal: adjustGoal(next.goal, 1) };
+            else if (wasIn && !isIn) next = { ...next, goal: adjustGoal(next.goal, -1) };
+          } else if (op.kind === 'delete_log' && yearOf(op.meta?.finished_on) === goalYear) {
+            next = { ...next, goal: adjustGoal(next.goal, -1) };
+          }
         }
         continue;
       }
@@ -980,19 +1026,33 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
   if (!parsed) return data;
   const { progress_entry: progressEntry, ...result } = serverResult;
   const comic = isComicOp(op, serverResult);
+  const volComic = isVolumeComicOp(op, serverResult);
 
   if (parsed.route === 'home') {
     if (comic) {
+      let next = data;
       if (op.kind === 'progress' || op.kind === 'shelf') {
-        return applyComicToHome(data, op.book_id, (cur) => mergeConfirmedBook(cur || op.book_snapshot, result, op.kind));
-      }
-      if (op.kind === 'log') {
-        return applyComicToHome(data, op.book_id, (cur) => {
+        next = applyComicToHome(next, op.book_id, (cur) => mergeConfirmedBook(cur || op.book_snapshot, result, op.kind));
+      } else if (op.kind === 'log') {
+        next = applyComicToHome(next, op.book_id, (cur) => {
           const base = cur || op.book_snapshot;
           return base ? applyBookOp(base, op) : null;
         });
       }
-      return data;
+      if (volComic && next.comics && next.goal) {
+        const goalYear = String(next.goal.year);
+        if (op.kind === 'log' && yearOf(serverResult.finished_on) === goalYear) {
+          next = { ...next, goal: adjustGoal(next.goal, 1) };
+        } else if (op.kind === 'update_log') {
+          const wasIn = yearOf(op.meta?.prev_finished_on) === goalYear;
+          const isIn = yearOf(serverResult.finished_on) === goalYear;
+          if (!wasIn && isIn) next = { ...next, goal: adjustGoal(next.goal, 1) };
+          else if (wasIn && !isIn) next = { ...next, goal: adjustGoal(next.goal, -1) };
+        } else if (op.kind === 'delete_log' && yearOf(op.meta?.finished_on) === goalYear) {
+          next = { ...next, goal: adjustGoal(next.goal, -1) };
+        }
+      }
+      return next;
     }
     if (op.kind === 'progress' || op.kind === 'shelf') {
       return applyBookToHome(data, op.book_id, (cur) => mergeConfirmedBook(cur || op.book_snapshot, result, op.kind));
@@ -1114,11 +1174,16 @@ export function affectedPathsForOp(op) {
       `/books/${encodeURIComponent(op.book_id)}`,
     ];
     if (op.kind === 'quote') paths.push('/quotes');
+    if (op.kind === 'progress' && op.payload?.on_day && op.payload?.duration_seconds && isVolumeComicOp(op)) {
+      paths.push('/stats?year=all', `/stats?year=${op.payload.on_day.slice(0, 4)}`);
+    }
     if (op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {
       paths.push('/diary');
+      if (isVolumeComicOp(op)) paths.push('/stats');
       const dates = [op.payload?.finished_on, op.meta?.prev_finished_on, op.meta?.finished_on].filter(Boolean);
       for (const day of new Set(dates)) {
         paths.push(`/diary?year=${day.slice(0, 4)}`, `/diary/calendar?month=${day.slice(0, 7)}`, `/comics/stats?year=${day.slice(0, 4)}`);
+        if (isVolumeComicOp(op)) paths.push(`/stats?year=${day.slice(0, 4)}`);
       }
     }
     return paths;

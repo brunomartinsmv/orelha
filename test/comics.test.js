@@ -98,8 +98,9 @@ test('modo quadrinhos vem desligado, ativa em Ajustes e valida opção', async (
   assert.equal(off.comic_mode, false);
 });
 
-test('quadrinhos ficam isolados da meta, estante, diário e estatísticas de livros', async () => {
+test('encadernados somam em livros lidos, meta e números enquanto edições avulsas ficam só em quadrinhos e diário', async () => {
   await call('PUT', '/settings', { comic_mode: true, goal: 12 });
+  const currentYear = new Date().getFullYear();
 
   const book = (await call('POST', '/books', {
     title: 'Dom Casmurro',
@@ -107,7 +108,7 @@ test('quadrinhos ficam isolados da meta, estante, diário e estatísticas de liv
     pages: 256,
     status: 'want',
   })).json;
-  await call('POST', `/books/${book.id}/logs`, { finished_on: '2026-05-10', rating: 10 });
+  await call('POST', `/books/${book.id}/logs`, { finished_on: `${currentYear}-05-10`, rating: 10 });
 
   const comic = (await call('POST', '/books', {
     title: 'S.H.I.E.L.D.: Architects of Forever',
@@ -128,6 +129,20 @@ test('quadrinhos ficam isolados da meta, estante, diário e estatísticas de liv
     owned_formats: ['cbz', 'subscription'],
   })).json;
 
+  const singleIssue = (await call('POST', '/books', {
+    title: 'Secret Wars (2015) #1',
+    media_type: 'comic',
+    comic_format: 'issue',
+    publisher: 'Marvel',
+    series_name: 'Secret Wars',
+    series_year: 2015,
+    issue_number: '#1',
+    issues_count: 1,
+    pages: 24,
+    year: 2015,
+    status: 'want',
+  })).json;
+
   assert.equal(comic.media_type, 'comic');
   assert.equal(comic.publisher, 'Marvel');
   assert.deepEqual(comic.authors, ['Jonathan Hickman', 'Dustin Weaver']);
@@ -145,37 +160,52 @@ test('quadrinhos ficam isolados da meta, estante, diário e estatísticas de liv
   assert.equal(home.comics.reading.length, 1);
   assert.equal(home.comics.reading[0].id, comic.id);
 
-  // Concluir a HQ não altera a meta anual nem estatísticas de livros.
-  const comicLog = await call('POST', `/books/${comic.id}/logs`, { started_on: '2026-05-01', finished_on: '2026-05-12', rating: 9 });
+  // Concluir o encadernado (tpb) soma em livros lidos, páginas, meta e Números; edição avulsa (issue) fica só em quadrinhos e Diário.
+  const comicLog = await call('POST', `/books/${comic.id}/logs`, { started_on: `${currentYear}-05-01`, finished_on: `${currentYear}-05-12`, rating: 9 });
   assert.equal(comicLog.status, 200);
-  const profile = (await call('GET', '/profile')).json;
-  assert.equal(profile.counts.books, 1);
-  assert.equal(profile.goal.done, 1);
-  assert.equal(profile.comic_counts.comics_read, 1);
+  const issueLog = await call('POST', `/books/${singleIssue.id}/logs`, { finished_on: `${currentYear}-05-13`, rating: 8 });
+  assert.equal(issueLog.status, 200);
 
+  const profile = (await call('GET', '/profile')).json;
+  assert.equal(profile.counts.books, 2);
+  assert.equal(profile.counts.pages, 448);
+  assert.equal(profile.goal.done, 2);
+  assert.equal(profile.comic_counts.comics_read, 2);
+
+  // Estante de livros continua estritamente só livros.
   const bookShelf = (await call('GET', '/shelf?status=all')).json;
   assert.deepEqual(bookShelf.map((b) => b.id), [book.id]);
 
   const comicShelf = (await call('GET', '/comics/shelf?status=all&publisher=Marvel&character=Howard%20Stark')).json;
   assert.deepEqual(comicShelf.map((b) => b.id), [comic.id]);
 
-  const bookStats = (await call('GET', '/stats?year=2026')).json;
-  assert.equal(bookStats.books, 1);
-  assert.equal(bookStats.pages, 256);
+  const bookStats = (await call('GET', `/stats?year=${currentYear}`)).json;
+  assert.equal(bookStats.books, 2);
+  assert.equal(bookStats.pages, 448);
 
-  const comicStats = (await call('GET', '/comics/stats?year=2026')).json;
-  assert.equal(comicStats.comics_finished, 1);
-  assert.equal(comicStats.total_issues, 6);
-  assert.equal(comicStats.pages, 192);
+  const comicStats = (await call('GET', `/comics/stats?year=${currentYear}`)).json;
+  assert.equal(comicStats.comics_finished, 2);
+  assert.equal(comicStats.total_issues, 7);
+  assert.equal(comicStats.pages, 216);
   assert.equal(comicStats.publishers[0].label, 'Marvel');
 
   // Com modo quadrinhos ligado, o Diário (histórico) mostra e conta livros e quadrinhos; ?media=book filtra só livros.
-  const fullDiary = (await call('GET', '/diary?year=2026')).json;
-  assert.equal(fullDiary.entries.length, 2);
-  assert.deepEqual(fullDiary.entries.map((e) => e.book.id), [comic.id, book.id]);
-  const bookOnlyDiary = (await call('GET', '/diary?year=2026&media=book')).json;
+  const fullDiary = (await call('GET', `/diary?year=${currentYear}`)).json;
+  assert.equal(fullDiary.entries.length, 3);
+  assert.deepEqual(fullDiary.entries.map((e) => e.book.id), [singleIssue.id, comic.id, book.id]);
+  const bookOnlyDiary = (await call('GET', `/diary?year=${currentYear}&media=book`)).json;
   assert.equal(bookOnlyDiary.entries.length, 1);
   assert.equal(bookOnlyDiary.entries[0].book.id, book.id);
+
+  // Ao desligar o modo quadrinhos, livros lidos, meta e números voltam a contar apenas livros.
+  await call('PUT', '/settings', { comic_mode: false });
+  const profileOff = (await call('GET', '/profile')).json;
+  assert.equal(profileOff.counts.books, 1);
+  assert.equal(profileOff.counts.pages, 256);
+  assert.equal(profileOff.goal.done, 1);
+  const bookStatsOff = (await call('GET', `/stats?year=${currentYear}`)).json;
+  assert.equal(bookStatsOff.books, 1);
+  assert.equal(bookStatsOff.pages, 256);
 });
 
 test('livro existente pode ser convertido para quadrinho via PATCH', async () => {
@@ -600,7 +630,7 @@ test('marcar arco em lote preserva datas de leitura anteriores (#2)', async () =
   assert.equal(afterIds.items.find((i) => i.id === itemB.id).read_at, '2026-12-25');
 });
 
-test('projeção offline isola quadrinhos da meta, estante, diário e perfil de livros (#3)', () => {
+test('projeção offline soma encadernados em livros lidos/meta e mantém edições avulsas isoladas (#3)', () => {
   const comic = {
     id: 'c1',
     title: 'Secret Wars',
@@ -612,8 +642,22 @@ test('projeção offline isola quadrinhos da meta, estante, diário e perfil de 
     status: 'want',
     owned_formats: ['cbz'],
   };
+  const issue = {
+    id: 'c2',
+    title: 'Secret Wars (2015) #1',
+    authors: ['Jonathan Hickman'],
+    pages: 24,
+    media_type: 'comic',
+    comic_format: 'issue',
+    publisher: 'Marvel',
+    status: 'want',
+    owned_formats: ['subscription'],
+  };
   const snap = sync.bookSnapshot(comic);
+  const issueSnap = sync.bookSnapshot(issue);
   assert.equal(snap.media_type, 'comic');
+  assert.equal(snap.comic_format, 'tpb');
+  assert.equal(issueSnap.comic_format, 'issue');
 
   const shelfOp = {
     op_id: 'op-1',
@@ -632,6 +676,15 @@ test('projeção offline isola quadrinhos da meta, estante, diário e perfil de 
     meta: { had_log: false },
     created_at: '2026-06-15 10:00:00',
   };
+  const issueLogOp = {
+    op_id: 'op-2b',
+    kind: 'log',
+    book_id: 'c2',
+    book_snapshot: issueSnap,
+    payload: { finished_on: '2026-06-16', rating: 9 },
+    meta: { had_log: false },
+    created_at: '2026-06-16 10:00:00',
+  };
   const quoteOp = {
     op_id: 'op-3',
     kind: 'quote',
@@ -641,7 +694,7 @@ test('projeção offline isola quadrinhos da meta, estante, diário e perfil de 
     created_at: '2026-06-15 10:01:00',
   };
 
-  // Home: HQ em leitura entra em comics.reading, não em reading/goal/recent.
+  // Home: HQ em leitura entra em comics.reading, não em reading/recent; concluir TPB soma na meta, edição avulsa não.
   const home0 = {
     has_books: false,
     reading: [],
@@ -655,11 +708,14 @@ test('projeção offline isola quadrinhos da meta, estante, diário e perfil de 
   assert.equal(homeReading.comics.reading.length, 1);
   assert.equal(homeReading.comics.reading[0].id, 'c1');
 
-  const homeLogged = sync.applyPendingToPath('/home', homeReading, [logOp]);
-  assert.equal(homeLogged.reading.length, 0);
-  assert.equal(homeLogged.recent.length, 0);
-  assert.equal(homeLogged.goal.done, 2);
-  assert.equal(homeLogged.comics.reading.length, 0);
+  const homeLoggedTpb = sync.applyPendingToPath('/home', homeReading, [logOp]);
+  assert.equal(homeLoggedTpb.reading.length, 0);
+  assert.equal(homeLoggedTpb.recent.length, 0);
+  assert.equal(homeLoggedTpb.goal.done, 3);
+  assert.equal(homeLoggedTpb.comics.reading.length, 0);
+
+  const homeLoggedIssue = sync.applyPendingToPath('/home', home0, [issueLogOp]);
+  assert.equal(homeLoggedIssue.goal.done, 2);
 
   // Estante de livros ignora HQ; estante de HQs projeta HQ.
   assert.equal(sync.applyPendingToPath('/shelf?status=all', [], [shelfOp]).length, 0);
@@ -669,34 +725,69 @@ test('projeção offline isola quadrinhos da meta, estante, diário e perfil de 
 
   // Diário e calendário projetam quadrinhos lidos no histórico.
   const diary0 = { years: [2026], entries: [] };
-  const diaryProjected = sync.applyPendingToPath('/diary?year=2026', diary0, [logOp]);
-  assert.equal(diaryProjected.entries.length, 1);
-  assert.equal(diaryProjected.entries[0].book.id, 'c1');
+  const diaryProjected = sync.applyPendingToPath('/diary?year=2026', diary0, [logOp, issueLogOp]);
+  assert.equal(diaryProjected.entries.length, 2);
+  assert.deepEqual(diaryProjected.entries.map((e) => e.book.id), ['c2', 'c1']);
   const cal0 = { month: '2026-06', progress_days: [], finishes: [] };
   const calProjected = sync.applyPendingToPath('/diary/calendar?month=2026-06', cal0, [logOp]);
   assert.equal(calProjected.finishes.length, 1);
   assert.equal(calProjected.finishes[0].book.id, 'c1');
 
-  // Perfil mantém counts e goal de livros intocados e atualiza comic_counts.
+  // Perfil: edição avulsa deixa counts e goal intocados; TPB soma books, pages e goal mantendo want/reading/quotes intocados.
   const profile0 = {
+    comic_mode: true,
     counts: { books: 5, want: 3, reading: 1, quotes: 2, pages: 1200 },
-    comic_counts: { comics_read: 0, comics_reading: 0, comics_want: 1, guides: 0, guide_issues_read: 0 },
+    comic_counts: { comics_read: 0, comics_reading: 0, comics_want: 2, guides: 0, guide_issues_read: 0 },
     goal: { year: 2026, target: 12, done: 2 },
     favorites: [null, null, null, null],
   };
-  const profilePending = sync.applyPendingToPath('/profile', profile0, [shelfOp, logOp, quoteOp]);
-  assert.deepEqual(profilePending.counts, profile0.counts);
-  assert.equal(profilePending.goal.done, 2);
-  assert.equal(profilePending.comic_counts.comics_read, 1);
+  const profileIssueOnly = sync.applyPendingToPath('/profile', profile0, [issueLogOp]);
+  assert.deepEqual(profileIssueOnly.counts, profile0.counts);
+  assert.equal(profileIssueOnly.goal.done, 2);
+  assert.equal(profileIssueOnly.comic_counts.comics_read, 1);
+  assert.equal(profileIssueOnly.comic_counts.comics_want, 1);
+
+  const profilePending = sync.applyPendingToPath('/profile', profile0, [shelfOp, logOp, issueLogOp, quoteOp]);
+  assert.equal(profilePending.counts.books, 6);
+  assert.equal(profilePending.counts.pages, 1512);
+  assert.equal(profilePending.counts.want, 3);
+  assert.equal(profilePending.counts.reading, 1);
+  assert.equal(profilePending.counts.quotes, 2);
+  assert.equal(profilePending.goal.done, 3);
+  assert.equal(profilePending.comic_counts.comics_read, 2);
   assert.equal(profilePending.comic_counts.comics_want, 0);
   assert.equal(profilePending.comic_counts.comics_reading, 0);
 
-  // Confirmação online também respeita o isolamento.
+  // Com comic_mode desligado, nem TPB altera books/pages/goal na projeção.
+  const profileOff = sync.applyPendingToPath('/profile', { ...profile0, comic_mode: false }, [logOp]);
+  assert.deepEqual(profileOff.counts, profile0.counts);
+  assert.equal(profileOff.goal.done, 2);
+
+  // Releitura (status read -> reading em TPB já com log) não desconta books nem comics_read.
+  const rereadOp = {
+    op_id: 'op-4',
+    kind: 'shelf',
+    book_id: 'c1',
+    book_snapshot: { ...snap, status: 'read', last_finished: '2026-06-15' },
+    payload: { status: 'reading', on_day: '2026-07-01' },
+    expected: { status: 'read' },
+  };
+  const profileReread = sync.applyPendingToPath('/profile', profilePending, [rereadOp]);
+  assert.equal(profileReread.counts.books, 6);
+  assert.equal(profileReread.comic_counts.comics_read, 2);
+  assert.equal(profileReread.comic_counts.comics_reading, 1);
+
+  // Confirmação online também respeita as regras.
   const homeConfirmed = sync.patchDataWithConfirmed('/home', home0, shelfOp, { ...comic, status: 'reading' });
   assert.equal(homeConfirmed.reading.length, 0);
   assert.equal(homeConfirmed.comics.reading.length, 1);
+  const homeLogConfirmed = sync.patchDataWithConfirmed('/home', homeConfirmed, logOp, { id: 9, finished_on: '2026-06-15', book: { ...comic, status: 'read' } });
+  assert.equal(homeLogConfirmed.goal.done, 3);
 
   assert.ok(sync.affectedPathsForOp(shelfOp).includes('/comics/shelf?status=all'));
+  assert.ok(sync.affectedPathsForOp(logOp).includes('/stats'));
+  assert.ok(sync.affectedPathsForOp(logOp).includes('/stats?year=2026'));
+  assert.ok(!sync.affectedPathsForOp(issueLogOp).includes('/stats'));
 });
 
 test('restauração JSON não mescla HQ em livro homônimo e preserva colunas de HQ sobre cache (#4)', async () => {
@@ -1304,4 +1395,82 @@ test('extractCollects limpa entidades numéricas como &#xa0; sem engolir o resta
     extractCollects(raw),
     'Secret Wars #1-9, Free Comic Book Day 2015 Secret Wars #0 (Secret Wars story)',
   );
+});
+
+test('guias concluídos somam em livros lidos, meta anual e números da leitura apenas ao finalizar os essenciais', async () => {
+  await call('PUT', '/settings', { comic_mode: true, goal: 10 });
+  const currentYear = new Date().getFullYear();
+
+  // Guia vazio nunca conta como concluído.
+  const emptyGuide = (await call('POST', '/comics/guides', { title: 'Guia vazio', items: [] })).json;
+  assert.equal(emptyGuide.items.length, 0);
+
+  // Guia com 2 itens essenciais e 1 opcional.
+  const guide = (await call('POST', '/comics/guides', {
+    title: 'Mini Guerras Secretas',
+    publisher: 'Marvel',
+    creator: 'Jonathan Hickman',
+    items: [
+      { arc: 'Prólogo', series_name: 'Secret Wars', series_year: 2015, issue_number: '1', optional: false },
+      { arc: 'Final', series_name: 'Secret Wars', series_year: 2015, issue_number: '2', optional: false },
+      { arc: 'Extra', series_name: 'Secret Wars Journal', series_year: 2015, issue_number: '1', optional: true },
+    ],
+  })).json;
+
+  // 1 essencial + 1 opcional lidos -> guia ainda incompleto, não soma em livros lidos.
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[0].id}`, { read_at: `${currentYear}-04-01` });
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[2].id}`, { read_at: `${currentYear}-04-02` });
+  let profile = (await call('GET', '/profile')).json;
+  assert.equal(profile.counts.books, 0);
+  assert.equal(profile.goal.done, 0);
+  let stats = (await call('GET', `/stats?year=${currentYear}`)).json;
+  assert.equal(stats.books, 0);
+
+  // Ao marcar o último essencial em maio -> soma +1 em livros lidos, meta do ano e Números.
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[1].id}`, { read_at: `${currentYear}-05-10` });
+  profile = (await call('GET', '/profile')).json;
+  assert.equal(profile.counts.books, 1);
+  assert.equal(profile.goal.done, 1);
+  assert.ok(profile.recap_years.includes(currentYear));
+  stats = (await call('GET', `/stats?year=${currentYear}`)).json;
+  assert.equal(stats.books, 1);
+  assert.equal(stats.unique_books, 1);
+  assert.equal(stats.months[4].books, 1);
+  assert.ok(stats.years.includes(currentYear));
+
+  // Ler ou remarcar opcional em outro ano não altera o ano de conclusão nem conta dobrado.
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[2].id}`, { read_at: `${currentYear - 1}-12-20` });
+  profile = (await call('GET', '/profile')).json;
+  assert.equal(profile.counts.books, 1);
+  assert.equal(profile.goal.done, 1);
+  stats = (await call('GET', `/stats?year=${currentYear}`)).json;
+  assert.equal(stats.books, 1);
+
+  // Desmarcar um item essencial reverte a contagem.
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[1].id}`, { read_at: null });
+  profile = (await call('GET', '/profile')).json;
+  assert.equal(profile.counts.books, 0);
+  assert.equal(profile.goal.done, 0);
+
+  // Guia composto só por itens opcionais conta quando todos forem lidos.
+  const optGuide = (await call('POST', '/comics/guides', {
+    title: 'Tie-ins extras',
+    items: [
+      { arc: 'Extras', series_name: 'Battleworld', series_year: 2015, issue_number: '1', optional: true },
+      { arc: 'Extras', series_name: 'Battleworld', series_year: 2015, issue_number: '2', optional: true },
+    ],
+  })).json;
+  await call('PATCH', `/comics/guides/${optGuide.id}/items/${optGuide.items[0].id}`, { read_at: `${currentYear}-06-10` });
+  assert.equal((await call('GET', '/profile')).json.counts.books, 0);
+  await call('PATCH', `/comics/guides/${optGuide.id}/items/${optGuide.items[1].id}`, { read_at: `${currentYear}-06-15` });
+  profile = (await call('GET', '/profile')).json;
+  assert.equal(profile.counts.books, 1);
+  assert.equal(profile.goal.done, 1);
+
+  // Com modo quadrinhos desligado, guia concluído deixa de somar.
+  await call('PUT', '/settings', { comic_mode: false });
+  profile = (await call('GET', '/profile')).json;
+  assert.equal(profile.counts.books, 0);
+  assert.equal(profile.goal.done, 0);
+  assert.equal((await call('GET', `/stats?year=${currentYear}`)).json.books, 0);
 });
