@@ -93,8 +93,8 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
   route('GET', '/api/discover', () => lib.discover());
   route('GET', '/api/profile', () => lib.profile());
   route('GET', '/api/shelf', ({ query }) => lib.shelfList({ status: query.get('status'), q: query.get('q'), media: query.get('media') || 'book' }));
-  route('GET', '/api/diary', ({ query }) => lib.diary({ year: query.get('year'), media: query.get('media') || 'book' }));
-  route('GET', '/api/diary/calendar', ({ query }) => lib.diaryCalendar(query.get('month'), { media: query.get('media') || 'book' }));
+  route('GET', '/api/diary', ({ query }) => lib.diary({ year: query.get('year'), media: query.get('media') }));
+  route('GET', '/api/diary/calendar', ({ query }) => lib.diaryCalendar(query.get('month'), { media: query.get('media') }));
   route('GET', '/api/stats', ({ query }) => lib.stats({ year: query.get('year') }));
   route('GET', '/api/quotes', () => lib.allQuotes());
 

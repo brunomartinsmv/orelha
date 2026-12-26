@@ -1,5 +1,5 @@
 // Mantém o app abrindo e mostrando a última cópia dos dados quando o servidor está fora do ar.
-const VERSION = 'orelha-v21';
+const VERSION = 'orelha-v22';
 const SHELL = `${VERSION}-shell`;
 // O shell novo continua lendo os dados guardados antes da atualização.
 const DATA = 'orelha-v9-data';

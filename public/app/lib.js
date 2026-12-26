@@ -210,11 +210,12 @@ async function invalidateDataCacheForMutation(path, body) {
       includeComics = true;
     }
   } else if (pathname.startsWith('/comics')) {
-    basePaths.push('/comics/guides', '/comics/presets', '/comics/shelf?status=all', '/comics/stats?year=all');
+    basePaths.push('/comics/guides', '/comics/presets', '/comics/shelf?status=all', '/comics/stats?year=all', '/diary');
     const guideMatch = pathname.match(/^\/comics\/guides\/(\d+)/);
     if (guideMatch) basePaths.push(`/comics/guides/${guideMatch[1]}`);
     includeBooks = true;
     includeComics = true;
+    includeDiaryOrStats = true;
   } else if (pathname.startsWith('/loans/')) {
     includeShelf = true;
     includeCollections = true;

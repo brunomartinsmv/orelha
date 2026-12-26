@@ -18,6 +18,7 @@ const { createApp } = await import('../server/app.js');
 const lib = await import('../server/library.js');
 const ol = await import('../server/openlibrary.js');
 const { parseComicQuery, resetGcdCooldown, resolveComicSearchNames, searchGcdSeries } = await import('../server/comics-catalog.js');
+const { extractCollects } = await import('../server/applebooks.js');
 const { parseCblReadingList, parseReadingOrderText } = await import('../server/comic-guides.js');
 const sync = await import('../public/app/sync.js');
 
@@ -168,9 +169,13 @@ test('quadrinhos ficam isolados da meta, estante, diário e estatísticas de liv
   assert.equal(comicStats.pages, 192);
   assert.equal(comicStats.publishers[0].label, 'Marvel');
 
-  const bookDiary = (await call('GET', '/diary?year=2026')).json;
-  assert.equal(bookDiary.entries.length, 1);
-  assert.equal(bookDiary.entries[0].book.id, book.id);
+  // Com modo quadrinhos ligado, o Diário (histórico) mostra e conta livros e quadrinhos; ?media=book filtra só livros.
+  const fullDiary = (await call('GET', '/diary?year=2026')).json;
+  assert.equal(fullDiary.entries.length, 2);
+  assert.deepEqual(fullDiary.entries.map((e) => e.book.id), [comic.id, book.id]);
+  const bookOnlyDiary = (await call('GET', '/diary?year=2026&media=book')).json;
+  assert.equal(bookOnlyDiary.entries.length, 1);
+  assert.equal(bookOnlyDiary.entries[0].book.id, book.id);
 });
 
 test('livro existente pode ser convertido para quadrinho via PATCH', async () => {
@@ -662,11 +667,15 @@ test('projeção offline isola quadrinhos da meta, estante, diário e perfil de 
   assert.equal(comicShelf.length, 1);
   assert.equal(comicShelf[0].status, 'reading');
 
-  // Diário e calendário de livros ignoram HQ.
+  // Diário e calendário projetam quadrinhos lidos no histórico.
   const diary0 = { years: [2026], entries: [] };
-  assert.equal(sync.applyPendingToPath('/diary?year=2026', diary0, [logOp]).entries.length, 0);
+  const diaryProjected = sync.applyPendingToPath('/diary?year=2026', diary0, [logOp]);
+  assert.equal(diaryProjected.entries.length, 1);
+  assert.equal(diaryProjected.entries[0].book.id, 'c1');
   const cal0 = { month: '2026-06', progress_days: [], finishes: [] };
-  assert.equal(sync.applyPendingToPath('/diary/calendar?month=2026-06', cal0, [logOp]).finishes.length, 0);
+  const calProjected = sync.applyPendingToPath('/diary/calendar?month=2026-06', cal0, [logOp]);
+  assert.equal(calProjected.finishes.length, 1);
+  assert.equal(calProjected.finishes[0].book.id, 'c1');
 
   // Perfil mantém counts e goal de livros intocados e atualiza comic_counts.
   const profile0 = {
@@ -1239,4 +1248,60 @@ test('credenciais opcionais de Comic Vine e Metron buscam capa exata sem vazar e
   assert.ok(detail.cover.endsWith('.png'));
   assert.equal(detail.title, 'Nick Fury, Agent of Nothing');
   assert.equal(detail.has_single_issue_cover_source, true);
+});
+
+test('histórico (Diário e calendário) inclui quadrinhos lidos e edições de guias sem duplicar, respeitando comic_mode', async () => {
+  await call('PUT', '/settings', { comic_mode: true });
+  const book = (await call('POST', '/books', { title: 'A Biblioteca da Meia Noite', authors: 'Matt Haig', status: 'want' })).json;
+  await call('POST', `/books/${book.id}/logs`, { finished_on: '2026-11-07', rating: 8 });
+
+  const tpb = (await call('POST', '/books', {
+    title: 'Secret Wars',
+    media_type: 'comic',
+    comic_format: 'tpb',
+    publisher: 'Marvel',
+    status: 'want',
+  })).json;
+  await call('POST', `/books/${tpb.id}/logs`, { finished_on: '2026-12-20', rating: 10 });
+
+  const guide = (await call('POST', '/comics/guides/preset/hickman-secret-wars')).json;
+  // Marca 2 edições da mesma série no mesmo dia -> agrupa em uma linha no Diário.
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[0].id}`, { read_at: '2026-12-25', rating: 9 });
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[1].id}`, { read_at: '2026-12-25' });
+  // Vincula uma 3ª edição ao encadernado já registrado no dia 2026-12-20 -> não duplica no Diário.
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[2].id}`, { read_at: '2026-12-20', book_id: tpb.id });
+
+  const diary = (await call('GET', '/diary')).json;
+  assert.deepEqual(diary.years, [2026]);
+  assert.equal(diary.entries.length, 3);
+  assert.equal(diary.entries[0].entry_type, 'guide');
+  assert.equal(diary.entries[0].guide_id, guide.id);
+  assert.equal(diary.entries[0].issues_count, 2);
+  assert.equal(diary.entries[0].book.title, 'S.H.I.E.L.D. (2010) #1–#2');
+  assert.equal(diary.entries[1].book.id, tpb.id);
+  assert.equal(diary.entries[2].book.id, book.id);
+
+  // Calendário de dezembro inclui o encadernado (dia 20) e as edições do guia (dia 25).
+  const cal = (await call('GET', '/diary/calendar?month=2026-12')).json;
+  assert.equal(cal.finishes.length, 2);
+  assert.equal(cal.finishes[0].finished_on, '2026-12-20');
+  assert.equal(cal.finishes[0].book.id, tpb.id);
+  assert.equal(cal.finishes[1].finished_on, '2026-12-25');
+  assert.equal(cal.finishes[1].guide_id, guide.id);
+
+  // Com modo quadrinhos desligado, Diário e calendário voltam a mostrar só livros.
+  await call('PUT', '/settings', { comic_mode: false });
+  const diaryOff = (await call('GET', '/diary')).json;
+  assert.equal(diaryOff.entries.length, 1);
+  assert.equal(diaryOff.entries[0].book.id, book.id);
+  const calOff = (await call('GET', '/diary/calendar?month=2026-12')).json;
+  assert.equal(calOff.finishes.length, 0);
+});
+
+test('extractCollects limpa entidades numéricas como &#xa0; sem engolir o restante da sinopse', () => {
+  const raw = 'Collects Secret Wars #1-9, Free Comic Book Day 2015 Secret Wars #0 (Secret Wars story).&#xa0; The Marvel Universe is no more! The interdimensional Incursions have eliminated each and every alternate universe.';
+  assert.equal(
+    extractCollects(raw),
+    'Secret Wars #1-9, Free Comic Book Day 2015 Secret Wars #0 (Secret Wars story)',
+  );
 });

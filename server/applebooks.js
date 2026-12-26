@@ -81,16 +81,26 @@ export async function searchAppleBooks(query) {
 }
 
 const COMIC_GENRE_RE = /comic|graphic novel|quadrinh|mang[aá]/i;
-const stripHtml = (s) => String(s || '')
+const decodeHtmlEntities = (s) => String(s || '').replace(/&(#\d+|#x[0-9a-f]+|amp|lt|gt|quot|apos|nbsp);/gi, (raw, ent) => {
+  const low = ent.toLowerCase();
+  if (low === 'amp') return '&';
+  if (low === 'lt') return '<';
+  if (low === 'gt') return '>';
+  if (low === 'quot') return '"';
+  if (low === 'apos') return "'";
+  if (low === 'nbsp') return ' ';
+  const cp = low.startsWith('#x') ? parseInt(low.slice(2), 16) : Number(low.slice(1));
+  if (cp === 0xa0) return ' ';
+  return Number.isInteger(cp) && cp >= 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)
+    ? String.fromCodePoint(cp)
+    : raw;
+});
+const stripHtml = (s) => decodeHtmlEntities(String(s || '')
   .replace(/<br\s*\/?>/gi, '\n')
   .replace(/<\/p>/gi, '\n\n')
-  .replace(/<[^>]+>/g, '')
-  .replace(/&amp;/g, '&')
-  .replace(/&quot;/g, '"')
-  .replace(/&#39;|&apos;/g, "'")
-  .replace(/&lt;/g, '<')
-  .replace(/&gt;/g, '>')
-  .replace(/&nbsp;/g, ' ')
+  .replace(/<[^>]+>/g, ''))
+  .replace(/\u00a0/g, ' ')
+  .replace(/[ \t]{2,}/g, ' ')
   .replace(/\n{3,}/g, '\n\n')
   .trim();
 
