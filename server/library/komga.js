@@ -89,7 +89,26 @@ function parseSeries(rawTitle) {
   };
 }
 
-const seriesKey = (name) => foldText(name).replace(/^ultimate comics (?=.)/, 'ultimate ');
+const seriesKey = (name) => foldText(name)
+  .replace(/^ultimate comics (?=.)/, 'ultimate ')
+  .replace(/(^| )anual(?= |$)/, '$1annual');
+
+const ANNUAL_RE = /(?:^|[\s-])(?:annual|anual)(?=[\s#(]|$)/i;
+
+// "Novos Vingadores Anual #01" costuma ficar na pasta da série mensal, mas não é a #1 dela.
+function seriesOf(book) {
+  const { name, year } = parseSeries(book.seriesTitle);
+  const inTitle = ANNUAL_RE.test(name);
+  const annual = inTitle || ANNUAL_RE.test(String(book.name || ''));
+  const base = name.replace(ANNUAL_RE, '').trim();
+  const suffix = annual ? ' annual' : '';
+  const alias = exactComicAlias(base);
+  return {
+    series: annual && !inTitle ? `${name} Anual` : name,
+    year: annual && !inTitle ? null : year, // o ano da pasta é o da série mensal
+    keys: new Set([seriesKey(base) + suffix, ...(alias ? [seriesKey(alias) + suffix] : [])]),
+  };
+}
 
 // Especiais que o Komga e as listas .cbl numeram dentro da série e os guias tratam como título próprio.
 const SPECIAL_ISSUES = new Map([
@@ -98,14 +117,12 @@ const SPECIAL_ISSUES = new Map([
 ]);
 
 function readingOf(book) {
-  const { name, year } = parseSeries(book.seriesTitle);
+  const { series, year, keys } = seriesOf(book);
   const number = issueNumberOf(book);
-  const alias = exactComicAlias(name);
-  const keys = new Set([seriesKey(name), ...(alias ? [seriesKey(alias)] : [])]);
   const readDate = new Date(book.readProgress.readDate);
   return {
     book,
-    series: name,
+    series,
     year,
     number,
     keys,

@@ -113,6 +113,7 @@ const PT_COMIC_ALIASES = new Map([
   ['livros do destino', 'Books of Doom'],
   ['quarteto fantastico', 'Fantastic Four'],
   ['fundacao futuro', 'FF'],
+  ['reinado sombrio quarteto fantastico', 'Dark Reign: Fantastic Four'],
   ['vingadores', 'Avengers'],
   ['os vingadores', 'Avengers'],
   ['novos vingadores', 'New Avengers'],

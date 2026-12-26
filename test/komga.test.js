@@ -220,6 +220,33 @@ test('sem número, ou com nome que serve a duas séries, fica pendente em vez de
   assert.deepEqual(readItems().map(([ref]) => ref), ['Fantastic Four 1998 #570']);
 });
 
+test('anual na pasta da série mensal não marca a edição mensal de mesmo número', async () => {
+  await installSaga();
+  library = [
+    read('Novos Vingadores (2013)', 'Novos Vingadores Anual #01', { position: 34 }),
+    read('Vingadores (2012)', 'Vingadores - Anual #01', { position: 45 }),
+  ];
+  assert.equal((await sync()).added, 2);
+  assert.deepEqual(readItems().map(([ref]) => ref), ['New Avengers Annual 2014 #1']);
+  assert.equal(db.prepare('SELECT title FROM books').get().title, 'Vingadores Anual #1');
+
+  db.exec('DELETE FROM komga_reads');
+  library = [read('New Avengers Annual (2014)', 'New Avengers Annual #1')];
+  assert.equal((await sync()).added, 0, 'pasta própria casa com o mesmo item');
+});
+
+test('nomes das pastas do Quarteto em português casam com as três séries', async () => {
+  await installSaga();
+  library = [
+    read('Quarteto Fantástico (1998)', 'Quarteto Fantástico - #600', { position: 20 }),
+    read('Fundação Futuro (2011)'.normalize('NFD'), 'Fundação Futuro #01'),
+    read('Reinado Sombrio - Quarteto Fantástico (2009)', 'Reinado Sombrio - Quarteto Fantástico #05', { position: 5 }),
+  ];
+  assert.equal((await sync()).added, 3);
+  assert.deepEqual(readItems().map(([ref]) => ref).sort(), ['Dark Reign: Fantastic Four 2009 #5', 'FF 2011 #1', 'Fantastic Four 1998 #600']);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM books').get().n, 0);
+});
+
 test('número travado no Komga vale mais que o nome do arquivo; EPUB fica de fora', async () => {
   await installSaga();
   library = [
