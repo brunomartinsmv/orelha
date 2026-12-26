@@ -536,7 +536,7 @@ test('migração v3 -> v4 adiciona colunas de quadrinhos e tabelas de guias sem 
       import assert from 'node:assert/strict';
       const { db } = await import('./server/db.js');
       const lib = await import('./server/library.js');
-      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 4);
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
       const book = lib.getBookRow('b1');
       assert.equal(book.media_type, 'book');
       const guide = lib.installPresetGuide('hickman-secret-wars');

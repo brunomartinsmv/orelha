@@ -37,6 +37,19 @@ function sniffCoverExt(buf) {
   return null;
 }
 
+export function issueCoverFile(source, buf) {
+  const ext = sniffCoverExt(buf);
+  return ext ? `ci-${createHash('sha256').update(source).digest('hex').slice(0, 16)}.${ext}` : null;
+}
+
+export function comicIssueId(seriesName, seriesYear, issueNumber) {
+  const hash = createHash('sha256')
+    .update(`${foldText(seriesName)}|${seriesYear || ''}|${issueNumber.toLowerCase()}`)
+    .digest('hex')
+    .slice(0, 12);
+  return `ci_${hash}`;
+}
+
 async function cacheIssueCover(rawUrl, { fetchImpl = globalThis.fetch } = {}) {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
   let parsed;
@@ -65,9 +78,8 @@ async function cacheIssueCover(rawUrl, { fetchImpl = globalThis.fetch } = {}) {
     if (Number.isFinite(contentLength) && contentLength > MAX_ISSUE_COVER_BYTES) return null;
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.length < 1000 || buf.length > MAX_ISSUE_COVER_BYTES) return null;
-    const ext = sniffCoverExt(buf);
-    if (!ext) return null;
-    const file = `ci-${hash}.${ext}`;
+    const file = issueCoverFile(rawUrl, buf);
+    if (!file) return null;
     const target = join(COVERS_DIR, file);
     const tmp = `${target}.${randomUUID()}.tmp`;
     writeFileSync(tmp, buf);
@@ -372,11 +384,7 @@ export async function importComicIssue(body, { fetchImpl = globalThis.fetch } = 
     if (existingLinked) return presentBook(existingLinked);
   }
 
-  const keyHash = createHash('sha256')
-    .update(`${foldText(seriesName)}|${details.series_year || ''}|${issueNumber.toLowerCase()}`)
-    .digest('hex')
-    .slice(0, 12);
-  const id = `ci_${keyHash}`;
+  const id = comicIssueId(seriesName, details.series_year, issueNumber);
   const existing = getBookRow(id);
   if (existing) {
     if (guideItemId) {

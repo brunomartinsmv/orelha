@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { createApp } from './app.js';
 import { db } from './db.js';
 import { enrichImported } from './importers.js';
+import { startKomgaSync } from './library/komga.js';
 
 const configPath = process.env.ORELHA_CONFIG || join(import.meta.dirname, '..', 'config.json');
 const config = existsSync(configPath)
@@ -15,6 +16,7 @@ const server = createApp(config).listen(config.port, '127.0.0.1', () => {
   console.log(`Orelha em http://localhost:${config.port}`);
   if (config.tailnetHost) console.log(`Na tailnet: https://${config.tailnetHost}:${config.publicPort}`);
   Promise.resolve(enrichImported()).catch((err) => console.error('enrichImported:', err));
+  startKomgaSync();
 });
 
 let shuttingDown = false;

@@ -113,6 +113,7 @@ const PT_COMIC_ALIASES = new Map([
   ['livros do destino', 'Books of Doom'],
   ['quarteto fantastico', 'Fantastic Four'],
   ['fundacao futuro', 'FF'],
+  ['reinado sombrio quarteto fantastico', 'Dark Reign: Fantastic Four'],
   ['vingadores', 'Avengers'],
   ['os vingadores', 'Avengers'],
   ['novos vingadores', 'New Avengers'],
@@ -146,6 +147,10 @@ const PT_COMIC_ALIASES = new Map([
   ['deus ama o homem mata', 'X-Men: God Loves, Man Kills'],
   ['triunfo e tormento', 'Doctor Strange & Doctor Doom: Triumph and Torment'],
 ]);
+
+const PT_ALIASES_BY_KEY = new Map([...PT_COMIC_ALIASES].map(([pt, en]) => [foldText(pt), en]));
+
+export const exactComicAlias = (name) => PT_ALIASES_BY_KEY.get(foldText(name)) ?? null;
 
 export function resolveComicSearchNames(rawName) {
   const clean = String(rawName || '').trim();

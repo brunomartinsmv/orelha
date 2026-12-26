@@ -14,11 +14,14 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 - Busca dedicada de quadrinhos com alternância `Livros | Quadrinhos`, detecção automática de buscas com `#número` a partir de qualquer tela, mapeamento de títulos em português (como `guerras secretas #2` -> `Secret Wars #2`), encadernados da Apple Books (BR/US) e Open Library, busca sob demanda de séries no Grand Comics Database (API pública CC-BY-SA, sem chave) e suporte opcional a credenciais locais do Metron ou Comic Vine em Ajustes para capas exatas de cada edição avulsa.
 - Metadados de quadrinhos (`comic_format`, editora, série, edição/faixa, progresso por edição, `collects`, créditos separados de roteiro/arte/cores, personagens, universo/selo), formatos de posse `cbz` e `subscription`, conversão entre Livro e Quadrinho na edição e exportação/restauração completa em JSON e CSV (`Tipo de obra`).
 
+- Sincronização opcional com um servidor [Komga](https://komga.org) no modo quadrinhos (Ajustes, *Leituras do Komga*): a cada 5 minutos, ou por *Sincronizar agora* (`POST /api/comics/komga/sync`), edições concluídas são marcadas nos guias por série, ano e número, aceitando nomes em português, e as que não estão em guia nenhum entram como edição avulsa na estante de HQs e no Diário. O Orelha só lê do Komga, não refaz o que for desmarcado aqui e lista o que não conseguiu identificar. A chave de API fica no banco local, fora do backup JSON.
+
 ### Modificado
 
+- O banco passa para a versão 5 do esquema, adicionando a tabela `komga_reads` com as leituras do Komga já aplicadas.
 - O banco passa para a versão 4 do esquema, adicionando colunas de quadrinhos em `books` e as tabelas `reading_guides` e `reading_guide_items`. A migração é automática e preserva todos os livros existentes.
 - Projeção otimista da fila offline (`public/app/sync.js`) mantém edições avulsas isoladas de `livros lidos`, páginas e meta em `/profile` e `/home`, enquanto volumes encadernados/omnibus/graphic novels/mangás concluídos atualizam `livros lidos`, meta e Diário; HQs continuam fora de `/shelf` e coleções de livros.
-- Service Worker atualizado para `orelha-v23`.
+- Service Worker atualizado para `orelha-v24`.
 
 ### Corrigido
 

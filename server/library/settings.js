@@ -68,6 +68,30 @@ const FIELDS = {
       return clean;
     },
   },
+  // Sem `secret`, o endereço iria para o backup JSON e voltaria sem a chave.
+  komga_url: {
+    key: 'komga_url',
+    secret: true,
+    parse: (v) => {
+      if (v === null || v === '') return null;
+      let url;
+      try { url = new URL(String(v).trim()); } catch { throw new HttpError(400, 'Endereço do Komga inválido.'); }
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+        throw new HttpError(400, 'Endereço do Komga inválido.');
+      }
+      return url.href.replace(/\/+$/, '');
+    },
+  },
+  komga_api_key: {
+    key: 'komga_api_key',
+    secret: true,
+    parse: (v) => {
+      if (v === null || v === '') return null;
+      const clean = typeof v === 'string' ? v.trim() : '';
+      if (!/^[\x21-\x7e]{1,200}$/.test(clean)) throw new HttpError(400, 'Chave de API do Komga inválida.');
+      return clean;
+    },
+  },
   metron_username: {
     key: 'metron_username',
     secret: true,
@@ -97,6 +121,11 @@ export const metronCredentials = () => {
   const password = getSetting('metron_password') || process.env.METRON_PASS || null;
   return username && password ? { username, password } : null;
 };
+export const komgaCredentials = () => {
+  const url = getSetting('komga_url');
+  const apiKey = getSetting('komga_api_key');
+  return url && apiKey ? { url, apiKey } : null;
+};
 
 export function updateSettings(body) {
   const updates = Object.entries(FIELDS)
@@ -104,6 +133,10 @@ export function updateSettings(body) {
     .map(([field, { key, parse }]) => [key, parse(body[field])]);
   if (!updates.length) return;
   transaction(() => {
+    // A chave vale só para o servidor em que foi criada: trocar o endereço sem reenviá-la a descarta.
+    const komgaUrl = updates.find(([key]) => key === 'komga_url');
+    if (komgaUrl && body.komga_api_key === undefined && komgaUrl[1] !== getSetting('komga_url')) setSetting('komga_api_key', null);
+    if (body.komga_url !== undefined || body.komga_api_key !== undefined) setSetting('komga_sync_status', null);
     for (const [key, value] of updates) setSetting(key, value);
     if (body.goal !== undefined) setSetting('goal_is_demo', null);
   });

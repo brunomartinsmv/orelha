@@ -12,6 +12,7 @@ import {
 } from './shared.js';
 import { appleCoversEnabled, comicModeEnabled, comicVineApiKey, exportSettings, homeQuoteSource, metronCredentials, readingTimerEnabled } from './settings.js';
 import { comicCounts } from './comics.js';
+import { komgaStatus } from './komga.js';
 
 export function setFavorite(slot, bookId) {
   if (![1, 2, 3, 4].includes(slot)) throw new HttpError(400, 'Espaço inválido.');
@@ -130,6 +131,7 @@ export function profile() {
         comicvine: !!comicVineApiKey(),
         metron: !!metronCredentials(),
       },
+      komga: komgaStatus(),
     } : {}),
     recap_years: recapYears,
     demo: hasDemoData(),
