@@ -1,6 +1,10 @@
 // Preferências do leitor: validação, gravação e cópia no backup JSON.
+import { EventEmitter } from 'node:events';
 import { getSetting, setSetting, transaction } from '../db.js';
 import { HttpError } from './shared.js';
+
+// Avisa quem mantém conexão aberta com o Komga que endereço, chave ou modo quadrinhos mudaram.
+export const settingsEvents = new EventEmitter();
 
 export const HOME_QUOTE_SOURCES = ['wikiquote', 'own'];
 
@@ -140,6 +144,7 @@ export function updateSettings(body) {
     for (const [key, value] of updates) setSetting(key, value);
     if (body.goal !== undefined) setSetting('goal_is_demo', null);
   });
+  if (updates.some(([key]) => key === 'comic_mode' || key.startsWith('komga_'))) settingsEvents.emit('komga');
 }
 
 export const homeQuoteSource = () => {

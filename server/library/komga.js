@@ -8,7 +8,7 @@ import { foldText } from '../text.js';
 import { USER_AGENT } from '../version.js';
 import { comicIssueId, issueCoverFile } from './comics.js';
 import { createLog } from './diary.js';
-import { comicModeEnabled, komgaCredentials } from './settings.js';
+import { comicModeEnabled, komgaCredentials, settingsEvents } from './settings.js';
 import { HttpError, getBookRow, parseJsonSafe, today } from './shared.js';
 
 const PAGE_SIZE = 500;
@@ -310,13 +310,48 @@ async function runSync(fetchImpl) {
   }
 }
 
-const SYNC_EVERY_MS = 5 * 60_000;
+// ---- Sincronização por aviso ----
 
-export function startKomgaSync({ everyMs = SYNC_EVERY_MS, fetchImpl } = {}) {
+const SETTLE_MS = 10_000; // cada página virada gera um aviso
+const SAFETY_SYNC_MS = 60 * 60_000;
+const IDLE_MS = 60_000; // o Komga manda um sinal de vida a cada 15 s
+const RETRY_MS = 15_000;
+const MAX_RETRY_MS = 5 * 60_000;
+
+async function openEvents({ url, apiKey }, { fetchImpl, signal }) {
+  const res = await fetchImpl(`${url}/sse/v1/events`, {
+    headers: { 'User-Agent': USER_AGENT, 'X-API-Key': apiKey, Accept: 'text/event-stream' },
+    redirect: 'error',
+    signal,
+  });
+  if (!res.ok || !res.body) throw new Error(`eventos: ${res.status}`);
+  return res.body;
+}
+
+async function readEvents(body, { onChunk, onProgress }) {
+  const decoder = new TextDecoder();
+  let rest = '';
+  for await (const chunk of body) {
+    onChunk();
+    const lines = (rest + decoder.decode(chunk, { stream: true })).split(/\r?\n/);
+    rest = lines.pop();
+    if (lines.some((line) => /^event:\s*ReadProgressChanged$/.test(line))) onProgress();
+  }
+}
+
+// O Komga não guarda avisos perdidos: cada conexão começa com uma conferência completa, repetida de hora em hora.
+export function startKomgaSync({ fetchImpl = globalThis.fetch, settleMs = SETTLE_MS, idleMs = IDLE_MS, retryMs = RETRY_MS } = {}) {
+  let stopped = false;
+  let connection = null;
+  let settle = null;
+  let wake = () => {};
   let lastError = null;
-  const tick = async () => {
-    if (!comicModeEnabled() || !komgaCredentials()) return;
+
+  const active = () => (!stopped && comicModeEnabled() ? komgaCredentials() : null);
+  const sync = async () => {
+    if (!active()) return;
     try {
+      await running?.catch(() => {}); // a rodada em curso pode ter lido o Komga antes do aviso
       await syncKomga({ fetchImpl });
       lastError = null;
     } catch (err) {
@@ -325,8 +360,79 @@ export function startKomgaSync({ everyMs = SYNC_EVERY_MS, fetchImpl } = {}) {
       lastError = err.message;
     }
   };
-  tick();
-  const timer = setInterval(tick, everyMs);
-  timer.unref();
-  return () => clearInterval(timer);
+  const syncSoon = () => {
+    clearTimeout(settle);
+    settle = setTimeout(sync, settleMs);
+    settle.unref();
+  };
+  const pause = (ms) => new Promise((resolve) => {
+    wake = resolve;
+    if (ms !== null) setTimeout(resolve, ms).unref();
+  });
+
+  async function listen(credentials) {
+    const own = new AbortController();
+    connection = own;
+    let idle = null;
+    let connected = false;
+    const alive = () => {
+      clearTimeout(idle);
+      idle = setTimeout(() => own.abort(), idleMs);
+      idle.unref();
+    };
+    alive();
+    try {
+      // O Komga só responde à conexão quando tem o que mandar, o que leva segundos: a conferência não espera.
+      const reading = openEvents(credentials, { fetchImpl, signal: own.signal })
+        .then((body) => {
+          connected = true;
+          return readEvents(body, { onChunk: alive, onProgress: syncSoon });
+        })
+        .catch(() => {});
+      await sync();
+      await reading;
+      return connected;
+    } finally {
+      clearTimeout(idle);
+    }
+  }
+
+  async function run() {
+    let delay = retryMs;
+    while (!stopped) {
+      const credentials = active();
+      if (!credentials) {
+        await pause(null);
+        continue;
+      }
+      const connected = await listen(credentials);
+      if (connection.changed) {
+        delay = retryMs;
+        continue;
+      }
+      if (connected) delay = retryMs;
+      await pause(delay);
+      delay = Math.min(delay * 2, MAX_RETRY_MS);
+    }
+  }
+
+  const reconnect = () => {
+    if (connection) {
+      connection.changed = true;
+      connection.abort();
+    }
+    wake();
+  };
+  settingsEvents.on('komga', reconnect);
+  const safety = setInterval(sync, SAFETY_SYNC_MS);
+  safety.unref();
+  run().catch((err) => console.error('Komga:', err));
+
+  return () => {
+    stopped = true;
+    settingsEvents.off('komga', reconnect);
+    clearInterval(safety);
+    clearTimeout(settle);
+    reconnect();
+  };
 }
