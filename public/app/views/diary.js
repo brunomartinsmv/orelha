@@ -49,10 +49,15 @@ function CalendarGrid({ month, open }) {
               <time datetime=${date} aria-current=${date === today ? 'date' : undefined}>${day}</time>
               ${progress.has(date) && html`<span class="calendar-dot" role="img" aria-label="Progresso registrado" title="Progresso registrado"></span>`}
             </div>
-            ${(finishes.get(date) || []).map(({ id, book }) => html`<a key=${id} class="calendar-cover" href=${`/livro/${encodeURIComponent(book.id)}`}
-                onClick=${open(book)} aria-label=${`Livro terminado: ${book.title}`} title=${book.title}>
-              <${Cover} book=${book} />
-            </a>`)}
+            ${(finishes.get(date) || []).map(({ id, book, guide_id }) => (guide_id
+              ? html`<a key=${id} class="calendar-cover" href=${`/quadrinhos/guia/${guide_id}`}
+                  aria-label=${`Quadrinho lido: ${book.title}`} title=${book.title}>
+                <${Cover} book=${book} />
+              </a>`
+              : html`<a key=${id} class="calendar-cover" href=${`/livro/${encodeURIComponent(book.id)}`}
+                  onClick=${open(book)} aria-label=${`${book.media_type === 'comic' ? 'Quadrinho terminado' : 'Livro terminado'}: ${book.title}`} title=${book.title}>
+                <${Cover} book=${book} />
+              </a>`))}
           </td>`;
         })}
       </tr>`)}
@@ -133,18 +138,29 @@ export function DiarySection({ onOpen, focus }) {
       </div>`}
 
       ${error && !data && html`<${ErrorBox} error=${error} onRetry=${invalidate} />`}
-      ${data && !data.entries.length && html`<p class="muted" style="font-size:14px">Cada livro terminado vira uma linha aqui, com data e nota.</p>`}
+      ${data && !data.entries.length && html`<p class="muted" style="font-size:14px">Cada leitura terminada vira uma linha aqui, com data e nota.</p>`}
 
       <div>
-        ${groups.map((g) => html`<section key=${g.key}>
-          <h3 class="month-head">${monthName(g.m)} ${g.y} <small>${plural(g.entries.length, 'livro', 'livros')}</small></h3>
+        ${groups.map((g) => {
+          const hasComics = g.entries.some((e) => e.book?.media_type === 'comic' || e.guide_id);
+          return html`<section key=${g.key}>
+          <h3 class="month-head">${monthName(g.m)} ${g.y} <small>${hasComics ? plural(g.entries.length, 'leitura', 'leituras') : plural(g.entries.length, 'livro', 'livros')}</small></h3>
           ${g.entries.map((entry) => {
             const { d, weekday } = parseDate(entry.finished_on);
-            return html`<a key=${entry.id} class=${`diary-row ${entry.pending ? 'pending' : ''}`} href=${`/livro/${encodeURIComponent(entry.book.id)}`} onClick=${open(entry.book)}>
+            const isGuide = !!entry.guide_id;
+            const isComic = isGuide || entry.book?.media_type === 'comic';
+            const href = isGuide ? `/quadrinhos/guia/${entry.guide_id}` : `/livro/${encodeURIComponent(entry.book.id)}`;
+            return html`<a key=${entry.id} class=${`diary-row ${entry.pending ? 'pending' : ''}`} href=${href} onClick=${isGuide ? undefined : open(entry.book)}>
               <div class="diary-day">${d}<small>${weekday}</small></div>
               <${Cover} book=${entry.book} />
               <div style="min-width:0">
                 <div class="diary-title">${entry.book.title}</div>
+                ${isComic && html`<div class="diary-comic-meta">
+                  <span class="diary-hq-tag">HQ</span>
+                  ${isGuide
+                    ? html`<span>${entry.guide_title}${entry.issues_count > 1 ? ` · ${plural(entry.issues_count, 'edição', 'edições')}` : ''}</span>`
+                    : (entry.book.publisher && html`<span>${entry.book.publisher}</span>`)}
+                </div>`}
                 <${Stars} value=${entry.rating} size=${13} />
                 ${entry.pending && html`<div class="muted" style="font-size:12px;margin-top:2px">aguardando sincronização</div>`}
               </div>
@@ -154,7 +170,8 @@ export function DiarySection({ onOpen, focus }) {
               </div>
             </a>`;
           })}
-        </section>`)}
+        </section>`;
+        })}
       </div>
     `}
   </section>`;

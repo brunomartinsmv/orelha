@@ -115,26 +115,133 @@ export function deleteLog(id, rawOpId = null) {
   });
 }
 
-export function diary({ year, media = 'book' }) {
-  const mediaFilter = media === 'all' ? '' : media === 'comic' ? `AND b.media_type = 'comic'` : `AND b.media_type = 'book'`;
+function resolveDiaryMedia(media) {
+  if (media === 'book' || media === 'comic' || media === 'all') return media;
+  return comicModeEnabled() ? 'all' : 'book';
+}
+
+function formatGuideDiaryTitle(items) {
+  const first = items[0];
+  const ref = (it) => `${it.series_name}${it.series_year ? ` (${it.series_year})` : ''} #${it.issue_number}`;
+  if (items.length === 1) return ref(first);
+  const sameSeries = items.every((it) => it.series_name === first.series_name && it.series_year === first.series_year);
+  if (sameSeries) {
+    const last = items[items.length - 1];
+    return `${first.series_name}${first.series_year ? ` (${first.series_year})` : ''} #${first.issue_number}–#${last.issue_number}`;
+  }
+  return `${ref(first)} + ${items.length - 1} ${items.length - 1 === 1 ? 'edição' : 'edições'}`;
+}
+
+function buildGuideDiaryEntries(rows, loggedBookDays) {
+  const groups = new Map();
+  for (const r of rows) {
+    if (r.book_id && loggedBookDays.has(`${r.book_id}:${r.read_at}`)) continue;
+    const key = `${r.guide_id}:${r.read_at}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        guide_id: r.guide_id,
+        guide_title: r.guide_title,
+        publisher: r.guide_publisher ?? null,
+        creator: r.guide_creator ?? null,
+        read_at: r.read_at,
+        items: [],
+      };
+      groups.set(key, group);
+    }
+    group.items.push(r);
+  }
+  if (!groups.size) return [];
+  const linkedIds = [...groups.values()].flatMap((g) => g.items.map((i) => i.book_id).filter(Boolean));
+  const booksById = getBookRowsMap(linkedIds);
+
+  return [...groups.values()].map((g) => {
+    let cover = null;
+    for (const it of g.items) {
+      if (!it.book_id) continue;
+      const b = booksById.get(it.book_id);
+      if (b) {
+        const presented = presentBook(b);
+        if (presented?.cover) { cover = presented.cover; break; }
+      }
+    }
+    return {
+      id: `guide:${g.guide_id}:${g.read_at}`,
+      entry_type: 'guide',
+      guide_id: g.guide_id,
+      guide_title: g.guide_title,
+      issues_count: g.items.length,
+      finished_on: g.read_at,
+      rating: g.items.length === 1 ? (g.items[0].rating ?? null) : null,
+      reread: false,
+      review: null,
+      book: {
+        id: `guide:${g.guide_id}`,
+        media_type: 'comic',
+        title: formatGuideDiaryTitle(g.items),
+        authors: g.creator ? [g.creator] : (g.publisher ? [g.publisher] : []),
+        publisher: g.publisher,
+        cover,
+        color: null,
+      },
+    };
+  });
+}
+
+export function diary({ year, media } = {}) {
+  const effectiveMedia = resolveDiaryMedia(media);
+  const mediaFilter = effectiveMedia === 'all' ? '' : effectiveMedia === 'comic' ? `AND b.media_type = 'comic'` : `AND b.media_type = 'book'`;
   const rows = db.prepare(`SELECT l.*, l.id AS log_id FROM logs l JOIN books b ON b.id = l.book_id
     WHERE l.finished_on IS NOT NULL ${mediaFilter} ${year ? 'AND substr(l.finished_on, 1, 4) = ?' : ''}
     ORDER BY l.finished_on DESC, l.id DESC`).all(...(year ? [String(year)] : []));
   const booksById = getBookRowsMap(rows.map((r) => r.book_id));
+  const logEntries = rows.map((r) => ({ ...presentLog(r), book: presentBook(booksById.get(r.book_id)) }));
+
+  let guideEntries = [];
+  if (effectiveMedia !== 'book') {
+    const loggedBookDays = new Set(rows.map((r) => `${r.book_id}:${r.finished_on}`));
+    const guideRows = db.prepare(`SELECT i.*, g.title AS guide_title, g.publisher AS guide_publisher, g.creator AS guide_creator
+      FROM reading_guide_items i JOIN reading_guides g ON g.id = i.guide_id
+      WHERE i.read_at IS NOT NULL ${year ? 'AND substr(i.read_at, 1, 4) = ?' : ''}
+      ORDER BY i.read_at DESC, i.guide_id DESC, i.position ASC, i.id ASC`).all(...(year ? [String(year)] : []));
+    guideEntries = buildGuideDiaryEntries(guideRows, loggedBookDays);
+  }
+
+  const entries = [...logEntries, ...guideEntries].sort((a, b) => {
+    if (a.finished_on !== b.finished_on) return b.finished_on.localeCompare(a.finished_on);
+    const aGuide = a.entry_type === 'guide' ? 1 : 0;
+    const bGuide = b.entry_type === 'guide' ? 1 : 0;
+    if (aGuide !== bGuide) return aGuide - bGuide;
+    return String(b.id).localeCompare(String(a.id), undefined, { numeric: true });
+  });
+
+  const yearSet = new Set(
+    db.prepare(`SELECT DISTINCT substr(l.finished_on, 1, 4) AS y FROM logs l JOIN books b ON b.id = l.book_id WHERE l.finished_on IS NOT NULL ${mediaFilter}`)
+      .all()
+      .map((r) => Number(r.y))
+      .filter((y) => Number.isInteger(y) && y > 0),
+  );
+  if (effectiveMedia !== 'book') {
+    for (const r of db.prepare('SELECT DISTINCT substr(read_at, 1, 4) AS y FROM reading_guide_items WHERE read_at IS NOT NULL').all()) {
+      const y = Number(r.y);
+      if (Number.isInteger(y) && y > 0) yearSet.add(y);
+    }
+  }
   return {
-    years: db.prepare(`SELECT DISTINCT substr(l.finished_on, 1, 4) AS y FROM logs l JOIN books b ON b.id = l.book_id WHERE l.finished_on IS NOT NULL ${mediaFilter} ORDER BY y DESC`).all().map((r) => Number(r.y)),
-    entries: rows.map((r) => ({ ...presentLog(r), book: presentBook(booksById.get(r.book_id)) })),
+    years: [...yearSet].sort((a, b) => b - a),
+    entries,
   };
 }
 
-export function diaryCalendar(month, { media = 'book' } = {}) {
+export function diaryCalendar(month, { media } = {}) {
   if (!/^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new HttpError(400, 'Informe o mês no formato AAAA-MM.');
   const first = `${month}-01`;
   const end = new Date(`${first}T00:00:00Z`);
   end.setUTCMonth(end.getUTCMonth() + 1, 0);
   const last = end.toISOString().slice(0, 10);
-  const mediaFilter = media === 'all' ? '' : media === 'comic' ? `AND b.media_type = 'comic'` : `AND b.media_type = 'book'`;
-  const finishes = db.prepare(`SELECT b.*, l.id AS log_id, l.finished_on, l.rating AS my_rating,
+  const effectiveMedia = resolveDiaryMedia(media);
+  const mediaFilter = effectiveMedia === 'all' ? '' : effectiveMedia === 'comic' ? `AND b.media_type = 'comic'` : `AND b.media_type = 'book'`;
+  const finishesRows = db.prepare(`SELECT b.*, l.id AS log_id, l.finished_on, l.rating AS my_rating,
       s.status, s.liked, s.current_page, s.started_on, s.owned_formats,
       al.id AS active_loan_id, al.borrower AS active_loan_borrower,
       al.lent_on AS active_loan_lent_on, al.notes AS active_loan_notes
@@ -142,11 +249,34 @@ export function diaryCalendar(month, { media = 'book' } = {}) {
     LEFT JOIN shelf s ON s.book_id = b.id
     LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
     WHERE l.finished_on BETWEEN ? AND ? ${mediaFilter} ORDER BY l.finished_on, l.id`).all(first, last);
+  const finishes = finishesRows.map((row) => ({ id: row.log_id, finished_on: row.finished_on, book: presentBook(row) }));
+
+  if (effectiveMedia !== 'book') {
+    const loggedBookDays = new Set(finishesRows.map((r) => `${r.id}:${r.finished_on}`));
+    const guideRows = db.prepare(`SELECT i.*, g.title AS guide_title, g.publisher AS guide_publisher, g.creator AS guide_creator
+      FROM reading_guide_items i JOIN reading_guides g ON g.id = i.guide_id
+      WHERE i.read_at BETWEEN ? AND ?
+      ORDER BY i.read_at ASC, i.guide_id ASC, i.position ASC, i.id ASC`).all(first, last);
+    for (const entry of buildGuideDiaryEntries(guideRows, loggedBookDays)) {
+      finishes.push({
+        id: entry.id,
+        guide_id: entry.guide_id,
+        guide_title: entry.guide_title,
+        issues_count: entry.issues_count,
+        finished_on: entry.finished_on,
+        book: entry.book,
+      });
+    }
+    finishes.sort((a, b) => (a.finished_on !== b.finished_on
+      ? a.finished_on.localeCompare(b.finished_on)
+      : String(a.id).localeCompare(String(b.id), undefined, { numeric: true })));
+  }
+
   const progress = db.prepare(`SELECT DISTINCT p.on_day FROM progress p JOIN books b ON b.id = p.book_id
     WHERE p.on_day BETWEEN ? AND ? ${mediaFilter} ORDER BY p.on_day`).all(first, last);
   return {
     month,
-    finishes: finishes.map((row) => ({ id: row.log_id, finished_on: row.finished_on, book: presentBook(row) })),
+    finishes,
     progress_days: progress.map((row) => row.on_day),
   };
 }

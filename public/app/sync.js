@@ -888,7 +888,6 @@ export function applyPendingToPath(path, data, items) {
         next = applyQuoteOpToHome(next, op);
       }
     } else if (parsed.route === 'diary') {
-      if (comic) continue;
       if (op.kind === 'log') {
         next = applyLogToDiary(next, parsed.year, op, pendingLogRow(op));
       } else if (op.kind === 'update_log') {
@@ -897,7 +896,6 @@ export function applyPendingToPath(path, data, items) {
         next = applyDeleteLogToDiary(next, parsed.year, op);
       }
     } else if (parsed.route === 'calendar') {
-      if (comic) continue;
       if (op.kind === 'log') {
         next = applyLogToCalendar(next, parsed.month, op, pendingLogRow(op));
       } else if (op.kind === 'update_log') {
@@ -1005,13 +1003,11 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
     if (op.kind === 'update_quote' || op.kind === 'delete_quote') return applyQuoteOpToHome(data, op);
   }
   if (parsed.route === 'diary') {
-    if (comic) return data;
     if (op.kind === 'log') return applyLogToDiary(data, parsed.year, op, { ...serverResult, confirmed_op_id: op.op_id });
     if (op.kind === 'update_log') return applyUpdateLogToDiary(data, parsed.year, op, serverResult);
     if (op.kind === 'delete_log') return applyDeleteLogToDiary(data, parsed.year, op);
   }
   if (parsed.route === 'calendar') {
-    if (comic) return data;
     if (op.kind === 'progress') {
       const day = op.payload.on_day;
       if (day?.slice(0, 7) === parsed.month && Array.isArray(data.progress_days) && !data.progress_days.includes(day)) {
@@ -1119,9 +1115,10 @@ export function affectedPathsForOp(op) {
     ];
     if (op.kind === 'quote') paths.push('/quotes');
     if (op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {
+      paths.push('/diary');
       const dates = [op.payload?.finished_on, op.meta?.prev_finished_on, op.meta?.finished_on].filter(Boolean);
       for (const day of new Set(dates)) {
-        paths.push(`/comics/stats?year=${day.slice(0, 4)}`);
+        paths.push(`/diary?year=${day.slice(0, 4)}`, `/diary/calendar?month=${day.slice(0, 7)}`, `/comics/stats?year=${day.slice(0, 4)}`);
       }
     }
     return paths;
