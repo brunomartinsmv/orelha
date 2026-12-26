@@ -35,12 +35,44 @@ export function favorites() {
   return slots;
 }
 
+// Encadernados, capa dura, omnibus, graphic novels e mangás somam em "livros lidos" e na meta
+// quando o modo quadrinhos está ligado; edições avulsas (#1, #2...) ficam só nos números de HQs.
+const VOLUME_COMIC_COND = `(b.media_type = 'comic' AND b.comic_format IN ('tpb', 'hardcover', 'omnibus', 'graphic_novel', 'manga'))`;
+const bookOrVolumeSql = (includeComics) => (includeComics ? `(b.media_type = 'book' OR ${VOLUME_COMIC_COND})` : `b.media_type = 'book'`);
+
+// Guias/sagas concluídas: todos os itens essenciais lidos (ou todos os itens se o guia só tiver opcionais).
+function completedGuides({ year = null } = {}) {
+  const rows = db.prepare(`SELECT g.id, g.title, g.creator,
+      COUNT(i.id) AS total,
+      SUM(CASE WHEN i.read_at IS NOT NULL THEN 1 ELSE 0 END) AS read,
+      SUM(CASE WHEN i.optional = 0 THEN 1 ELSE 0 END) AS core_total,
+      SUM(CASE WHEN i.optional = 0 AND i.read_at IS NOT NULL THEN 1 ELSE 0 END) AS core_read,
+      MAX(CASE WHEN i.optional = 0 THEN i.read_at END) AS core_finished_on,
+      MAX(i.read_at) AS any_finished_on
+    FROM reading_guides g
+    JOIN reading_guide_items i ON i.guide_id = g.id
+    GROUP BY g.id
+    HAVING total > 0 AND ((core_total > 0 AND core_read = core_total) OR (core_total = 0 AND read = total))`).all();
+  const out = rows.map((r) => ({
+    id: r.id,
+    title: r.title,
+    creator: r.creator || null,
+    finished_on: (r.core_total > 0 ? r.core_finished_on : r.any_finished_on) || null,
+  }));
+  if (!year) return out;
+  const yStr = String(year);
+  return out.filter((g) => g.finished_on?.slice(0, 4) === yStr);
+}
+
 export function goal() {
   const year = new Date().getFullYear();
   const target = Number(getSetting('goal', 0)) || null;
-  const done = db.prepare(`SELECT COUNT(*) AS n FROM logs l JOIN books b ON b.id = l.book_id
-    WHERE b.media_type = 'book' AND substr(l.finished_on, 1, 4) = ?`).get(String(year)).n;
-  return { year, target, done };
+  const comicsOn = comicModeEnabled();
+  const mediaSql = bookOrVolumeSql(comicsOn);
+  const fromLogs = db.prepare(`SELECT COUNT(*) AS n FROM logs l JOIN books b ON b.id = l.book_id
+    WHERE ${mediaSql} AND substr(l.finished_on, 1, 4) = ?`).get(String(year)).n;
+  const fromGuides = comicsOn ? completedGuides({ year }).length : 0;
+  return { year, target, done: fromLogs + fromGuides };
 }
 
 export function readingPace() {
@@ -53,24 +85,35 @@ export function readingPace() {
 }
 
 export function profile() {
+  const comicsOn = comicModeEnabled();
+  const mediaSql = bookOrVolumeSql(comicsOn);
   const counts = db.prepare(`SELECT
       (SELECT COUNT(*) FROM (
-        SELECT l.book_id FROM logs l JOIN books b ON b.id = l.book_id WHERE b.media_type = 'book'
+        SELECT l.book_id FROM logs l JOIN books b ON b.id = l.book_id WHERE ${mediaSql}
         UNION
-        SELECT s.book_id FROM shelf s JOIN books b ON b.id = s.book_id WHERE b.media_type = 'book' AND s.status = 'read'
+        SELECT s.book_id FROM shelf s JOIN books b ON b.id = s.book_id WHERE ${mediaSql} AND s.status = 'read'
       )) AS books,
       (SELECT COUNT(*) FROM shelf s JOIN books b ON b.id = s.book_id WHERE b.media_type = 'book' AND s.status = 'want') AS want,
       (SELECT COUNT(*) FROM shelf s JOIN books b ON b.id = s.book_id WHERE b.media_type = 'book' AND s.status = 'reading') AS reading,
       (SELECT COUNT(*) FROM lists) AS lists,
       (SELECT COUNT(*) FROM collections) AS collections,
       (SELECT COUNT(*) FROM quotes q JOIN books b ON b.id = q.book_id WHERE b.media_type = 'book') AS quotes,
-      (SELECT COALESCE(SUM(b.pages), 0) FROM logs l JOIN books b ON b.id = l.book_id WHERE b.media_type = 'book') AS pages`).get();
-  const recapYears = db.prepare(`SELECT DISTINCT CAST(substr(l.finished_on, 1, 4) AS INTEGER) AS y
-    FROM logs l JOIN books b ON b.id = l.book_id
-    WHERE b.media_type = 'book' AND l.finished_on IS NOT NULL ORDER BY y DESC`).all()
-    .map((r) => r.y)
-    .filter((y) => Number.isInteger(y) && y > 0);
-  const comicsOn = comicModeEnabled();
+      (SELECT COALESCE(SUM(b.pages), 0) FROM logs l JOIN books b ON b.id = l.book_id WHERE ${mediaSql}) AS pages`).get();
+  const doneGuides = comicsOn ? completedGuides() : [];
+  if (doneGuides.length) counts.books += doneGuides.length;
+
+  const recapSet = new Set(
+    db.prepare(`SELECT DISTINCT CAST(substr(l.finished_on, 1, 4) AS INTEGER) AS y
+      FROM logs l JOIN books b ON b.id = l.book_id
+      WHERE ${mediaSql} AND l.finished_on IS NOT NULL`).all()
+      .map((r) => r.y)
+      .filter((y) => Number.isInteger(y) && y > 0),
+  );
+  for (const g of doneGuides) {
+    const y = Number(g.finished_on?.slice(0, 4));
+    if (Number.isInteger(y) && y > 0) recapSet.add(y);
+  }
+  const recapYears = [...recapSet].sort((a, b) => b - a);
   return {
     name: getSetting('name', 'Leitor'),
     counts,
@@ -98,12 +141,13 @@ export function profile() {
 // Tempo e ritmo medidos pelo cronômetro. Registros manuais de página não têm duração e ficam de fora.
 export function readingTime({ bookId = null, year = null } = {}) {
   if (!readingTimerEnabled()) return null;
+  const mediaSql = bookOrVolumeSql(comicModeEnabled());
   const row = db.prepare(`SELECT COUNT(*) AS sessions, SUM(p.duration_seconds) AS seconds,
       SUM(CASE WHEN p.start_page IS NOT NULL THEN MAX(p.page - p.start_page, 0) END) AS pages,
       SUM(CASE WHEN p.start_page IS NOT NULL THEN p.duration_seconds END) AS paced_seconds
     FROM progress p JOIN books b ON b.id = p.book_id
     WHERE p.duration_seconds IS NOT NULL
-      AND (?1 IS NOT NULL OR b.media_type = 'book')
+      AND (?1 IS NOT NULL OR ${mediaSql})
       AND (?1 IS NULL OR p.book_id = ?1)
       AND (?2 IS NULL OR substr(p.on_day, 1, 4) = ?2)`)
     .get(bookId, year);
@@ -122,16 +166,28 @@ const FORMAT_ORDER = ['paper', 'ebook', 'audio'];
 export function stats({ year }) {
   const allTime = !year || year === 'all';
   const yearStr = allTime ? null : String(year);
+  const comicsOn = comicModeEnabled();
+  const mediaSql = bookOrVolumeSql(comicsOn);
   const rows = db.prepare(`SELECT l.*, b.title, b.pages, b.authors, b.year AS pub_year, b.subjects FROM logs l JOIN books b ON b.id = l.book_id
-    WHERE b.media_type = 'book' AND l.finished_on IS NOT NULL ${allTime ? '' : 'AND substr(l.finished_on, 1, 4) = ?'}
+    WHERE ${mediaSql} AND l.finished_on IS NOT NULL ${allTime ? '' : 'AND substr(l.finished_on, 1, 4) = ?'}
     ORDER BY l.finished_on, l.id`).all(...(allTime ? [] : [yearStr]));
 
-  const years = db.prepare(`SELECT DISTINCT y FROM (
-      SELECT substr(l.finished_on, 1, 4) AS y FROM logs l JOIN books b ON b.id = l.book_id WHERE b.media_type = 'book' AND l.finished_on IS NOT NULL
+  const allDoneGuides = comicsOn ? completedGuides() : [];
+  const doneGuides = allTime
+    ? allDoneGuides
+    : allDoneGuides.filter((g) => g.finished_on?.slice(0, 4) === yearStr);
+
+  const yearSet = new Set(db.prepare(`SELECT DISTINCT y FROM (
+      SELECT substr(l.finished_on, 1, 4) AS y FROM logs l JOIN books b ON b.id = l.book_id WHERE ${mediaSql} AND l.finished_on IS NOT NULL
       UNION
       SELECT substr(d.dropped_on, 1, 4) AS y FROM drops d JOIN books b ON b.id = d.book_id WHERE b.media_type = 'book' AND d.dropped_on IS NOT NULL
-      ${readingTimerEnabled() ? "UNION SELECT substr(p.on_day, 1, 4) AS y FROM progress p JOIN books b ON b.id = p.book_id WHERE b.media_type = 'book' AND p.duration_seconds IS NOT NULL" : ''}
-    ) ORDER BY y DESC`).all().map((r) => Number(r.y));
+      ${readingTimerEnabled() ? `UNION SELECT substr(p.on_day, 1, 4) AS y FROM progress p JOIN books b ON b.id = p.book_id WHERE ${mediaSql} AND p.duration_seconds IS NOT NULL` : ''}
+    )`).all().map((r) => Number(r.y)).filter((y) => Number.isInteger(y) && y > 0));
+  for (const g of allDoneGuides) {
+    const y = Number(g.finished_on?.slice(0, 4));
+    if (Number.isInteger(y) && y > 0) yearSet.add(y);
+  }
+  const years = [...yearSet].sort((a, b) => b - a);
 
   // Em "Sempre", soma todos os eventos em `drops` (datados e sem data) mais eventuais legados ainda não materializados.
   const dropped = allTime
@@ -196,6 +252,14 @@ export function stats({ year }) {
     }
   }
 
+  for (const g of doneGuides) {
+    if (!g.finished_on) continue;
+    const m = months[Number(g.finished_on.slice(5, 7)) - 1];
+    if (m) m.books++;
+    const y = byYear.get(Number(g.finished_on.slice(0, 4)));
+    if (y) y.books++;
+  }
+
   const ids = [...new Set(rows.map((r) => r.book_id))];
   const booksById = getBookRowsMap(ids);
   const books = ids.map((id) => presentBook(booksById.get(id)));
@@ -214,8 +278,8 @@ export function stats({ year }) {
   return {
     year: allTime ? 'all' : Number(year),
     years,
-    books: rows.length,
-    unique_books: ids.length,
+    books: rows.length + doneGuides.length,
+    unique_books: ids.length + doneGuides.length,
     pages,
     average_rating: rated ? ratingSum / rated / 2 : null,
     rereads,
