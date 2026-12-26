@@ -316,18 +316,94 @@ test('falhas do Komga viram mensagem no status sem alterar nada', async (t) => {
   assert.deepEqual(readItems(), []);
 });
 
-test('rodada automática sincroniza sozinha e fica parada com o modo quadrinhos desligado', async () => {
+// Servidor de eventos do Komga: guarda as conexões abertas para o teste emitir avisos ou derrubá-las.
+function eventServer() {
+  const streams = [];
+  const fetchImpl = async (url, opts) => {
+    if (!String(url).endsWith('/sse/v1/events')) return komga(url, opts);
+    let controller;
+    const body = new ReadableStream({ start(c) { controller = c; } });
+    opts.signal.addEventListener('abort', () => { try { controller.error(new Error('abortada')); } catch { /* já fechada */ } });
+    const send = (text) => controller.enqueue(new TextEncoder().encode(text));
+    streams.push({ opts, send, close: () => controller.close() });
+    return new Response(body);
+  };
+  return { streams, fetchImpl };
+}
+const until = async (check) => {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.fail('tempo esgotado');
+};
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('sincroniza ao conectar e depois só quando o Komga avisa, juntando avisos seguidos', async (t) => {
   await installSaga();
   library = [read('Secret Wars (2015)', 'Guerras Secretas #1')];
+  const { streams, fetchImpl } = eventServer();
+  t.after(startKomgaSync({ fetchImpl, settleMs: 30 }));
+  await until(() => readItems().length === 1);
+  assert.equal(streams[0].opts.headers['X-API-Key'], KEY);
+
+  library.push(read('Secret Wars (2015)', 'Guerras Secretas #2'));
+  streams[0].send(':heartbeat\n\nevent:TaskQueueStatus\ndata:{"count":0}\n\n');
+  await wait(80);
+  assert.equal(requests.length, 1, 'sinal de vida não dispara conferência');
+
+  streams[0].send('event:ReadProg');
+  streams[0].send('ressChanged\ndata:{"bookId":"K1"}\n\n');
+  for (let i = 0; i < 4; i++) streams[0].send('event:ReadProgressChanged\ndata:{}\n\n');
+  await until(() => readItems().length === 2);
+  await wait(80);
+  assert.equal(requests.length, 2);
+});
+
+test('reconecta e recupera o que terminou enquanto a conexão estava caída ou muda', async (t) => {
+  await installSaga();
+  const { streams, fetchImpl } = eventServer();
+  t.after(startKomgaSync({ fetchImpl, retryMs: 5, idleMs: 150 }));
+  await until(() => requests.length === 1);
+  library = [read('Secret Wars (2015)', 'Guerras Secretas #1')];
+  streams[0].close();
+  await until(() => readItems().length === 1);
+
+  library.push(read('Secret Wars (2015)', 'Guerras Secretas #2'));
+  await until(() => readItems().length === 2);
+  assert.ok(streams.length >= 3, 'conexão sem sinal de vida é refeita');
+});
+
+test('a conferência inicial não espera o Komga responder à conexão de eventos', async (t) => {
+  await installSaga();
+  library = [read('Secret Wars (2015)', 'Guerras Secretas #1')];
+  const fetchImpl = (url, opts) => (String(url).endsWith('/events')
+    ? new Promise((_, reject) => { opts.signal.addEventListener('abort', () => reject(new Error('abortada'))); })
+    : komga(url, opts));
+  t.after(startKomgaSync({ fetchImpl }));
+  await until(() => readItems().length === 1);
+});
+
+test('sem eventos, continua conferindo pela API', async (t) => {
+  await installSaga();
+  const fetchImpl = async (url, opts) => (String(url).endsWith('/events') ? new Response(null, { status: 404 }) : komga(url, opts));
+  t.after(startKomgaSync({ fetchImpl, retryMs: 5 }));
+  await until(() => requests.length >= 1);
+  library = [read('Secret Wars (2015)', 'Guerras Secretas #1')];
+  await until(() => readItems().length === 1);
+});
+
+test('segue Ajustes na hora: parado sem modo quadrinhos, conecta ao ligar e solta ao desligar', async (t) => {
   await call('PUT', '/settings', { comic_mode: false });
-  let stop = startKomgaSync({ fetchImpl: komga, everyMs: 5 });
-  await new Promise((r) => setTimeout(r, 40));
-  stop();
-  assert.equal(requests.length, 0);
+  const { streams, fetchImpl } = eventServer();
+  t.after(startKomgaSync({ fetchImpl }));
+  await wait(40);
+  assert.equal(streams.length + requests.length, 0);
 
   await call('PUT', '/settings', { comic_mode: true });
-  stop = startKomgaSync({ fetchImpl: komga, everyMs: 60_000 });
-  for (let i = 0; i < 100 && !readItems().length; i++) await new Promise((r) => setTimeout(r, 10));
-  stop();
-  assert.equal(readItems().length, 1);
+  await until(() => streams.length === 1 && requests.length === 1);
+  await call('PUT', '/settings', { komga_url: null, komga_api_key: null });
+  await until(() => streams[0].opts.signal.aborted);
+  await wait(40);
+  assert.equal(streams.length, 1);
 });

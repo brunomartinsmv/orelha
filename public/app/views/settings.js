@@ -38,7 +38,7 @@ function KomgaBox({ komga }) {
 
   return html`<details class="comic-keys-box">
     <summary>Leituras do Komga: ${komga.configured ? 'conectado' : 'desligado'}</summary>
-    <p class="muted" style="font-size:13px;margin:8px 0">Cada edição concluída no Komga é marcada nos seus guias. A que não está em nenhum guia entra na estante de HQs e no Diário. O Orelha confere a cada 5 minutos, só lê do Komga e não traz de volta o que você desmarcar aqui.</p>
+    <p class="muted" style="font-size:13px;margin:8px 0">Cada edição concluída no Komga é marcada nos seus guias. A que não está em nenhum guia entra na estante de HQs e no Diário. Isso acontece segundos depois de você terminar de ler. O Orelha só lê do Komga e não traz de volta o que você desmarcar aqui.</p>
     ${komga.configured && html`<div role="status" style="font-size:13px;margin:8px 0">
       ${!last && 'Ainda não sincronizado.'}
       ${last && (last.ok
