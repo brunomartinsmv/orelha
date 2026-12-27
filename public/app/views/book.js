@@ -1,5 +1,5 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, COMIC_FORMAT_LABEL, COMIC_FORMATS, COMIC_OWNED_FORMATS, formatDate, goBack, invalidate, localDate, num, OWNED_FORMATS, plural, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch, usePageTitle } from '../lib.js';
+import { act, api, authorLine, COMIC_FORMAT_LABEL, COMIC_FORMATS, COMIC_OWNED_FORMATS, formatDate, goBack, invalidate, localDate, navigate, num, OWNED_FORMATS, plural, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch, usePageTitle } from '../lib.js';
 import { durationText } from '../timer.js';
 import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, Stars } from '../ui.js';
 import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteActions, QuoteSheet, GenrePicker, ReadingTime, TimerControl, useReadingSession } from '../sheets.js';
@@ -187,6 +187,13 @@ function EditSheet({ book, comicMode = false, onClose }) {
     setSaving(false);
     if (ok) onClose();
   };
+  const destroy = async () => {
+    if (saving || uploading || !confirm(`Apagar "${book.title}"? Diário, trechos e tudo o que você registrou nele somem junto.`)) return;
+    setSaving(true);
+    const ok = await act(() => api(`/books/${encodeURIComponent(book.id)}`, { method: 'DELETE' }), isComic ? 'Quadrinho apagado.' : 'Livro apagado.');
+    setSaving(false);
+    if (ok) navigate(isComic ? '/quadrinhos' : '/estante', { replace: true });
+  };
   return html`<${Sheet} title=${isComic ? 'Ajustar quadrinho' : 'Ajustar livro'} onClose=${onClose}>
     <button type="button" class="btn block" disabled=${uploading || saving} onClick=${() => fileRef.current.click()}><${Icon.camera} /> ${uploading ? 'Enviando foto…' : 'Usar foto da minha edição'}</button>
     <input ref=${fileRef} type="file" accept="image/jpeg,image/png,image/webp" hidden onChange=${upload} />
@@ -238,6 +245,7 @@ function EditSheet({ book, comicMode = false, onClose }) {
         <button class="btn primary block" disabled=${saving}>${saving ? 'Salvando…' : 'Salvar'}</button>
       </div>
     </form>
+    ${book.source === 'manual' && html`<button type="button" class="btn block danger" style="margin-top:12px" disabled=${saving || uploading} onClick=${destroy}><${Icon.trash} /> Apagar da biblioteca</button>`}
   <//>`;
 }
 

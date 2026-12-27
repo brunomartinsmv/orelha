@@ -1,7 +1,8 @@
 // Servidor HTTP: controle de acesso, API JSON, capas em cache e arquivos estáticos.
 import { createServer } from 'node:http';
 import { createReadStream, existsSync, readFileSync, statSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { extname, join, normalize, sep } from 'node:path';
 import { COVERS_DIR, db } from './db.js';
 import * as lib from './library.js';
@@ -13,6 +14,8 @@ import { genresOf, isTechnicalSubject } from './recommend.js';
 import { USER_AGENT, VERSION } from './version.js';
 
 const PUBLIC_DIR = join(import.meta.dirname, '..', 'public');
+const MIN_GZIP = 1024;
+const COMPRESSIBLE = new Set(['.html', '.js', '.css', '.json', '.webmanifest', '.svg']);
 const MAX_JSON = 1 * 1024 * 1024;
 const MAX_UPLOAD = 12 * 1024 * 1024;
 const MAX_CSV = 30 * 1024 * 1024;
@@ -146,6 +149,10 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
     forceRefresh: query.get('refresh') === '1',
   }));
   route('PATCH', '/api/books/:id', ({ params, body }) => lib.updateBook(params.id, preserveHiddenSubjects(params.id, body)));
+  route('DELETE', '/api/books/:id', ({ params }) => {
+    removeUnusedUpload(lib.deleteBook(params.id).cover_file);
+    return { ok: true };
+  });
   route('PUT', '/api/books/:id/shelf', ({ params, body }) => lib.updateShelf(params.id, body));
   route('POST', '/api/books/:id/progress', ({ params, body }) => lib.addProgress(params.id, body));
   route('POST', '/api/books/:id/logs', ({ params, body }) => lib.createLog(params.id, body));
@@ -200,6 +207,12 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
     return undefined;
   });
 
+  function removeUnusedUpload(file) {
+    if (!file || !UPLOADED_COVER_RE.test(file)) return;
+    if (db.prepare('SELECT 1 FROM books WHERE cover_file = ? LIMIT 1').get(file)) return;
+    try { unlinkSync(join(COVERS_DIR, file)); } catch { /* já removida */ }
+  }
+
   function uploadCover(bookId, raw) {
     const existing = lib.getBookRow(bookId);
     if (!existing) throw new HttpError(404, 'Livro não encontrado.');
@@ -216,12 +229,7 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
       try { unlinkSync(target); } catch { /* ignora */ }
       throw err;
     }
-    if (existing.cover_file && existing.cover_file !== name && UPLOADED_COVER_RE.test(existing.cover_file)) {
-      const stillUsed = db.prepare('SELECT 1 FROM books WHERE cover_file = ? LIMIT 1').get(existing.cover_file);
-      if (!stillUsed) {
-        try { unlinkSync(join(COVERS_DIR, existing.cover_file)); } catch { /* já removida */ }
-      }
-    }
+    removeUnusedUpload(existing.cover_file);
     return lib.presentBook(lib.getBookRow(bookId));
   }
 
@@ -309,8 +317,21 @@ function preserveHiddenSubjects(bookId, body) {
 }
 
 function sendJson(res, status, data, extraHeaders = {}) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...extraHeaders });
-  res.end(JSON.stringify(data));
+  let body = Buffer.from(JSON.stringify(data));
+  const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', Vary: 'Accept-Encoding', ...extraHeaders };
+  if (body.length >= MIN_GZIP && acceptsGzip(res.req)) {
+    body = gzipSync(body);
+    headers['Content-Encoding'] = 'gzip';
+  }
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+function acceptsGzip(req) {
+  return String(req.headers['accept-encoding'] || '').split(',').some((item) => {
+    const [name, ...params] = item.trim().toLowerCase().split(/\s*;\s*/);
+    return name === 'gzip' && !params.some((p) => /^q=0(\.0*)?$/.test(p));
+  });
 }
 
 function sendDenied(res, reason) {
@@ -522,6 +543,25 @@ function rememberMiss(key) {
 
 // ---- Estáticos, com fallback para o index.html (rotas do app) ----
 
+const assets = new Map();
+
+// Guarda o arquivo, o gzip e o ETag em memória até o arquivo mudar no disco.
+function loadAsset(path) {
+  const { mtimeMs, size } = statSync(path);
+  const known = assets.get(path);
+  if (known && known.mtimeMs === mtimeMs && known.size === size) return known;
+  const raw = readFileSync(path);
+  const asset = {
+    mtimeMs,
+    size,
+    raw,
+    gzip: COMPRESSIBLE.has(extname(path)) && raw.length >= MIN_GZIP ? gzipSync(raw) : null,
+    etag: `W/"${createHash('sha256').update(raw).digest('base64url').slice(0, 22)}"`,
+  };
+  assets.set(path, asset);
+  return asset;
+}
+
 function serveStatic(req, res, url) {
   if (!['GET', 'HEAD'].includes(req.method)) throw new HttpError(405, 'Método não permitido.');
   let pathname;
@@ -542,8 +582,18 @@ function serveStatic(req, res, url) {
   const headers = { 'Content-Type': MIME[ext] || 'application/octet-stream' };
   // Fontes e ícones não mudam; o resto revalida (o service worker cuida do uso offline).
   headers['Cache-Control'] = ['.woff2', '.woff', '.png'].includes(ext) ? 'public, max-age=2592000' : 'no-cache';
+  const asset = loadAsset(path);
+  headers.ETag = asset.etag;
+  if (asset.gzip) headers.Vary = 'Accept-Encoding';
+  if (String(req.headers['if-none-match'] || '').split(',').some((tag) => tag.trim() === asset.etag)) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+  const zipped = asset.gzip && acceptsGzip(req);
+  const body = zipped ? asset.gzip : asset.raw;
+  if (zipped) headers['Content-Encoding'] = 'gzip';
+  headers['Content-Length'] = body.length;
   res.writeHead(200, headers);
-  if (req.method === 'HEAD') return res.end();
-  res.end(readFileSync(path));
+  res.end(req.method === 'HEAD' ? undefined : body);
 }
 

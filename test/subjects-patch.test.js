@@ -25,6 +25,7 @@ const noopStub = stubModule(`
   export const goBack = () => {};
   export const invalidate = () => {};
   export const localDate = () => '2026-01-01';
+  export const navigate = () => {};
   export const num = (n) => String(n);
   export const OWNED_FORMATS = [];
   export const COMIC_OWNED_FORMATS = [];

@@ -1227,6 +1227,7 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
     export const hexToHsl = () => ({ h: 0, s: 0, l: 0.5 });
     export const invalidate = () => {};
     export const localDate = () => '2026-06-01';
+    export const navigate = () => {};
     export const monthName = (m) => ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'][m] || '';
     export const num = (n) => String(n ?? 0);
     export const onColor = () => '#fff';
