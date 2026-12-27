@@ -7,6 +7,8 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
+## [1.5.1] - 2026-12-27
+
 ### Adicionado
 
 - Livros e quadrinhos cadastrados à mão podem ser apagados em *Ajustar livro* ou por `DELETE /api/books/:id`, junto com diário, trechos e demais registros. Obras vindas de catálogo continuam apenas saindo da estante.
@@ -180,7 +182,8 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 - Acesso pela tailnet com `tailscale serve`, lista de aparelhos permitidos e proteção contra DNS rebinding.
 - Serviço em segundo plano no macOS via LaunchAgent (`scripts/servico.sh`).
 
-[Não publicado]: https://github.com/brunomartinsmv/orelha/compare/v1.5.0...HEAD
+[Não publicado]: https://github.com/brunomartinsmv/orelha/compare/v1.5.1...HEAD
+[1.5.1]: https://github.com/brunomartinsmv/orelha/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/brunomartinsmv/orelha/compare/v1.4.1...v1.5.0
 [1.4.1]: https://github.com/brunomartinsmv/orelha/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/brunomartinsmv/orelha/compare/v1.3.0...v1.4.0
