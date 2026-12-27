@@ -7,6 +7,10 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
+### Adicionado
+
+- `changeWebhook` no `config.json` (opcional) avisa outro serviço por `POST` quando algo é gravado no Orelha.
+
 ## [1.6.0] - 2026-12-27
 
 ### Adicionado
