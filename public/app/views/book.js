@@ -245,7 +245,7 @@ function EditSheet({ book, comicMode = false, onClose }) {
         <button class="btn primary block" disabled=${saving}>${saving ? 'Salvando…' : 'Salvar'}</button>
       </div>
     </form>
-    ${book.source === 'manual' && html`<button type="button" class="btn block danger" style="margin-top:12px" disabled=${saving || uploading} onClick=${destroy}><${Icon.trash} /> Apagar da biblioteca</button>`}
+    ${book.source === 'manual' && html`<button type="button" class="btn block danger sheet-delete" disabled=${saving || uploading} onClick=${destroy}><${Icon.trash} /> Apagar da biblioteca</button>`}
   <//>`;
 }
 

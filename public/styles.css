@@ -773,6 +773,7 @@ a.goal-label:hover .goal-count { color: var(--ink); }
 .picker-row { display: grid; grid-template-columns: 40px 1fr auto; align-items: center; gap: 11px; width: 100%; padding: 8px 0; text-align: left; border-bottom: 1px solid var(--line); }
 .sticky-save { position: sticky; bottom: 0; z-index: 2; margin: 14px -18px 0; padding: 10px 18px calc(12px + var(--safe-b)); background: var(--surface); border-top: 1px solid var(--line); }
 .sheet-body:has(.sticky-save) { padding-bottom: 0; }
+.sheet-delete { margin: 12px 0 calc(18px + var(--safe-b)); }
 .sheet-log-book { display: grid; grid-template-columns: 50px 1fr; gap: 12px; align-items: center; padding-bottom: 8px; }
 .sheet-log-book .t { font: 400 17px/1.2 var(--display); }
 .sheet-rate { display: flex; justify-content: center; padding: 10px 0 2px; }
