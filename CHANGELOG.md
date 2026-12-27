@@ -7,7 +7,7 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
-## [1.5.1] - 2026-12-27
+## [1.6.0] - 2026-12-27
 
 ### Adicionado
 
@@ -182,8 +182,8 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 - Acesso pela tailnet com `tailscale serve`, lista de aparelhos permitidos e proteção contra DNS rebinding.
 - Serviço em segundo plano no macOS via LaunchAgent (`scripts/servico.sh`).
 
-[Não publicado]: https://github.com/brunomartinsmv/orelha/compare/v1.5.1...HEAD
-[1.5.1]: https://github.com/brunomartinsmv/orelha/compare/v1.5.0...v1.5.1
+[Não publicado]: https://github.com/brunomartinsmv/orelha/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/brunomartinsmv/orelha/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/brunomartinsmv/orelha/compare/v1.4.1...v1.5.0
 [1.4.1]: https://github.com/brunomartinsmv/orelha/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/brunomartinsmv/orelha/compare/v1.3.0...v1.4.0
