@@ -8,6 +8,7 @@ import { COVERS_DIR, db } from './db.js';
 import * as lib from './library.js';
 import { HttpError } from './library.js';
 import { importData } from './importers.js';
+import { createChangeNotifier } from './change-webhook.js';
 import { fetchAppleCover } from './apple-covers.js';
 import { appleCoversEnabled } from './library/settings.js';
 import { genresOf, isTechnicalSubject } from './recommend.js';
@@ -42,6 +43,7 @@ const SERVABLE_COVER_FILE_RE = /^(?:up-[0-9a-f-]+|ci-[0-9a-f]{16})\.(jpg|png|web
 export function createApp(config, { fetchImpl = fetch } = {}) {
   const allowedIps = new Set(Object.values(config.allowedDevices || {}).flat().map(normalizeIp));
   const port = config.port;
+  const notifyChange = createChangeNotifier(config.changeWebhook);
   const allowedHosts = new Set([`localhost:${port}`, `127.0.0.1:${port}`]);
   if (config.tailnetHost) {
     allowedHosts.add(config.tailnetHost);
@@ -256,6 +258,7 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
       }
       const result = await r.handler(ctx);
       if (!res.headersSent) sendJson(res, 200, result ?? { ok: true });
+      if (req.method !== 'GET') notifyChange();
       return;
     }
     throw new HttpError(404, 'Rota não encontrada.');

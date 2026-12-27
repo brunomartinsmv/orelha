@@ -21,6 +21,7 @@ npm test         # testes automatizados (node:test)
 │   ├── index.js                 # Ponto de entrada (escuta apenas em 127.0.0.1) e encerramento gracioso
 │   ├── version.js               # Versão lida do package.json (User-Agent e /api/health)
 │   ├── app.js                   # Roteador HTTP, controle de acesso, upload e cache de capas
+│   ├── change-webhook.js        # Aviso opcional a outro serviço depois de cada gravação
 │   ├── db.js                    # Esquema SQLite nativo (node:sqlite), migrações versionadas e transações
 │   ├── library.js               # Fachada de domínio: estante, progresso, tela inicial e descoberta
 │   ├── library/                 # Submódulos de domínio (books, diary, loans, collections, comics, komga, stats, settings, shared)
