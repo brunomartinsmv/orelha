@@ -20,7 +20,7 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 - O total de páginas em Você, em Números da leitura e na projeção offline passa a somar todas as HQs lidas (inclusive edições avulsas) quando o modo quadrinhos está ativo, mantendo "livros lidos" e a meta restritos a volumes fechados e guias concluídos.
 - Vídeo novo no site, de 30 segundos, que acompanha um livro da busca aos números do ano.
 - README reduzido ao essencial. A instalação como serviço, a segurança e os backups passam para `docs/instalacao.md`; a estrutura do código e o lançamento de versões, para `docs/desenvolvimento.md`.
-- Service Worker atualizado para `orelha-v27`.
+- Service Worker atualizado para `orelha-v28`.
 
 ### Corrigido
 
