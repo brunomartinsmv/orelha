@@ -26,12 +26,15 @@ export async function fetchJson(url, ttlMs, {
   headers = {},
   fetchImpl = globalThis.fetch,
   returnNullOnError = false,
+  staleMs = 0, // por quanto tempo a cópia vencida ainda serve, enquanto a nova vem em segundo plano
 } = {}) {
   const cached = db.prepare('SELECT value, expires_at FROM api_cache WHERE key = ?').get(cacheKey);
   if (!forceRefresh && cached && cached.expires_at > Date.now()) return JSON.parse(cached.value);
+  const usableStale = !forceRefresh && cached && cached.expires_at + staleMs > Date.now();
   const canCoalesce = fetchImpl === globalThis.fetch && !forceRefresh;
   if (canCoalesce && inFlight.has(cacheKey)) {
     const existing = inFlight.get(cacheKey);
+    if (usableStale) return JSON.parse(cached.value);
     return returnNullOnError ? existing.catch(() => null) : existing;
   }
 
@@ -67,5 +70,9 @@ export async function fetchJson(url, ttlMs, {
   })();
 
   if (canCoalesce) inFlight.set(cacheKey, task);
+  if (usableStale) {
+    task.catch(() => {});
+    return JSON.parse(cached.value);
+  }
   return returnNullOnError ? task.catch(() => null) : task;
 }

@@ -7,17 +7,24 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Não publicado]
 
+### Adicionado
+
+- Livros e quadrinhos cadastrados à mão podem ser apagados em *Ajustar livro* ou por `DELETE /api/books/:id`, junto com diário, trechos e demais registros. Obras vindas de catálogo continuam apenas saindo da estante.
+
 ### Modificado
 
+- Arquivos de texto do app e respostas JSON a partir de 1 KB saem em gzip, e os estáticos ganham `ETag` para responder 304 quando não mudaram.
+- O Descobrir abre com a última cópia guardada, vencida há até 7 dias, e a atualiza em segundo plano em vez de esperar a Open Library.
 - HQs vinculadas a guias/sagas agora exibem o nome da saga no Diário no lugar da editora, mantendo o clique abrindo a página da HQ.
 - A sincronização do Komga agora salva também as edições de guias na Estante de HQs com capa, número de páginas e posse (`PDF` ou `CBZ/CBR`), completando edições já marcadas sem sobrescrever capas nem desfazer edições manuais.
 - O total de páginas em Você, em Números da leitura e na projeção offline passa a somar todas as HQs lidas (inclusive edições avulsas) quando o modo quadrinhos está ativo, mantendo "livros lidos" e a meta restritos a volumes fechados e guias concluídos.
 - Vídeo novo no site, de 30 segundos, que acompanha um livro da busca aos números do ano.
 - README reduzido ao essencial. A instalação como serviço, a segurança e os backups passam para `docs/instalacao.md`; a estrutura do código e o lançamento de versões, para `docs/desenvolvimento.md`.
-- Service Worker atualizado para `orelha-v26`.
+- Service Worker atualizado para `orelha-v27`.
 
 ### Corrigido
 
+- `PATCH /api/books/:id` responde 400 a campos que não edita (como `status`, `current_page` e `rating`) em vez de ignorá-los com 200.
 - Desmarcar uma edição avulsa no guia ou apagar seu registro do Diário mantém guia e histórico sincronizados sem recriar entradas duplicadas; a ficha da edição no guia agora mostra páginas e posse da HQ vinculada, e a página da HQ exibe o atalho "sem páginas" quando o campo estiver vazio.
 - `npm run demo` não encerra mais no meio quando a Open Library pede para esperar (respostas 429 e 503).
 

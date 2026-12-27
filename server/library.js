@@ -53,6 +53,7 @@ export {
   listGenres,
   createManualBook,
   updateBook,
+  deleteBook,
 } from './library/books.js';
 
 export {

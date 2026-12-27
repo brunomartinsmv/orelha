@@ -4,6 +4,8 @@ import { fetchJson } from './fetch-json.js';
 import { authorsMatch, cleanIsbn, compactKey, foldText, isValidOlWorkKey, sameTitle } from './text.js';
 
 const HOUR = 3600_000;
+// O Descobrir abre com a cópia vencida e atualiza por trás.
+const DISCOVER_STALE_MS = 7 * 24 * HOUR;
 
 const DOC_FIELDS = [
   'key', 'title', 'subtitle', 'author_name', 'first_publish_year', 'cover_i',
@@ -105,10 +107,10 @@ export function sanitizeSearchQuery(rawQuery) {
     .trim();
 }
 
-async function searchDocs(query, { limit = 20, sort, ttl = 24 * HOUR } = {}) {
+async function searchDocs(query, { limit = 20, sort, ttl = 24 * HOUR, staleMs } = {}) {
   const params = new URLSearchParams({ q: query, limit: String(limit), fields: DOC_FIELDS, lang: 'por' });
   if (sort) params.set('sort', sort);
-  const data = await fetchJson(`https://openlibrary.org/search.json?${params}`, ttl);
+  const data = await fetchJson(`https://openlibrary.org/search.json?${params}`, ttl, { staleMs });
   return (data?.docs || []).map(normalizeDoc).filter(Boolean);
 }
 
@@ -290,13 +292,13 @@ export async function communityData(olKey) {
 }
 
 export async function trending() {
-  const data = await fetchJson('https://openlibrary.org/trending/weekly.json?limit=40', 6 * HOUR);
+  const data = await fetchJson('https://openlibrary.org/trending/weekly.json?limit=40', 6 * HOUR, { staleMs: DISCOVER_STALE_MS });
   return (data?.works || []).map(normalizeDoc).filter((d) => d && d.cover_id).slice(0, 18);
 }
 
 // O que muita gente lê e tem edição em português: separa livro de verdade de catalogação perdida.
 export const popularInPortuguese = (query, limit = 60) =>
-  searchDocs(`${query} language:por`, { limit, sort: 'readinglog', ttl: 7 * 24 * HOUR });
+  searchDocs(`${query} language:por`, { limit, sort: 'readinglog', ttl: 7 * 24 * HOUR, staleMs: DISCOVER_STALE_MS });
 
 export const byAuthor = (author, limit = 14) =>
   searchDocs(`author:"${String(author || '').replace(/["\\]/g, '')}"`, { limit, ttl: 7 * 24 * HOUR })

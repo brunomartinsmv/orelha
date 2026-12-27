@@ -247,8 +247,27 @@ export function createManualBook(body) {
   });
 }
 
+const EDITABLE_FIELDS = new Set([
+  'color', 'title', 'authors', 'pages', 'year', 'isbn', 'description', 'subjects',
+  'media_type', 'comic_format', 'publisher', 'series_name', 'series_year', 'issue_number',
+  'issues_count', 'current_issue', 'collects', 'credits', 'characters', 'universe',
+]);
+
+// Apaga o cadastro manual e, em cascata, tudo o que foi registrado nele.
+// Obras de catálogo ficam: voltariam na próxima busca e basta tirá-las da estante.
+export function deleteBook(id) {
+  const row = requireBook(id);
+  if (row.source !== 'manual') throw new HttpError(409, 'Só livros cadastrados à mão podem ser apagados. Tire este da estante.');
+  db.prepare('DELETE FROM books WHERE id = ?').run(id);
+  return row;
+}
+
 export function updateBook(id, body) {
   const existing = requireBook(id);
+  const unknown = Object.keys(body).filter((key) => !EDITABLE_FIELDS.has(key));
+  if (unknown.length) {
+    throw new HttpError(400, `Campo não editável aqui: ${unknown.slice(0, 5).map((key) => key.slice(0, 40)).join(', ')}. Status e página ficam em PUT /shelf; notas, em /logs.`);
+  }
   const color = body.color !== undefined ? body.color : undefined;
   if (color !== undefined && !/^#[0-9a-f]{6}$/i.test(color)) throw new HttpError(400, 'Cor inválida.');
   const title = body.title !== undefined ? clampText(body.title, 300) : undefined;

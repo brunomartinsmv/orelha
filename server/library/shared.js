@@ -367,16 +367,21 @@ export function saveSyncOp(opId, kind, bookId, response) {
     .run(opId, kind, bookId, JSON.stringify(response));
 }
 
-// Expurga entradas vencidas de `api_cache`, preservando um período de graça para Wikiquote (usado como fallback offline).
+// Expurga entradas vencidas de `api_cache`, com período de graça para o Wikiquote (fallback offline)
+// e para as consultas do Descobrir (servidas vencidas enquanto se atualizam).
 const API_CACHE_PRUNE_EVERY_MS = 60 * 60 * 1000;
+const DISCOVER_STALE_GRACE_MS = 7 * 86_400_000;
 const WIKIQUOTE_STALE_GRACE_MS = 30 * 86_400_000;
 let lastApiCachePrune = 0;
 
 export function pruneExpiredApiCache(now = Date.now(), { wikiquoteGraceMs = WIKIQUOTE_STALE_GRACE_MS } = {}) {
   lastApiCachePrune = now;
   return db.prepare(`DELETE FROM api_cache
-    WHERE (key NOT LIKE 'wikiquote:%' AND expires_at < ?)
-       OR (key LIKE 'wikiquote:%' AND expires_at < ?)`).run(now, now - wikiquoteGraceMs).changes;
+    WHERE expires_at < CASE
+      WHEN key LIKE 'wikiquote:%' THEN ?
+      WHEN key LIKE 'https://openlibrary.org/trending/%'
+        OR key LIKE 'https://openlibrary.org/search.json?%sort=readinglog%' THEN ?
+      ELSE ? END`).run(now - wikiquoteGraceMs, now - DISCOVER_STALE_GRACE_MS, now).changes;
 }
 
 export function maybePruneExpiredApiCache() {
