@@ -12,6 +12,7 @@ import {
   findSyncOp,
   getBookRow,
   getBookRowsMap,
+  nextBookTimestamp,
   parseOpId,
   presentBook,
   presentLog,
@@ -59,9 +60,10 @@ export function createLog(bookId, body) {
     ensureShelf(bookId);
     const prev = db.prepare('SELECT status FROM shelf WHERE book_id = ?').get(bookId);
     preserveLegacyDrop(bookId, prev?.status);
-    const { lastInsertRowid } = db.prepare(`INSERT INTO logs (book_id, finished_on, started_on, rating, review, spoilers, reread, format)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(bookId, f.finished_on, started, f.rating, f.review, f.spoilers, f.reread, f.format);
+    const createdAt = nextBookTimestamp(db, bookId);
+    const { lastInsertRowid } = db.prepare(`INSERT INTO logs (book_id, finished_on, started_on, rating, review, spoilers, reread, format, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(bookId, f.finished_on, started, f.rating, f.review, f.spoilers, f.reread, f.format, createdAt);
     db.prepare(`UPDATE shelf SET status = 'read', current_page = NULL, started_on = NULL, liked = COALESCE(?, liked), demo = 0, updated_at = datetime('now') WHERE book_id = ?`)
       .run(body.liked === undefined ? null : (body.liked ? 1 : 0), bookId);
     db.prepare('UPDATE books SET current_issue = NULL WHERE id = ? AND current_issue IS NOT NULL').run(bookId);

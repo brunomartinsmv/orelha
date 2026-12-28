@@ -45,6 +45,38 @@ export function normalizeOwnedFormats(input) {
 // Data local do servidor (en-CA formata como AAAA-MM-DD), não UTC: à noite no Brasil o UTC já é amanhã.
 export const today = () => new Date().toLocaleDateString('en-CA');
 
+export function formatUtcTimestamp(ms) {
+  return new Date(ms).toISOString().replace('T', ' ').slice(0, 23);
+}
+
+function parseUtcTimestampMs(ts) {
+  if (typeof ts !== 'string') return NaN;
+  const match = ts.trim().match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?Z?$/);
+  if (!match) return NaN;
+  const [, y, m, d, hh, mm, ss, frac] = match;
+  const msPart = frac !== undefined ? `.${frac.padEnd(3, '0').slice(0, 3)}` : '';
+  const parsed = Date.parse(`${y}-${m}-${d}T${hh}:${mm}:${ss}${msPart}Z`);
+  if (Number.isNaN(parsed)) return NaN;
+  if (new Date(parsed).toISOString().slice(0, 19) !== `${y}-${m}-${d}T${hh}:${mm}:${ss}`) return NaN;
+  return parsed;
+}
+
+// Gera timestamp UTC SQLite com milissegundos estritamente maior que o último evento
+// de `logs` ou `progress` do livro, evitando empate quando operações drenam no mesmo segundo/ms.
+export function nextBookTimestamp(database, bookId, nowMs = Date.now()) {
+  const row = database.prepare(`SELECT MAX(created_at) AS latest FROM (
+      SELECT MAX(created_at) AS created_at FROM logs WHERE book_id = ?
+      UNION ALL
+      SELECT MAX(created_at) AS created_at FROM progress WHERE book_id = ?
+    )`).get(bookId, bookId);
+  let nextMs = Number.isFinite(nowMs) ? Math.trunc(nowMs) : Date.now();
+  const latestMs = parseUtcTimestampMs(row?.latest);
+  if (Number.isFinite(latestMs) && nextMs <= latestMs) {
+    nextMs = latestMs + 1;
+  }
+  return formatUtcTimestamp(nextMs);
+}
+
 export const clampText = (v, max) => {
   if (v === undefined || v === null) return null;
   const s = String(v).trim();

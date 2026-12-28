@@ -11,6 +11,10 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 - `changeWebhook` no `config.json` (opcional) avisa outro serviço por `POST` quando algo é gravado no Orelha.
 
+### Corrigido
+
+- Concluir um livro, iniciar releitura e anotar avanço de página no mesmo segundo (inclusive ao drenar a fila offline) não oculta mais o primeiro progresso: `logs` e `progress` agora gravam timestamps UTC em milissegundos em ordem monotônica por livro, preservando os milissegundos na exportação e restauração do backup JSON.
+
 ## [1.6.0] - 2026-12-27
 
 ### Adicionado

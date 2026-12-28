@@ -3,7 +3,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { COVERS_DIR, db, transaction } from './db.js';
-import { ALL_OWNED_FORMATS, COMIC_FORMATS, HttpError, OWNED_FORMATS, parseOwnedFormats } from './library.js';
+import { ALL_OWNED_FORMATS, COMIC_FORMATS, HttpError, OWNED_FORMATS, nextBookTimestamp, parseOwnedFormats } from './library.js';
 import { importSettings } from './library/settings.js';
 import { importKindle, isKindleClippings } from './kindle.js';
 import * as ol from './openlibrary.js';
@@ -107,13 +107,14 @@ export function normalizeDate(v) {
 export function safeTimestamp(v) {
   if (typeof v !== 'string') return null;
   const s = v.trim();
-  const match = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z?$/);
+  const match = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?Z?$/);
   if (!match) return null;
-  const [, y, m, d, hh, mm, ss] = match;
+  const [, y, m, d, hh, mm, ss, frac] = match;
   const parsed = Date.parse(`${y}-${m}-${d}T${hh}:${mm}:${ss}Z`);
   if (Number.isNaN(parsed)) return null;
   if (new Date(parsed).toISOString().slice(0, 19) !== `${y}-${m}-${d}T${hh}:${mm}:${ss}`) return null;
-  return `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
+  const ms = frac !== undefined ? `.${frac.padEnd(3, '0').slice(0, 3)}` : '';
+  return `${y}-${m}-${d} ${hh}:${mm}:${ss}${ms}`;
 }
 
 const DATE_TOKEN_RE = /(\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})/g;
@@ -579,9 +580,9 @@ export function importCsv(text) {
           } else {
             const keyTaken = (k) => !!db.prepare('SELECT 1 FROM logs WHERE import_key = ?').get(k);
             const safeKey = !keyTaken(importKey) ? importKey : !keyTaken(scopedKey) ? scopedKey : null;
-            db.prepare(`INSERT INTO logs (book_id, finished_on, started_on, rating, review, spoilers, reread, format, import_key)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-              .run(bookId, incoming.finished_on, incoming.started_on, incoming.rating, incoming.review, incoming.spoilers, incoming.reread, incoming.format, safeKey);
+            db.prepare(`INSERT INTO logs (book_id, finished_on, started_on, rating, review, spoilers, reread, format, import_key, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+              .run(bookId, incoming.finished_on, incoming.started_on, incoming.rating, incoming.review, incoming.spoilers, incoming.reread, incoming.format, safeKey, nextBookTimestamp(db, bookId));
             result.logs_added++;
           }
         }
@@ -945,8 +946,8 @@ export function importOrelhaJson(data) {
 
       const safeKey = importKey && !db.prepare('SELECT 1 FROM logs WHERE import_key = ?').get(importKey) ? importKey : null;
       db.prepare(`INSERT INTO logs (book_id, finished_on, started_on, rating, review, spoilers, reread, format, import_key, demo, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`)
-        .run(bookId, finishedOn, startedOn, rating, review, spoilers, reread, format, safeKey, demo, createdAt);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(bookId, finishedOn, startedOn, rating, review, spoilers, reread, format, safeKey, demo, createdAt ?? nextBookTimestamp(db, bookId));
       result.logs_added++;
     }
 

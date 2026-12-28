@@ -13,8 +13,8 @@ process.env.ORELHA_NO_QUOTES = '1';
 
 const { createApp } = await import('../server/app.js');
 const { db } = await import('../server/db.js');
-const { parseCsv, normalizeDate, safeTimestamp, enrichImported } = await import('../server/importers.js');
-const { upsertFromOl } = await import('../server/library.js');
+const { parseCsv, normalizeDate, safeTimestamp, importOrelhaJson, enrichImported } = await import('../server/importers.js');
+const { upsertFromOl, nextBookTimestamp } = await import('../server/library.js');
 
 const MAC = '100.64.0.10';
 const IPHONE_V6 = 'fd7a:115c:a1e0::10';
@@ -430,12 +430,17 @@ test('cronômetro encerrado após concluir no mesmo dia grava created_at NULL e 
   assert.deepEqual((await call('GET', path)).json.progress.map((e) => e.page), [12]);
 });
 
-test('safeTimestamp normaliza ISO com T/Z para formato SQLite com espaço e rejeita datas inválidas', async () => {
+test('safeTimestamp normaliza ISO com T/Z preservando milissegundos e rejeita datas inválidas', async () => {
   assert.equal(safeTimestamp('2026-01-01 10:05:00'), '2026-01-01 10:05:00');
+  assert.equal(safeTimestamp('2026-01-01 10:05:00.000'), '2026-01-01 10:05:00.000');
   assert.equal(safeTimestamp('2026-01-01T10:00:00Z'), '2026-01-01 10:00:00');
-  assert.equal(safeTimestamp('2026-01-01T10:00:00.999Z'), '2026-01-01 10:00:00');
+  assert.equal(safeTimestamp('2026-01-01T10:00:00.999Z'), '2026-01-01 10:00:00.999');
+  assert.equal(safeTimestamp('2026-01-01T10:00:00.5Z'), '2026-01-01 10:00:00.500');
+  assert.equal(safeTimestamp('2026-01-01T10:00:00.123456Z'), '2026-01-01 10:00:00.123');
   assert.equal(safeTimestamp(' 2026-01-01T10:00:00 '), '2026-01-01 10:00:00');
+  assert.equal(safeTimestamp('2026-01-01 10:00:00.'), null);
   assert.equal(safeTimestamp('2026-02-30T10:00:00Z'), null);
+  assert.equal(safeTimestamp('2026-02-30T10:00:00.123Z'), null);
   assert.equal(safeTimestamp('2026-01-01T25:00:00Z'), null);
   assert.equal(safeTimestamp('invalido'), null);
   assert.equal(safeTimestamp(null), null);
@@ -457,9 +462,187 @@ test('safeTimestamp normaliza ISO com T/Z para formato SQLite com espaço e reje
   const stored = db.prepare('SELECT page, created_at FROM progress WHERE book_id = ? ORDER BY page').all(book.id);
   assert.deepEqual(stored.map((r) => [r.page, r.created_at]), [
     [15, '2026-01-01 10:10:00'],
-    [180, '2026-01-01 10:00:00'],
+    [180, '2026-01-01 10:00:00.500'],
   ]);
   assert.deepEqual((await call('GET', `/books/${book.id}`)).json.progress.map((e) => e.page), [15]);
+});
+
+test('concluir, iniciar releitura e registrar progresso no mesmo segundo/ms exibe o primeiro progresso da releitura', async (t) => {
+  const d0 = dayAgo(1);
+  const d1 = dayAgo(0);
+
+  // 1) Chamadas consecutivas reais pela API (dentro do mesmo segundo).
+  const liveBook = await newBook('Releitura Consecutiva', { pages: 200 });
+  const livePath = `/books/${liveBook.id}`;
+  await call('POST', `${livePath}/progress`, { page: 180, on_day: d0 });
+  const liveLog = (await call('POST', `${livePath}/logs`, { finished_on: d0, rating: 9 })).json;
+  await call('PUT', `${livePath}/shelf`, { status: 'reading', on_day: d0 });
+  const liveReread = await call('POST', `${livePath}/progress`, { page: 14, on_day: d0 });
+
+  assert.equal(liveReread.status, 200);
+  assert.ok(liveReread.json.progress_entry, 'progress_entry deve aparecer na releitura imediata');
+  assert.equal(liveReread.json.progress_entry.page, 14);
+  const liveRow = db.prepare('SELECT created_at FROM progress WHERE id = ?').get(liveReread.json.progress_entry.id);
+  assert.match(liveLog.created_at, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/);
+  assert.match(liveRow.created_at, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/);
+  assert.ok(liveRow.created_at > liveLog.created_at);
+  assert.deepEqual((await call('GET', livePath)).json.progress.map((e) => e.page), [14]);
+
+  // 2) Relógio congelado no mesmo milissegundo (inclusive virada .999 -> segundo seguinte .000).
+  const origDateNow = Date.now;
+  const frozenMs = Date.parse('2026-06-15T14:20:30.999Z');
+  Date.now = () => frozenMs;
+  t.after(() => { Date.now = origDateNow; });
+
+  const sameMsBook = await newBook('Releitura Mesmo MS', { pages: 200 });
+  const sameMsPath = `/books/${sameMsBook.id}`;
+  const firstReadProg = await call('POST', `${sameMsPath}/progress`, { page: 190, on_day: d0 });
+  const finished = (await call('POST', `${sameMsPath}/logs`, { finished_on: d0, rating: 8 })).json;
+  await call('PUT', `${sameMsPath}/shelf`, { status: 'reading', on_day: d0 });
+  const rereadProg = await call('POST', `${sameMsPath}/progress`, { page: 10, on_day: d0 });
+
+  assert.ok(rereadProg.json.progress_entry);
+  assert.equal(rereadProg.json.progress_entry.page, 10);
+
+  const progRows = db.prepare('SELECT page, created_at FROM progress WHERE book_id = ? ORDER BY id').all(sameMsBook.id);
+  assert.equal(progRows[0].created_at, '2026-06-15 14:20:30.999');
+  assert.equal(finished.created_at, '2026-06-15 14:20:31.000');
+  assert.equal(progRows[1].created_at, '2026-06-15 14:20:31.001');
+  assert.equal(firstReadProg.json.progress_entry.page, 190);
+  assert.deepEqual((await call('GET', sameMsPath)).json.progress.map((e) => e.page), [10]);
+
+  // No dia seguinte, a previsão usa apenas o avanço da releitura (10 -> 30 = 20 pág./dia).
+  await call('POST', `${sameMsPath}/progress`, { page: 30, on_day: d1 });
+  const detail = (await call('GET', sameMsPath)).json;
+  assert.deepEqual(detail.progress.map((e) => e.page), [30, 10]);
+  assert.equal(detail.book.reading_estimate.pages_per_day, 20);
+  const homeBook = (await call('GET', '/home')).json.reading.find((b) => b.id === sameMsBook.id);
+  assert.deepEqual(homeBook.reading_estimate, detail.book.reading_estimate);
+
+  // Conclusão sem data no mesmo milissegundo também mantém o primeiro progresso da releitura visível.
+  const undatedBook = await newBook('Releitura Sem Data Mesmo MS', { pages: 120 });
+  const undatedPath = `/books/${undatedBook.id}`;
+  const localFrozenDay = db.prepare(`SELECT date('2026-06-15 14:20:30.999', 'localtime') AS d`).get().d;
+  await call('POST', `${undatedPath}/progress`, { page: 110, on_day: localFrozenDay });
+  const undatedLog = (await call('POST', `${undatedPath}/logs`, { rating: 10 })).json;
+  const undatedReread = await call('POST', `${undatedPath}/progress`, { page: 8, on_day: localFrozenDay });
+  assert.ok(undatedReread.json.progress_entry);
+  assert.equal(undatedReread.json.progress_entry.page, 8);
+  assert.equal(undatedLog.created_at, '2026-06-15 14:20:31.000');
+  assert.deepEqual((await call('GET', undatedPath)).json.progress.map((e) => e.page), [8]);
+});
+
+test('roundtrip de backup JSON preserva milissegundos sem duplicar logs nem progress', async () => {
+  const book = await newBook('Backup Subsegundo', { pages: 250 });
+  const path = `/books/${book.id}`;
+  const d0 = dayAgo(1);
+
+  const prevProg = await call('POST', `${path}/progress`, { page: 200, on_day: d0 });
+  const log = (await call('POST', `${path}/logs`, { finished_on: d0, rating: 9, review: 'Subsegundo' })).json;
+  await call('PUT', `${path}/shelf`, { status: 'reading', on_day: d0 });
+  const prog = await call('POST', `${path}/progress`, { page: 22, on_day: d0 });
+  assert.ok(prog.json.progress_entry);
+
+  // Inclui também um timestamp terminado em .000 para garantir que zeros finais não sejam descartados.
+  db.prepare('UPDATE progress SET created_at = ? WHERE id = ?').run('2026-06-10 14:59:59.999', prevProg.json.progress_entry.id);
+  db.prepare('UPDATE logs SET created_at = ? WHERE id = ?').run('2026-06-10 15:00:00.000', log.id);
+  db.prepare('UPDATE progress SET created_at = ? WHERE id = ?').run('2026-06-10 15:00:00.001', prog.json.progress_entry.id);
+
+  const logsBefore = db.prepare('SELECT id, created_at FROM logs WHERE book_id = ? ORDER BY id').all(book.id);
+  const progressBefore = db.prepare('SELECT id, page, created_at FROM progress WHERE book_id = ? ORDER BY id').all(book.id);
+  assert.ok(logsBefore.every((r) => /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/.test(r.created_at)));
+  assert.ok(progressBefore.every((r) => /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/.test(r.created_at)));
+
+  const exported = (await call('GET', '/export.json')).json;
+  const reimported = importOrelhaJson(exported);
+  assert.equal(reimported.logs_added, 0);
+  assert.equal(reimported.progress_added, 0);
+  assert.deepEqual(
+    db.prepare('SELECT id, created_at FROM logs WHERE book_id = ? ORDER BY id').all(book.id),
+    logsBefore,
+  );
+  assert.deepEqual(
+    db.prepare('SELECT id, page, created_at FROM progress WHERE book_id = ? ORDER BY id').all(book.id),
+    progressBefore,
+  );
+
+  // Restauração completa após apagar o livro preserva os milissegundos e a visibilidade da releitura.
+  const expectedLogTs = logsBefore.map((r) => r.created_at);
+  const expectedProgressTs = progressBefore.map((r) => [r.page, r.created_at]);
+  db.prepare('DELETE FROM books WHERE id = ?').run(book.id);
+  const singleBackup = {
+    ...exported,
+    books: exported.books.filter((b) => b.id === book.id),
+    shelf: exported.shelf.filter((s) => s.book_id === book.id),
+    logs: exported.logs.filter((l) => l.book_id === book.id),
+    progress: exported.progress.filter((p) => p.book_id === book.id),
+    quotes: [],
+    lists: [],
+    list_items: [],
+    collections: [],
+    collection_items: [],
+    favorites: [],
+    drops: [],
+    loans: [],
+    reading_guides: [],
+    reading_guide_items: [],
+  };
+  const restored = importOrelhaJson(singleBackup);
+  assert.equal(restored.logs_added, logsBefore.length);
+  assert.equal(restored.progress_added, progressBefore.length);
+  assert.deepEqual(
+    db.prepare('SELECT created_at FROM logs WHERE book_id = ? ORDER BY id').all(book.id).map((r) => r.created_at),
+    expectedLogTs,
+  );
+  assert.deepEqual(
+    db.prepare('SELECT page, created_at FROM progress WHERE book_id = ? ORDER BY id').all(book.id).map((r) => [r.page, r.created_at]),
+    expectedProgressTs,
+  );
+  assert.deepEqual((await call('GET', path)).json.progress.map((e) => e.page), [22]);
+
+  // Reimportação após restauração também não duplica nada.
+  const restoredAgain = importOrelhaJson(singleBackup);
+  assert.equal(restoredAgain.logs_added, 0);
+  assert.equal(restoredAgain.progress_added, 0);
+});
+
+test('datas legadas YYYY-MM-DD HH:MM:SS ordenam antes de YYYY-MM-DD HH:MM:SS.SSS e DEFAULT grava milissegundos', async () => {
+  const book = await newBook('Compatibilidade Legada Subsegundo', { pages: 200 });
+  const path = `/books/${book.id}`;
+  const d0 = dayAgo(1);
+
+  const log = (await call('POST', `${path}/logs`, { finished_on: d0, rating: 7 })).json;
+  db.prepare('UPDATE logs SET created_at = ? WHERE id = ?').run('2026-05-10 12:00:00', log.id);
+  await call('PUT', `${path}/shelf`, { status: 'reading', on_day: d0 });
+
+  // 1 ms antes e empate exato legado ficam ocultos; .001 e .123 no mesmo segundo ficam visíveis.
+  db.prepare('INSERT INTO progress (book_id, page, on_day, created_at) VALUES (?, 190, ?, ?)').run(book.id, d0, '2026-05-10 11:59:59.999');
+  db.prepare('INSERT INTO progress (book_id, page, on_day, created_at) VALUES (?, 195, ?, ?)').run(book.id, d0, '2026-05-10 12:00:00');
+  db.prepare('INSERT INTO progress (book_id, page, on_day, created_at) VALUES (?, 12, ?, ?)').run(book.id, d0, '2026-05-10 12:00:00.001');
+  db.prepare('INSERT INTO progress (book_id, page, on_day, created_at) VALUES (?, 25, ?, ?)').run(book.id, d0, '2026-05-10 12:00:00.123');
+
+  assert.deepEqual((await call('GET', path)).json.progress.map((e) => e.page), [25, 12]);
+
+  // nextBookTimestamp avança +1 ms sobre o maior timestamp do livro (mesmo com relógio atrasado ou legado).
+  assert.equal(
+    nextBookTimestamp(db, book.id, Date.parse('2026-05-10T12:00:00.000Z')),
+    '2026-05-10 12:00:00.124',
+  );
+  const legacyOnlyBook = await newBook('Somente Legado', { pages: 150 });
+  db.prepare('INSERT INTO logs (book_id, finished_on, created_at) VALUES (?, ?, ?)').run(legacyOnlyBook.id, d0, '2026-05-10 12:00:00');
+  assert.equal(
+    nextBookTimestamp(db, legacyOnlyBook.id, Date.parse('2026-05-10T12:00:00.000Z')),
+    '2026-05-10 12:00:00.001',
+  );
+
+  // DEFAULT em banco novo grava milissegundos em logs e progress, mantendo NULL explícito em progress.
+  const defBook = await newBook('Default Subsegundo', { pages: 100 });
+  const { lastInsertRowid: defLogId } = db.prepare('INSERT INTO logs (book_id, finished_on) VALUES (?, ?)').run(defBook.id, d0);
+  const { lastInsertRowid: defProgId } = db.prepare('INSERT INTO progress (book_id, page, on_day) VALUES (?, 10, ?)').run(defBook.id, d0);
+  const { lastInsertRowid: nullProgId } = db.prepare('INSERT INTO progress (book_id, page, on_day, created_at) VALUES (?, 20, ?, NULL)').run(defBook.id, d0);
+  assert.match(db.prepare('SELECT created_at FROM logs WHERE id = ?').get(defLogId).created_at, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/);
+  assert.match(db.prepare('SELECT created_at FROM progress WHERE id = ?').get(defProgId).created_at, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/);
+  assert.equal(db.prepare('SELECT created_at FROM progress WHERE id = ?').get(nullProgId).created_at, null);
 });
 
 test('reiniciar a leitura depois de marcar Lido pela API cria nova data de início', async () => {
@@ -1934,11 +2117,11 @@ test('migração v3 adiciona progress.created_at em banco da 1.4.0 e banco antig
       const row140 = db.prepare('SELECT id, page, on_day, duration_seconds, created_at FROM progress WHERE page = 55').get();
       assert.equal(row140.created_at, null);
 
-      // addProgress da versão atual preenche created_at.
+      // addProgress da versão atual preenche created_at em milissegundos mesmo em banco migrado.
       const res = addProgress('b1', { page: 80, on_day: '2026-05-03' });
       assert.ok(res.progress_entry && res.progress_entry.page === 80);
       const rowNew = db.prepare('SELECT created_at FROM progress WHERE id = ?').get(res.progress_entry.id);
-      assert.match(rowNew.created_at, /^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/);
+      assert.match(rowNew.created_at, /^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3}$/);
       const page = await bookPage('b1');
       assert.ok(page.progress.some((p) => p.page === 80));
       db.close();
