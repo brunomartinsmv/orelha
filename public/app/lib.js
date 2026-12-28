@@ -313,7 +313,7 @@ async function revalidateCachePaths(basePaths, {
 async function revalidateAffectedCaches(confirmedOps) {
   if (!confirmedOps?.length) return;
   const affectsDiaryOrStats = confirmedOps.some((op) => (
-    op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log' || op.kind === 'shelf' || op.payload?.duration_seconds
+    op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log' || op.kind === 'shelf' || op.kind === 'progress' || op.payload?.duration_seconds
   ));
   return revalidateCachePaths(confirmedOps.flatMap(affectedPathsForOp), {
     includeCollections: true,

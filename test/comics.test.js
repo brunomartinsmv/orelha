@@ -1541,3 +1541,51 @@ test('edição avulsa vinculada a saga aparece com nome da saga no Diário, sinc
   const refreshed = (await call('GET', `/comics/guides/${guide.id}`)).json;
   assert.equal(refreshed.items.find((i) => i.id === sw2.id).read_at, null);
 });
+
+test('progresso anotado em quadrinhos aparece no Diário e Calendário quando o modo quadrinhos está ativo', async () => {
+  await call('PUT', '/settings', { comic_mode: true });
+  const comic = (await call('POST', '/books', {
+    title: 'Watchmen Encadernado',
+    authors: ['Alan Moore'],
+    media_type: 'comic',
+    comic_format: 'hardcover',
+    publisher: 'DC',
+    pages: 416,
+  })).json;
+
+  await call('POST', `/books/${comic.id}/progress`, { page: 80, on_day: '2025-04-02' });
+  await call('POST', `/books/${comic.id}/progress`, { page: 160, on_day: '2025-04-05' });
+
+  const diaryOn = (await call('GET', '/diary?year=2025')).json;
+  const comicEntries = diaryOn.entries.filter((e) => e.book.id === comic.id);
+  assert.equal(comicEntries.length, 2);
+  assert.equal(comicEntries[0].entry_type, 'progress');
+  assert.equal(comicEntries[0].on_day, '2025-04-05');
+  assert.equal(comicEntries[0].page, 160);
+  assert.equal(comicEntries[0].pages_read, 80);
+
+  const calOn = (await call('GET', '/diary/calendar?month=2025-04')).json;
+  assert.deepEqual(calOn.progress_days, ['2025-04-02', '2025-04-05']);
+  assert.equal(calOn.progress.filter((p) => p.book.id === comic.id).length, 2);
+
+  // Item de guia vinculado à HQ e marcado como lido em 2025-04-05 oculta o progresso daquele dia no Diário e Calendário.
+  const guide = (await call('POST', '/comics/guides', {
+    title: 'Guia Watchmen',
+    items: [{ series_name: 'Watchmen', issue_number: '1', book_id: comic.id }],
+  })).json;
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[0].id}`, { read_at: '2025-04-05' });
+  const diaryAfterGuide = (await call('GET', '/diary?year=2025')).json;
+  assert.equal(diaryAfterGuide.entries.some((e) => e.entry_type === 'progress' && e.book.id === comic.id && e.on_day === '2025-04-05'), false);
+  assert.equal(diaryAfterGuide.entries.some((e) => e.entry_type === 'progress' && e.book.id === comic.id && e.on_day === '2025-04-02'), true);
+  const calAfterGuide = (await call('GET', '/diary/calendar?month=2025-04')).json;
+  assert.deepEqual(calAfterGuide.progress_days, ['2025-04-02']);
+
+  // Com media=book ou comic_mode desligado, progresso de HQ não entra.
+  const diaryBooks = (await call('GET', '/diary?year=2025&media=book')).json;
+  assert.equal(diaryBooks.entries.some((e) => e.book.id === comic.id), false);
+  await call('PUT', '/settings', { comic_mode: false });
+  const diaryOff = (await call('GET', '/diary?year=2025')).json;
+  assert.equal(diaryOff.entries.some((e) => e.book.id === comic.id), false);
+  const calOff = (await call('GET', '/diary/calendar?month=2025-04')).json;
+  assert.equal(calOff.progress.some((p) => p.book.id === comic.id), false);
+});

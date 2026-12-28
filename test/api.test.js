@@ -160,9 +160,18 @@ test('calendário inclui mês só com progresso e preserva todas as conclusões 
   await call('POST', `/books/${b.id}/progress`, { page: 30, on_day: '2024-02-01' });
   await call('POST', `/books/${b.id}/progress`, { page: 70, on_day: '2024-02-29' });
   await call('POST', `/books/${b.id}/progress`, { page: 80, on_day: '2024-03-01' });
-  assert.deepEqual((await calendar('2024-02')).json, {
-    month: '2024-02', finishes: [], progress_days: ['2024-02-01', '2024-02-29'],
-  });
+  const febBefore = (await calendar('2024-02')).json;
+  assert.equal(febBefore.month, '2024-02');
+  assert.deepEqual(febBefore.finishes, []);
+  assert.deepEqual(febBefore.progress_days, ['2024-02-01', '2024-02-29']);
+  assert.deepEqual(
+    febBefore.progress.map(({ book, on_day, page, from_page, pages_read }) => [book.id, on_day, page, from_page, pages_read]),
+    [
+      [a.id, '2024-02-01', 35, 10, 25],
+      [b.id, '2024-02-01', 30, null, null],
+      [b.id, '2024-02-29', 70, 30, 40],
+    ],
+  );
 
   await call('POST', `/books/${a.id}/logs`, { finished_on: '2024-02-29' });
   await call('POST', `/books/${b.id}/logs`, { finished_on: '2024-02-29' });
@@ -173,9 +182,138 @@ test('calendário inclui mês só com progresso e preserva todas as conclusões 
     [a.id, '/covers/isbn/9788535914849', '2024-02-29'],
     [b.id, null, '2024-02-29'],
   ]);
-  assert.deepEqual(month.progress_days, ['2024-02-01', '2024-02-29']);
-  assert.deepEqual((await calendar('2024-03')).json.progress_days, ['2024-03-01']);
-  assert.equal((await call('GET', '/diary?year=2024')).json.entries.length, 3);
+  // O progresso de B em 2024-02-29 e 2024-03-01 fica oculto nos dias em que B foi finalizado.
+  assert.deepEqual(month.progress_days, ['2024-02-01']);
+  assert.deepEqual(month.progress.map(({ book, on_day, page }) => [book.id, on_day, page]), [
+    [a.id, '2024-02-01', 35],
+    [b.id, '2024-02-01', 30],
+  ]);
+  const march = (await calendar('2024-03')).json;
+  assert.deepEqual(march.progress_days, []);
+  assert.deepEqual(march.progress, []);
+  const diary2024 = (await call('GET', '/diary?year=2024')).json;
+  assert.equal(diary2024.entries.filter((e) => e.entry_type !== 'progress').length, 3);
+  assert.deepEqual(
+    diary2024.entries.filter((e) => e.entry_type === 'progress').map(({ book, on_day, page, pages_read }) => [book.id, on_day, page, pages_read]),
+    [
+      [b.id, '2024-02-01', 30, null],
+      [a.id, '2024-02-01', 35, 25],
+      [a.id, '2024-01-31', 10, null],
+    ],
+  );
+});
+
+test('diário agrupa progresso por dia, soma sessões cronometradas e zera referência após conclusão', async () => {
+  const book = await newBook('Diário Progresso Detalhado', { pages: 320 });
+  // Ano exclusivo de progresso (sem nenhuma conclusão) precisa aparecer em diary.years.
+  await call('POST', `/books/${book.id}/progress`, { page: 15, on_day: '2022-12-30' });
+  await call('POST', `/books/${book.id}/progress`, { page: 25, on_day: '2023-07-01', start_page: 0, duration_seconds: 900 });
+  await call('POST', `/books/${book.id}/progress`, { page: 50, on_day: '2023-07-01', start_page: 25, duration_seconds: 1200 });
+  await call('POST', `/books/${book.id}/progress`, { page: 80, on_day: '2023-07-02' });
+  await call('POST', `/books/${book.id}/progress`, { page: 320, on_day: '2023-07-05' });
+  await call('POST', `/books/${book.id}/logs`, { finished_on: '2023-07-05', rating: 8 });
+  // Releitura após conclusão: referência zera (não compara pág. 20 com 320).
+  await call('POST', `/books/${book.id}/progress`, { page: 20, on_day: '2023-07-10' });
+  await call('POST', `/books/${book.id}/progress`, { page: 45, on_day: '2023-07-11' });
+
+  const diaryAll = (await call('GET', '/diary')).json;
+  assert.ok(diaryAll.years.includes(2022));
+  assert.ok(diaryAll.years.includes(2023));
+
+  const diary2022 = (await call('GET', '/diary?year=2022')).json;
+  const only2022 = diary2022.entries.filter((e) => e.book.id === book.id);
+  assert.equal(only2022.length, 1);
+  assert.equal(only2022[0].entry_type, 'progress');
+  assert.equal(only2022[0].page, 15);
+
+  const diary2023 = (await call('GET', '/diary?year=2023')).json;
+  const mine = diary2023.entries.filter((e) => e.book.id === book.id);
+  assert.deepEqual(
+    mine.map((e) => (e.entry_type === 'progress'
+      ? ['progress', e.on_day, e.page, e.from_page, e.pages_read, e.duration_seconds]
+      : ['finish', e.finished_on, e.rating])),
+    [
+      ['progress', '2023-07-11', 45, 20, 25, null],
+      ['progress', '2023-07-10', 20, null, null, null],
+      ['finish', '2023-07-05', 8],
+      ['progress', '2023-07-02', 80, 50, 30, null],
+      ['progress', '2023-07-01', 50, 15, 35, 2100],
+    ],
+  );
+
+  // Estatísticas de livros lidos no ano não somam anotações de progresso.
+  const yearStats2022 = (await call('GET', '/stats?year=2022')).json;
+  assert.equal(yearStats2022.books, 0);
+  const yearStats2023 = (await call('GET', '/stats?year=2023')).json;
+  assert.equal(yearStats2023.books, 1);
+
+  // Mover ou apagar a conclusão de 2023-07-05 revela o progresso daquele dia e marca has_hidden_progress antes.
+  const logRow = diary2023.entries.find((e) => e.book.id === book.id && e.entry_type !== 'progress');
+  assert.equal(logRow.has_hidden_progress, true);
+  await call('PATCH', `/logs/${logRow.id}`, { finished_on: '2023-07-02' });
+  const afterMove = (await call('GET', '/diary?year=2023')).json.entries.filter((e) => e.book.id === book.id);
+  assert.ok(afterMove.some((e) => e.entry_type === 'progress' && e.on_day === '2023-07-05' && e.page === 320));
+  assert.equal(afterMove.some((e) => e.entry_type === 'progress' && e.on_day === '2023-07-02'), false);
+  await call('DELETE', `/logs/${logRow.id}`);
+  const afterDelete = (await call('GET', '/diary?year=2023')).json.entries.filter((e) => e.book.id === book.id);
+  assert.ok(afterDelete.some((e) => e.entry_type === 'progress' && e.on_day === '2023-07-02' && e.page === 80));
+});
+
+test('diário reinicia referência de avanço em conclusão sem data, abandono seguido de quero ler e releitura no mesmo dia', async () => {
+  // 1) Conclusão sem data zera referência da releitura seguinte.
+  const bUndated = await newBook('Sem Data Boundary', { pages: 300 });
+  await call('POST', `/books/${bUndated.id}/progress`, { page: 50, on_day: '2021-03-01' });
+  await call('POST', `/books/${bUndated.id}/logs`, { rating: 8 });
+  await call('POST', `/books/${bUndated.id}/progress`, { page: 80, on_day: '2021-03-10' });
+  const uEntries = (await call('GET', '/diary?year=2021')).json.entries.filter((e) => e.book.id === bUndated.id);
+  const uDay10 = uEntries.find((e) => e.on_day === '2021-03-10');
+  assert.equal(uDay10.page, 80);
+  assert.equal(uDay10.from_page, null);
+  assert.equal(uDay10.pages_read, null);
+
+  // 2) Abandono -> Quero ler -> recomeço zera referência (sem avanço falso +30).
+  const bReset = await newBook('Reset via Want', { pages: 300 });
+  await call('POST', `/books/${bReset.id}/progress`, { page: 50, on_day: '2021-04-01' });
+  await call('PUT', `/books/${bReset.id}/shelf`, { status: 'dropped', on_day: '2021-04-03' });
+  await call('PUT', `/books/${bReset.id}/shelf`, { status: 'want' });
+  await call('POST', `/books/${bReset.id}/progress`, { page: 80, on_day: '2021-04-10' });
+  const rDay10 = (await call('GET', '/diary?year=2021')).json.entries.find((e) => e.book.id === bReset.id && e.on_day === '2021-04-10');
+  assert.equal(rDay10.page, 80);
+  assert.equal(rDay10.from_page, null);
+  assert.equal(rDay10.pages_read, null);
+
+  // 3) Abandono -> Quero ler -> sessão cronometrada de 0 a 30 conta +30 em vez de comparar com 200.
+  const bTimed = await newBook('Reset Timed', { pages: 300 });
+  await call('POST', `/books/${bTimed.id}/progress`, { page: 200, on_day: '2021-05-01' });
+  await call('PUT', `/books/${bTimed.id}/shelf`, { status: 'dropped', on_day: '2021-05-02' });
+  await call('PUT', `/books/${bTimed.id}/shelf`, { status: 'want' });
+  await call('POST', `/books/${bTimed.id}/progress`, { page: 30, on_day: '2021-05-10', start_page: 0, duration_seconds: 1200 });
+  const tDay10 = (await call('GET', '/diary?year=2021')).json.entries.find((e) => e.book.id === bTimed.id && e.on_day === '2021-05-10');
+  assert.equal(tDay10.page, 30);
+  assert.equal(tDay10.from_page, 0);
+  assert.equal(tDay10.pages_read, 30);
+  assert.equal(tDay10.duration_seconds, 1200);
+
+  // 4) Conclusão e releitura no mesmo dia (pág. 20), seguido de pág. 50 no dia seguinte -> +30.
+  const bSameDay = await newBook('Mesmo Dia Releitura', { pages: 300 });
+  await call('POST', `/books/${bSameDay.id}/progress`, { page: 200, on_day: '2021-06-05' });
+  await call('POST', `/books/${bSameDay.id}/logs`, { finished_on: '2021-06-05', rating: 9 });
+  await call('POST', `/books/${bSameDay.id}/progress`, { page: 20, on_day: '2021-06-05' });
+  await call('POST', `/books/${bSameDay.id}/progress`, { page: 50, on_day: '2021-06-06' });
+  const sDay6 = (await call('GET', '/diary?year=2021')).json.entries.find((e) => e.book.id === bSameDay.id && e.on_day === '2021-06-06');
+  assert.equal(sDay6.page, 50);
+  assert.equal(sDay6.from_page, 20);
+  assert.equal(sDay6.pages_read, 30);
+
+  // 5) Abandonar e retomar direto (sem passar por quero ler) preserva continuidade da leitura.
+  const bResume = await newBook('Retomada Direta', { pages: 300 });
+  await call('POST', `/books/${bResume.id}/progress`, { page: 50, on_day: '2021-07-01' });
+  await call('PUT', `/books/${bResume.id}/shelf`, { status: 'dropped', on_day: '2021-07-02' });
+  await call('PUT', `/books/${bResume.id}/shelf`, { status: 'reading', on_day: '2021-07-05' });
+  await call('POST', `/books/${bResume.id}/progress`, { page: 85, on_day: '2021-07-06' });
+  const dResume = (await call('GET', '/diary?year=2021')).json.entries.find((e) => e.book.id === bResume.id && e.on_day === '2021-07-06');
+  assert.equal(dResume.from_page, 50);
+  assert.equal(dResume.pages_read, 35);
 });
 
 test('Home e livro usam o último registro diário para calcular o avanço líquido recente', async () => {

@@ -286,6 +286,7 @@ export function addProgress(bookId, body) {
     ).run(bookId, page, day, startPage, seconds, createdAt);
     const result = presentBook(getBookRow(bookId));
     const bounds = progressBounds(result);
+    result.progress_id = id;
     result.progress_entry = result.status === 'reading'
       && isProgressInBounds({ on_day: day, created_at: createdAt }, bounds)
       ? { id, page, on_day: day, duration_seconds: seconds }

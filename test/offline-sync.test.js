@@ -520,7 +520,7 @@ test('patchDataWithConfirmed atualiza cache em memória sem perder a mudança co
   assert.equal(memory.get('/profile').data.counts.reading, cachedProfile.counts.reading + 1);
 });
 
-test('a fila invalida previsões antigas e marca o calendário só após a confirmação', () => {
+test('a fila invalida previsões antigas e projeta progresso pendente e confirmado no Diário e Calendário', () => {
   const book = {
     id: 'm_ritmo', status: 'reading', started_on: '2026-11-20', current_page: 55,
     reading_estimate: { pages_per_day: 10, days_left: 15 },
@@ -529,7 +529,7 @@ test('a fila invalida previsões antigas e marca o calendário só após a confi
   const bookPath = `/books/${book.id}`;
   const operation = { kind: 'progress', op_id: 'local-progress', book_id: book.id, payload: { page: 70, on_day: '2026-11-23' } };
   const entry = { id: 2, page: 70, on_day: '2026-11-23' };
-  const { reading_estimate, ...confirmed } = { ...book, current_page: 70, progress_entry: entry };
+  const { reading_estimate, ...confirmed } = { ...book, current_page: 70, progress_id: 2, progress_entry: entry };
   const calendarPath = '/diary/calendar?month=2026-11';
   const calendar = { month: '2026-11', finishes: [], progress_days: ['2026-11-22'] };
 
@@ -540,15 +540,83 @@ test('a fila invalida previsões antigas e marca o calendário só após a confi
   const saved = patchDataWithConfirmed(bookPath, { book, progress }, operation, confirmed);
   assert.equal(saved.book.reading_estimate, null);
   assert.equal(saved.book.progress_entry, undefined);
+  assert.equal(saved.book.progress_id, undefined);
   assert.deepEqual(saved.progress.map(({ id }) => id), [2, 1]);
   assert.deepEqual(applyPendingToPath(bookPath, saved, [operation]).progress, saved.progress);
   assert.deepEqual(patchDataWithConfirmed(bookPath, saved, operation, confirmed).progress, saved.progress);
-  assert.equal(applyPendingToPath(calendarPath, calendar, [operation]), calendar);
+
+  // Calendário também projeta progresso pendente e mantém idempotência após confirmação.
+  const pendingCal = applyPendingToPath(calendarPath, calendar, [operation]);
+  assert.deepEqual(pendingCal.progress_days, ['2026-11-22', '2026-11-23']);
   const patched = patchDataWithConfirmed(calendarPath, calendar, operation, confirmed);
   assert.deepEqual(patched.progress_days, ['2026-11-22', '2026-11-23']);
   assert.equal(patchDataWithConfirmed(calendarPath, patched, operation, confirmed), patched);
   assert.equal(patchDataWithConfirmed('/diary/calendar?month=2026-10', calendar, operation, confirmed), calendar);
   assert.ok(affectedPathsForOp(operation).includes(calendarPath));
+  assert.ok(affectedPathsForOp(operation).includes('/diary'));
+  assert.ok(affectedPathsForOp(operation).includes('/diary?year=2026'));
+
+  // Com array progress presente no calendário, projeção pendente e confirmação mantêm Lista e Calendário coerentes.
+  const opWithSnap = { ...operation, book_snapshot: { ...book, title: 'Ritmo' } };
+  const detailedCalendar = { month: '2026-11', finishes: [], progress_days: ['2026-11-22'], progress: [] };
+  const pendingDetail = applyPendingToPath(calendarPath, detailedCalendar, [opWithSnap]);
+  assert.deepEqual(pendingDetail.progress_days, ['2026-11-22', '2026-11-23']);
+  assert.equal(pendingDetail.progress.length, 1);
+  assert.equal(pendingDetail.progress[0].page, 70);
+  assert.equal(pendingDetail.progress[0].pages_read, 15);
+  assert.equal(pendingDetail.progress[0].pending, true);
+  const patchedDetail = patchDataWithConfirmed(calendarPath, detailedCalendar, opWithSnap, confirmed);
+  assert.deepEqual(patchedDetail.progress_days, ['2026-11-22', '2026-11-23']);
+  assert.equal(patchedDetail.progress.length, 1);
+  assert.equal(patchedDetail.progress[0].page, 70);
+  assert.equal(patchedDetail.progress[0].pages_read, 15);
+  assert.equal(patchedDetail.progress[0].pending, undefined);
+  assert.equal(patchDataWithConfirmed(calendarPath, patchedDetail, opWithSnap, confirmed), patchedDetail);
+  assert.equal(applyPendingToPath(calendarPath, patchedDetail, [opWithSnap]), patchedDetail);
+
+  // Correção para trás (100 -> 90) e depois para frente (120) no mesmo dia preserva baseline_page=100 (+20).
+  const baseDiary = {
+    years: [2026],
+    entries: [{
+      id: `progress:${book.id}:2026-11-23`, entry_type: 'progress', progress_id: 1, on_day: '2026-11-23',
+      page: 90, baseline_page: 100, from_page: null, pages_read: null, duration_seconds: null,
+      book: { ...book, title: 'Ritmo', current_page: 90 },
+    }],
+  };
+  const forwardOp = { kind: 'progress', op_id: 'fwd-op', book_id: book.id, book_snapshot: { ...book, title: 'Ritmo', current_page: 90 }, payload: { page: 120, on_day: '2026-11-23' } };
+  const diaryFwd = applyPendingToPath('/diary', baseDiary, [forwardOp]);
+  assert.equal(diaryFwd.entries[0].page, 120);
+  assert.equal(diaryFwd.entries[0].from_page, 100);
+  assert.equal(diaryFwd.entries[0].pages_read, 20);
+
+  // Apagar única conclusão de um ano com progresso oculto no mesmo dia não poda o ano da lista de chips.
+  const hiddenYearDiary = {
+    years: [2026, 2025],
+    entries: [{ id: 99, finished_on: '2026-11-23', has_hidden_progress: true, book: { ...book, title: 'Ritmo' } }],
+  };
+  const delHidden = { kind: 'delete_log', op_id: 'del-99', target_id: 99, book_id: book.id, meta: { finished_on: '2026-11-23' } };
+  assert.deepEqual(applyPendingToPath('/diary', hiddenYearDiary, [delHidden]).years, [2026, 2025]);
+
+  // Concluir o livro no mesmo dia remove o progresso duplicado do calendário e do diário.
+  const finishSameDayOp = {
+    kind: 'log', op_id: 'finish-same-day', book_id: book.id,
+    book_snapshot: { ...book, title: 'Ritmo' },
+    payload: { finished_on: '2026-11-23', rating: 8 },
+  };
+  const calFinished = applyPendingToPath(calendarPath, patchedDetail, [finishSameDayOp]);
+  assert.deepEqual(calFinished.progress, []);
+  assert.deepEqual(calFinished.progress_days, ['2026-11-22']);
+  assert.equal(calFinished.finishes.length, 1);
+
+  const diaryPending = applyPendingToPath('/diary', { years: [], entries: [] }, [opWithSnap]);
+  assert.deepEqual(diaryPending.years, [2026]);
+  assert.equal(diaryPending.entries.length, 1);
+  assert.equal(diaryPending.entries[0].entry_type, 'progress');
+  assert.equal(diaryPending.entries[0].page, 70);
+  assert.equal(diaryPending.entries[0].pending, true);
+  const diaryAfterFinish = applyPendingToPath('/diary', diaryPending, [finishSameDayOp]);
+  assert.equal(diaryAfterFinish.entries.length, 1);
+  assert.notEqual(diaryAfterFinish.entries[0].entry_type, 'progress');
 
   const shelf = { kind: 'shelf', book_id: book.id, payload: { started_on: '2026-11-23' } };
   assert.deepEqual(applyPendingToPath(bookPath, { book, progress }, [shelf]).progress, []);
@@ -775,11 +843,18 @@ test('registrar leitura offline projeta em todas as telas, sobrevive a recarrega
 
   const diaryAll = applyPendingToPath('/diary', initialDiary, items);
   assert.ok(diaryAll.years.includes(year));
-  assert.equal(diaryAll.entries[0].book.id, book.id);
-  assert.equal(diaryAll.entries[0].pending, true);
+  const pendingFinish = diaryAll.entries.find((e) => e.book.id === book.id && e.entry_type !== 'progress');
+  const pendingProg = diaryAll.entries.find((e) => e.book.id === book.id && e.entry_type === 'progress' && e.on_day === `${year}-11-14`);
+  assert.ok(pendingFinish);
+  assert.equal(pendingFinish.pending, true);
+  assert.ok(pendingProg);
+  assert.equal(pendingProg.page, 300);
+  assert.equal(pendingProg.pages_read, 180);
+  assert.equal(pendingProg.pending, true);
 
   const diaryYear = applyPendingToPath(`/diary?year=${year}`, initialDiaryYear, items);
-  assert.equal(diaryYear.entries[0].book.id, book.id);
+  assert.ok(diaryYear.entries.some((e) => e.book.id === book.id && e.entry_type !== 'progress' && e.finished_on === finishDay));
+  assert.ok(diaryYear.entries.some((e) => e.book.id === book.id && e.entry_type === 'progress' && e.on_day === `${year}-11-14`));
 
   const cal = applyPendingToPath(`/diary/calendar?month=${finishMonth}`, initialCalendar, items);
   assert.ok(cal.finishes.some((f) => f.book.id === book.id && f.finished_on === finishDay));
@@ -815,8 +890,10 @@ test('registrar leitura offline projeta em todas as telas, sobrevive a recarrega
   assert.equal(cache.get(`/books/${book.id}`).book.status, 'read');
   assert.equal(cache.get(`/books/${book.id}`).logs.length, 1);
   assert.equal(cache.get(`/books/${book.id}`).logs[0].pending, undefined);
-  assert.equal(cache.get('/diary').entries.filter((e) => e.book.id === book.id).length, 1);
+  assert.equal(cache.get('/diary').entries.filter((e) => e.book.id === book.id && e.entry_type !== 'progress').length, 1);
+  assert.equal(cache.get('/diary').entries.filter((e) => e.book.id === book.id && e.entry_type === 'progress').length, 2);
   assert.equal(cache.get(`/diary/calendar?month=${finishMonth}`).finishes.filter((f) => f.book.id === book.id).length, 1);
+  assert.equal(cache.get(`/diary/calendar?month=${finishMonth}`).progress.filter((p) => p.book.id === book.id).length, 2);
   assert.equal(cache.get(`/collections/${col.id}`).read, 1);
   assert.equal(cache.get('/profile').counts.books, initialProfile.counts.books + 1);
 
@@ -833,6 +910,85 @@ test('registrar leitura offline projeta em todas as telas, sobrevive a recarrega
   assert.equal(liveBook.logs[0].review, 'Excelente final.');
   assert.ok(affectedPathsForOp(confirmedLogOp).includes(`/diary?year=${year}`));
   assert.ok(affectedPathsForOp(confirmedLogOp).includes(`/diary/calendar?month=${finishMonth}`));
+});
+
+test('confirmação perdida com duração não dobra no Diário/Calendário nem sobrescreve avanço mais novo de outro aparelho', async () => {
+  const book = await createBook('Sessão Perdida', { pages: 300 });
+  const day = '2026-08-14';
+  const month = '2026-08';
+  const opId = 'lost-timer-op-1';
+
+  // Servidor gravou a sessão cronometrada de 1800s (pág. 50), mas a resposta se perdeu.
+  const firstRes = (await apiJson('POST', `/books/${book.id}/progress`, {
+    op_id: opId,
+    page: 50,
+    on_day: day,
+    start_page: 20,
+    duration_seconds: 1800,
+  })).json;
+  assert.ok(Number.isInteger(firstRes.progress_id));
+
+  // Cliente recarregou /diary e /diary/calendar do servidor enquanto a op ainda está na fila.
+  const serverDiary = (await apiJson('GET', '/diary?year=2026')).json;
+  const serverCal = (await apiJson('GET', `/diary/calendar?month=${month}`)).json;
+  const serverRow = serverDiary.entries.find((e) => e.id === `progress:${book.id}:${day}`);
+  assert.ok(serverRow.confirmed_op_ids.includes(opId));
+  assert.equal(serverRow.duration_seconds, 1800);
+
+  const queuedOp = {
+    kind: 'progress',
+    op_id: opId,
+    book_id: book.id,
+    book_snapshot: { ...book, status: 'reading', current_page: 20 },
+    payload: { page: 50, on_day: day, start_page: 20, duration_seconds: 1800 },
+  };
+
+  // Enquanto pendente na fila: não dobra 1800 -> 3600 nem marca pending na Lista ou Calendário.
+  const projDiary = applyPendingToPath('/diary?year=2026', serverDiary, [queuedOp]);
+  const projDiaryRow = projDiary.entries.find((e) => e.id === `progress:${book.id}:${day}`);
+  assert.equal(projDiaryRow.duration_seconds, 1800);
+  assert.equal(projDiaryRow.pending, undefined);
+
+  const projCal = applyPendingToPath(`/diary/calendar?month=${month}`, serverCal, [queuedOp]);
+  const projCalRow = projCal.progress.find((e) => e.id === `progress:${book.id}:${day}`);
+  assert.equal(projCalRow.duration_seconds, 1800);
+  assert.equal(projCalRow.pending, undefined);
+
+  // Ao reenviar (replay idempotente): patchDataWithConfirmed também não dobra a duração.
+  const replayed = (await apiJson('POST', `/books/${book.id}/progress`, {
+    op_id: opId,
+    page: 50,
+    on_day: day,
+    start_page: 20,
+    duration_seconds: 1800,
+  })).json;
+  const confDiary = patchDataWithConfirmed('/diary?year=2026', serverDiary, queuedOp, replayed);
+  assert.equal(confDiary.entries.find((e) => e.id === `progress:${book.id}:${day}`).duration_seconds, 1800);
+  const confCal = patchDataWithConfirmed(`/diary/calendar?month=${month}`, serverCal, queuedOp, replayed);
+  assert.equal(confCal.progress.find((e) => e.id === `progress:${book.id}:${day}`).duration_seconds, 1800);
+
+  // Outro aparelho anotou pág. 90 depois; reenvio da op antiga (pág. 50) não regride pág. 90 nem dobra duração,
+  // mesmo se confirmed_op_ids já tiver sido podado de sync_ops (guarda por progress_id).
+  await apiJson('POST', `/books/${book.id}/progress`, { page: 90, on_day: day });
+  const newerDiary = (await apiJson('GET', '/diary?year=2026')).json;
+  const newerCal = (await apiJson('GET', `/diary/calendar?month=${month}`)).json;
+  const prunedDiary = {
+    ...newerDiary,
+    entries: newerDiary.entries.map((e) => (e.id === `progress:${book.id}:${day}` ? { ...e, confirmed_op_ids: undefined } : e)),
+  };
+  const prunedCal = {
+    ...newerCal,
+    progress: newerCal.progress.map((e) => (e.id === `progress:${book.id}:${day}` ? { ...e, confirmed_op_ids: undefined } : e)),
+  };
+  const afterReplayDiary = patchDataWithConfirmed('/diary?year=2026', prunedDiary, queuedOp, replayed);
+  const afterReplayDiaryRow = afterReplayDiary.entries.find((e) => e.id === `progress:${book.id}:${day}`);
+  assert.equal(afterReplayDiaryRow.page, 90);
+  assert.equal(afterReplayDiaryRow.duration_seconds, 1800);
+
+  const afterReplayCal = patchDataWithConfirmed(`/diary/calendar?month=${month}`, prunedCal, queuedOp, replayed);
+  const afterReplayCalRow = afterReplayCal.progress.find((e) => e.id === `progress:${book.id}:${day}`);
+  assert.equal(afterReplayCalRow.page, 90);
+  assert.equal(afterReplayCalRow.duration_seconds, 1800);
 });
 
 test('editar e apagar registros do diário offline trata encadeamento, conflito 409 e resposta perdida', async () => {

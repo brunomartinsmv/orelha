@@ -1469,6 +1469,105 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
     ctx.harness.resetRender();
     DiarySection({});
     assert.equal(ctx.fetchedPaths[0], '/diary');
+    ctx.harness.unmount();
+
+    // 5) DiarySection: exibe progresso na Lista (sem somar nas conclusões), filtra "Concluídas" e abre detalhe no Calendário.
+    ctx.fetchMap.set('/diary', {
+      years: [2026],
+      entries: [
+        {
+          id: 'progress:b2:2026-06-12',
+          entry_type: 'progress',
+          progress_id: 9,
+          on_day: '2026-06-12',
+          page: 85,
+          from_page: 50,
+          pages_read: 35,
+          duration_seconds: null,
+          book: { id: 'b2', title: 'Livro em Andamento', pages: 300, media_type: 'book' },
+        },
+        {
+          id: 42,
+          finished_on: '2026-06-10',
+          rating: 8,
+          book: { id: 'b1', title: 'Livro Concluído', pages: 200, media_type: 'book' },
+        },
+      ],
+    });
+    ctx.fetchMap.set('/diary/calendar?month=2026-06', {
+      month: '2026-06',
+      finishes: [{ id: 42, finished_on: '2026-06-10', book: { id: 'b1', title: 'Livro Concluído', media_type: 'book' } }],
+      progress_days: ['2026-06-12'],
+      progress: [
+        {
+          id: 'progress:b2:2026-06-12',
+          entry_type: 'progress',
+          progress_id: 9,
+          on_day: '2026-06-12',
+          page: 85,
+          from_page: 50,
+          pages_read: 35,
+          duration_seconds: null,
+          pending: true,
+          book: { id: 'b2', title: 'Livro em Andamento', pages: 300, media_type: 'book' },
+        },
+      ],
+    });
+    ctx.harness = makeHarness();
+    ctx.harness.resetRender();
+    let richDiary = DiarySection({});
+    const listText = textOf(richDiary);
+    assert.match(listText, /1 leitura/);
+    assert.match(listText, /1 livro/);
+    assert.match(listText, /Livro em Andamento/);
+    assert.match(listText, /pág\. 85 de 300 · \+35 págs\./);
+
+    // Filtro "Concluídas" oculta a linha de progresso e preserva a conclusão.
+    let onlyFinishedBtn = null;
+    walk(richDiary, (n) => { if (n.type === 'button' && textOf(n) === 'Concluídas') onlyFinishedBtn = n; });
+    assert.ok(onlyFinishedBtn);
+    onlyFinishedBtn.props.onClick();
+    ctx.harness.resetRender();
+    richDiary = DiarySection({});
+    assert.doesNotMatch(textOf(richDiary), /Livro em Andamento/);
+    assert.match(textOf(richDiary), /Livro Concluído/);
+
+    // Alterna para Calendário e toca no dia 12 para ver o detalhe do progresso (inclusive estado pendente e aria-label).
+    let calBtn = null;
+    walk(richDiary, (n) => { if (n.type === 'button' && textOf(n) === 'Calendário') calBtn = n; });
+    assert.ok(calBtn);
+    calBtn.props.onClick();
+    ctx.harness.resetRender();
+    const calDiary = DiarySection({});
+    let diaryCalNode = null;
+    walk(calDiary, (n) => { if (typeof n.type === 'function' && n.type.name === 'DiaryCalendar') diaryCalNode = n; });
+    assert.ok(diaryCalNode);
+    const diaryCalTree = diaryCalNode.type(diaryCalNode.props);
+    let calGridNode = null;
+    walk(diaryCalTree, (n) => { if (typeof n.type === 'function' && n.type.name === 'CalendarGrid') calGridNode = n; });
+    assert.ok(calGridNode);
+    ctx.harness = makeHarness();
+    ctx.harness.resetRender();
+    let gridTree = calGridNode.type(calGridNode.props);
+    let day12Btn = null;
+    walk(gridTree, (n) => {
+      if (n.type === 'button' && n.props?.class === 'calendar-day-btn' && n.props?.['data-date'] === '2026-06-12') {
+        day12Btn = n;
+      }
+    });
+    assert.ok(day12Btn);
+    assert.match(day12Btn.props['aria-label'], /1 livro com progresso/);
+    day12Btn.props.onClick();
+    ctx.harness.resetRender();
+    gridTree = calGridNode.type(calGridNode.props);
+    let detailNode = null;
+    walk(gridTree, (n) => { if (typeof n.type === 'function' && n.type.name === 'CalendarDayDetail') detailNode = n; });
+    assert.ok(detailNode);
+    const detailTree = detailNode.type(detailNode.props);
+    const detailText = textOf(detailTree);
+    assert.match(detailText, /Livro em Andamento/);
+    assert.match(detailText, /pág\. 85 de 300 · \+35 págs\./);
+    assert.match(detailText, /aguardando sincronização/);
   } finally {
     ctx.harness.unmount();
     delete globalThis.__ORELHA_VIEW_TEST__;
