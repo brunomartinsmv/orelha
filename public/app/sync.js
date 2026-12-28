@@ -483,6 +483,112 @@ function applyDeleteLogToHome(data, op) {
   return { ...data, recent: recentChanged ? filtered : data.recent, goal };
 }
 
+function diaryEntryDate(entry) {
+  return entry.finished_on || entry.on_day || entry.created_at || '';
+}
+
+function diaryEntryRank(entry) {
+  return entry.entry_type === 'progress' ? 2 : entry.entry_type === 'guide' ? 1 : 0;
+}
+
+function sortDiaryEntries(entries) {
+  return [...entries].sort((a, b) => {
+    const ka = diaryEntryDate(a);
+    const kb = diaryEntryDate(b);
+    if (ka !== kb) return kb.localeCompare(ka);
+    const ra = diaryEntryRank(a);
+    const rb = diaryEntryRank(b);
+    if (ra !== rb) return ra - rb;
+    if (!!a.pending !== !!b.pending) return a.pending ? -1 : 1;
+    if (a.entry_type === 'progress' && b.entry_type === 'progress') {
+      return (b.progress_id ?? 0) - (a.progress_id ?? 0);
+    }
+    return String(b.id).localeCompare(String(a.id), undefined, { numeric: true });
+  });
+}
+
+function sortCalendarProgress(entries) {
+  return [...entries].sort((a, b) => (a.on_day !== b.on_day
+    ? a.on_day.localeCompare(b.on_day)
+    : (a.progress_id ?? 0) - (b.progress_id ?? 0)));
+}
+
+function hasConfirmedOp(entry, opId) {
+  if (!entry || !opId) return false;
+  if (entry.confirmed_op_id === opId) return true;
+  return Array.isArray(entry.confirmed_op_ids) && entry.confirmed_op_ids.includes(opId);
+}
+
+function buildDiaryProgressRow(existing, op, book, { pending = false, progressId = null } = {}) {
+  const day = op.payload.on_day;
+  const page = op.payload.page;
+  const alreadyApplied = hasConfirmedOp(existing, op.op_id) || existing?.op_id === op.op_id;
+  let baseline = existing ? (existing.baseline_page ?? existing.from_page ?? null) : null;
+  if (!existing) {
+    if (op.payload.start_page != null) baseline = op.payload.start_page;
+    else if (op.book_snapshot?.status === 'reading' && op.book_snapshot.current_page != null) {
+      baseline = op.book_snapshot.current_page;
+    }
+  }
+  const pagesRead = baseline != null && page > baseline ? page - baseline : null;
+  const fromPage = pagesRead != null ? baseline : null;
+  const durationSeconds = op.payload.duration_seconds
+    ? (alreadyApplied ? (existing?.duration_seconds ?? op.payload.duration_seconds) : (existing?.duration_seconds || 0) + op.payload.duration_seconds)
+    : (existing?.duration_seconds ?? null);
+  const confirmedIds = !pending && op.op_id
+    ? [...new Set([...(existing?.confirmed_op_ids || []), ...(existing?.confirmed_op_id ? [existing.confirmed_op_id] : []), op.op_id])]
+    : existing?.confirmed_op_ids;
+  const row = {
+    ...(existing || {}),
+    id: `progress:${op.book_id}:${day}`,
+    entry_type: 'progress',
+    progress_id: progressId ?? existing?.progress_id ?? null,
+    on_day: day,
+    page,
+    baseline_page: baseline,
+    from_page: fromPage,
+    pages_read: pagesRead,
+    duration_seconds: durationSeconds,
+    book,
+    ...(pending ? { op_id: op.op_id, pending: true } : { confirmed_op_id: op.op_id }),
+    ...(confirmedIds?.length ? { confirmed_op_ids: confirmedIds } : {}),
+  };
+  if (!pending) {
+    delete row.pending;
+    delete row.op_id;
+  }
+  return row;
+}
+
+function hasDiaryFinishOnDay(entries, bookId, day) {
+  return Array.isArray(entries) && entries.some((e) => (
+    e.entry_type !== 'progress' && e.finished_on === day && (e.book?.id === bookId || e.book_id === bookId)
+  ));
+}
+
+function applyProgressToDiary(data, yearFilter, op, { pending = false, serverResult = null, progressId = null } = {}) {
+  const day = op.payload?.on_day;
+  if (!data || !day) return data;
+  if (hasDiaryFinishOnDay(data.entries, op.book_id, day)) return data;
+  const y = Number(day.slice(0, 4));
+  const years = addYearDesc(data.years, y);
+  if (yearFilter && String(yearFilter) !== String(y)) return years === data.years ? data : { ...data, years };
+  if (!Array.isArray(data.entries)) return years === data.years ? data : { ...data, years };
+  const id = `progress:${op.book_id}:${day}`;
+  const existing = data.entries.find((e) => e.id === id);
+  if (hasConfirmedOp(existing, op.op_id)) return years === data.years ? data : { ...data, years };
+  if (!pending && progressId != null && existing?.progress_id != null && progressId <= existing.progress_id) {
+    return years === data.years ? data : { ...data, years };
+  }
+  const book = serverResult
+    ? mergeConfirmedBook(existing?.book || op.book_snapshot, serverResult, 'progress')
+    : (existing?.book ? applyBookOp(existing.book, op) : (op.book_snapshot ? applyBookOp(op.book_snapshot, op) : null));
+  if (!book) return years === data.years ? data : { ...data, years };
+  const row = buildDiaryProgressRow(existing, op, book, { pending, progressId });
+  const entries = sortDiaryEntries([...data.entries.filter((e) => e.id !== id), row]);
+  return { ...data, years, entries };
+}
+
 function applyLogToDiary(data, yearFilter, op, logRow) {
   if (!data || !logRow.finished_on) return data;
   const y = Number(logRow.finished_on.slice(0, 4));
@@ -490,9 +596,14 @@ function applyLogToDiary(data, yearFilter, op, logRow) {
   if (yearFilter && String(yearFilter) !== String(y)) return years === data.years ? data : { ...data, years };
   const book = op.book_snapshot ? applyBookOp(op.book_snapshot, op) : null;
   if (!book || !Array.isArray(data.entries)) return years === data.years ? data : { ...data, years };
-  const entries = upsertLogList(data.entries, { ...logRow, book });
-  if (entries === data.entries && years === data.years) return data;
-  return { ...data, years, entries };
+  const progressId = `progress:${op.book_id}:${logRow.finished_on}`;
+  const filtered = data.entries.filter((e) => e.id !== progressId);
+  const hidProgress = filtered.length !== data.entries.length;
+  const nextLog = { ...logRow, book, ...(hidProgress ? { has_hidden_progress: true } : {}) };
+  const base = hasLog(filtered, logRow) ? filtered : sortDiaryEntries([...filtered.filter((e) => e.id !== logRow.id), nextLog]);
+  const entriesChanged = base !== data.entries && (hidProgress || !hasLog(filtered, logRow));
+  if (!entriesChanged && years === data.years) return data;
+  return { ...data, years, entries: base };
 }
 
 function applyUpdateLogToDiary(data, yearFilter, op, updatedRow) {
@@ -510,8 +621,14 @@ function applyUpdateLogToDiary(data, yearFilter, op, updatedRow) {
       const baseBook = existing?.book || op.book_snapshot;
       const book = baseBook ? applyBookOp(baseBook, op) : null;
       if (book) {
-        const without = existing ? data.entries.filter((e) => e.id !== op.target_id) : data.entries;
-        entries = sortLogs([...without, { ...(existing || {}), ...updatedRow, book }]);
+        const progressId = `progress:${op.book_id}:${updatedRow.finished_on}`;
+        const hidProgress = data.entries.some((e) => e.id === progressId);
+        const sameDate = existing?.finished_on === updatedRow.finished_on;
+        const without = data.entries.filter((e) => e.id !== op.target_id && e.id !== progressId);
+        const nextRow = { ...(existing || {}), ...updatedRow, book };
+        if (hidProgress || (sameDate && existing?.has_hidden_progress)) nextRow.has_hidden_progress = true;
+        else delete nextRow.has_hidden_progress;
+        entries = sortDiaryEntries([...without, nextRow]);
         entriesChanged = true;
       } else if (existing) {
         entries = data.entries.filter((e) => e.id !== op.target_id);
@@ -525,8 +642,8 @@ function applyUpdateLogToDiary(data, yearFilter, op, updatedRow) {
     entries = data.entries.filter((e) => e.id !== op.target_id);
     entriesChanged = true;
   }
-  if (Array.isArray(years) && prevYear && prevYear !== nextYear) {
-    if (!yearFilter && !entries.some((e) => yearOf(e.finished_on) === prevYear)) {
+  if (Array.isArray(years) && prevYear && prevYear !== nextYear && !existing?.has_hidden_progress) {
+    if (!yearFilter && !entries.some((e) => yearOf(diaryEntryDate(e)) === prevYear)) {
       years = removeYear(years, prevYear);
     } else if (yearFilter && String(yearFilter) === prevYear && entriesChanged && entries.length === 0) {
       years = removeYear(years, prevYear);
@@ -538,12 +655,13 @@ function applyUpdateLogToDiary(data, yearFilter, op, updatedRow) {
 
 function applyDeleteLogToDiary(data, yearFilter, op) {
   if (!data || !Array.isArray(data.entries)) return data;
+  const existing = data.entries.find((e) => e.id === op.target_id);
   const entries = data.entries.filter((e) => e.id !== op.target_id);
   const entriesChanged = entries.length !== data.entries.length;
   let years = data.years;
-  if (Array.isArray(years)) {
+  if (Array.isArray(years) && !existing?.has_hidden_progress) {
     const deletedYear = yearOf(op.meta?.finished_on);
-    if (!yearFilter && deletedYear && !entries.some((e) => yearOf(e.finished_on) === deletedYear)) {
+    if (!yearFilter && deletedYear && !entries.some((e) => yearOf(diaryEntryDate(e)) === deletedYear)) {
       years = removeYear(years, deletedYear);
     } else if (yearFilter && entriesChanged && entries.length === 0) {
       years = removeYear(years, yearFilter);
@@ -553,12 +671,65 @@ function applyDeleteLogToDiary(data, yearFilter, op) {
   return { ...data, years, entries: entriesChanged ? entries : data.entries };
 }
 
+function pruneCalendarProgressForFinish(data, bookId, finishedOn) {
+  if (!finishedOn || !Array.isArray(data.progress)) return { progress: data.progress, progress_days: data.progress_days };
+  const progressId = `progress:${bookId}:${finishedOn}`;
+  const nextProgress = data.progress.filter((p) => p.id !== progressId);
+  if (nextProgress.length === data.progress.length) {
+    return { progress: data.progress, progress_days: data.progress_days };
+  }
+  let nextDays = data.progress_days;
+  if (Array.isArray(nextDays) && !nextProgress.some((p) => p.on_day === finishedOn)) {
+    nextDays = nextDays.filter((d) => d !== finishedOn);
+  }
+  return { progress: nextProgress, progress_days: nextDays };
+}
+
+function applyProgressToCalendar(data, month, op, { pending = false, serverResult = null, progressId = null } = {}) {
+  const day = op.payload?.on_day;
+  if (!data || day?.slice(0, 7) !== month) return data;
+  if (Array.isArray(data.finishes) && data.finishes.some((f) => f.finished_on === day && f.book?.id === op.book_id)) {
+    return data;
+  }
+  const id = `progress:${op.book_id}:${day}`;
+  const existing = Array.isArray(data.progress) ? data.progress.find((e) => e.id === id) : null;
+  const alreadyConfirmed = hasConfirmedOp(existing, op.op_id)
+    || (!pending && progressId != null && existing?.progress_id != null && progressId <= existing.progress_id);
+
+  let progressDays = data.progress_days;
+  let daysChanged = false;
+  if (Array.isArray(progressDays) && !progressDays.includes(day)) {
+    progressDays = [...progressDays, day].sort();
+    daysChanged = true;
+  }
+  let progress = data.progress;
+  let progressChanged = false;
+  if (Array.isArray(progress) && !alreadyConfirmed) {
+    const book = serverResult
+      ? mergeConfirmedBook(existing?.book || op.book_snapshot, serverResult, 'progress')
+      : (existing?.book ? applyBookOp(existing.book, op) : (op.book_snapshot ? applyBookOp(op.book_snapshot, op) : null));
+    if (book) {
+      const row = buildDiaryProgressRow(existing, op, book, { pending, progressId });
+      progress = sortCalendarProgress([...progress.filter((e) => e.id !== id), row]);
+      progressChanged = true;
+    }
+  }
+  if (!daysChanged && !progressChanged) return data;
+  return {
+    ...data,
+    ...(daysChanged ? { progress_days: progressDays } : {}),
+    ...(progressChanged ? { progress } : {}),
+  };
+}
+
 function applyLogToCalendar(data, month, op, logRow) {
   if (!data || !Array.isArray(data.finishes) || logRow.finished_on?.slice(0, 7) !== month) return data;
   const book = op.book_snapshot ? applyBookOp(op.book_snapshot, op) : null;
   if (!book) return data;
+  const pruned = pruneCalendarProgressForFinish(data, op.book_id, logRow.finished_on);
   return {
     ...data,
+    ...pruned,
     finishes: upsertCalendarFinish(data.finishes, {
       id: logRow.id,
       ...(logRow.op_id ? { op_id: logRow.op_id } : {}),
@@ -577,7 +748,8 @@ function applyUpdateLogToCalendar(data, month, op, finishedOn, id = op.target_id
   if (finishedOn?.slice(0, 7) === month) {
     const baseBook = existing?.book || op.book_snapshot;
     const book = baseBook ? applyBookOp(baseBook, op) : null;
-    return { ...data, finishes: book ? upsertCalendarFinish(without, { id, finished_on: finishedOn, book }) : without };
+    const pruned = book ? pruneCalendarProgressForFinish(data, op.book_id, finishedOn) : { progress: data.progress, progress_days: data.progress_days };
+    return { ...data, ...pruned, finishes: book ? upsertCalendarFinish(without, { id, finished_on: finishedOn, book }) : without };
   }
   return without.length !== data.finishes.length ? { ...data, finishes: without } : data;
 }
@@ -936,7 +1108,9 @@ export function applyPendingToPath(path, data, items) {
         next = applyQuoteOpToHome(next, op);
       }
     } else if (parsed.route === 'diary') {
-      if (op.kind === 'log') {
+      if (op.kind === 'progress') {
+        next = applyProgressToDiary(next, parsed.year, op, { pending: true });
+      } else if (op.kind === 'log') {
         next = applyLogToDiary(next, parsed.year, op, pendingLogRow(op));
       } else if (op.kind === 'update_log') {
         next = applyUpdateLogToDiary(next, parsed.year, op, applyUpdateLogRow({ id: op.target_id }, op));
@@ -944,7 +1118,9 @@ export function applyPendingToPath(path, data, items) {
         next = applyDeleteLogToDiary(next, parsed.year, op);
       }
     } else if (parsed.route === 'calendar') {
-      if (op.kind === 'log') {
+      if (op.kind === 'progress') {
+        next = applyProgressToCalendar(next, parsed.month, op, { pending: true });
+      } else if (op.kind === 'log') {
         next = applyLogToCalendar(next, parsed.month, op, pendingLogRow(op));
       } else if (op.kind === 'update_log') {
         next = applyUpdateLogToCalendar(next, parsed.month, op, op.payload?.finished_on ?? null);
@@ -1026,7 +1202,8 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
   if (!data || !op || !serverResult) return data;
   const parsed = parseApiPath(path);
   if (!parsed) return data;
-  const { progress_entry: progressEntry, ...result } = serverResult;
+  const { progress_entry: progressEntry, progress_id: recordedProgressId, ...result } = serverResult;
+  const confirmedProgressId = recordedProgressId ?? progressEntry?.id ?? null;
   const comic = isComicOp(op, serverResult);
   const volComic = isVolumeComicOp(op, serverResult);
 
@@ -1065,16 +1242,16 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
     if (op.kind === 'update_quote' || op.kind === 'delete_quote') return applyQuoteOpToHome(data, op);
   }
   if (parsed.route === 'diary') {
+    if (op.kind === 'progress') {
+      return applyProgressToDiary(data, parsed.year, op, { pending: false, serverResult: result, progressId: confirmedProgressId });
+    }
     if (op.kind === 'log') return applyLogToDiary(data, parsed.year, op, { ...serverResult, confirmed_op_id: op.op_id });
     if (op.kind === 'update_log') return applyUpdateLogToDiary(data, parsed.year, op, serverResult);
     if (op.kind === 'delete_log') return applyDeleteLogToDiary(data, parsed.year, op);
   }
   if (parsed.route === 'calendar') {
     if (op.kind === 'progress') {
-      const day = op.payload.on_day;
-      if (day?.slice(0, 7) === parsed.month && Array.isArray(data.progress_days) && !data.progress_days.includes(day)) {
-        return { ...data, progress_days: [...data.progress_days, day].sort() };
-      }
+      return applyProgressToCalendar(data, parsed.month, op, { pending: false, serverResult: result, progressId: confirmedProgressId });
     }
     if (op.kind === 'log') return applyLogToCalendar(data, parsed.month, op, { ...serverResult, confirmed_op_id: op.op_id });
     if (op.kind === 'update_log') return applyUpdateLogToCalendar(data, parsed.month, op, serverResult.finished_on, serverResult.id);
@@ -1176,8 +1353,11 @@ export function affectedPathsForOp(op) {
       `/books/${encodeURIComponent(op.book_id)}`,
     ];
     if (op.kind === 'quote') paths.push('/quotes');
-    if (op.kind === 'progress' && op.payload?.on_day && op.payload?.duration_seconds && isVolumeComicOp(op)) {
-      paths.push('/stats?year=all', `/stats?year=${op.payload.on_day.slice(0, 4)}`);
+    if (op.kind === 'progress' && op.payload?.on_day) {
+      paths.push('/diary', `/diary?year=${op.payload.on_day.slice(0, 4)}`, `/diary/calendar?month=${op.payload.on_day.slice(0, 7)}`);
+      if (op.payload.duration_seconds && isVolumeComicOp(op)) {
+        paths.push('/stats?year=all', `/stats?year=${op.payload.on_day.slice(0, 4)}`);
+      }
     }
     if (op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {
       paths.push('/diary', '/stats');
@@ -1198,7 +1378,7 @@ export function affectedPathsForOp(op) {
   ];
   if (op.kind === 'quote') paths.push('/quotes');
   if (op.kind === 'progress' && op.payload.on_day) {
-    paths.push(`/diary/calendar?month=${op.payload.on_day.slice(0, 7)}`);
+    paths.push('/diary', `/diary?year=${op.payload.on_day.slice(0, 4)}`, `/diary/calendar?month=${op.payload.on_day.slice(0, 7)}`);
     if (op.payload.duration_seconds) paths.push('/stats?year=all', `/stats?year=${op.payload.on_day.slice(0, 4)}`);
   }
   if (op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {

@@ -10,6 +10,12 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 ### Adicionado
 
 - `changeWebhook` no `config.json` (opcional) avisa outro serviço por `POST` quando algo é gravado no Orelha.
+- Páginas anotadas manualmente (e sessões cronometradas) agora aparecem na Lista do Diário agrupadas por livro e dia, com página final, avanço e filtro rápido para ver só leituras concluídas, sem somar nos contadores de livros lidos, meta anual ou estatísticas.
+- No Calendário do Diário, tocar em um dia com progresso ou conclusão abre o resumo daquele dia com os livros e a página em que você parou.
+
+### Modificado
+
+- Service Worker atualizado para `orelha-v29`.
 
 ### Corrigido
 

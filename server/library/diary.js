@@ -221,40 +221,280 @@ function getBookGuidesMap(bookIds) {
   return map;
 }
 
+function buildProgressEntries({
+  effectiveMedia,
+  mediaFilter,
+  year = null,
+  monthRange = null,
+  finishedBookDays = new Set(),
+}) {
+  const windowClause = year
+    ? 'AND substr(p.on_day, 1, 4) = ?'
+    : monthRange
+      ? 'AND p.on_day BETWEEN ? AND ?'
+      : '';
+  const windowArgs = year ? [String(year)] : monthRange ? [monthRange[0], monthRange[1]] : [];
+  const bookIds = db.prepare(`SELECT DISTINCT p.book_id
+    FROM progress p JOIN books b ON b.id = p.book_id
+    WHERE p.on_day IS NOT NULL ${mediaFilter} ${windowClause}`)
+    .all(...windowArgs)
+    .map((r) => r.book_id);
+  if (!bookIds.length) return [];
+
+  const maxDay = year ? `${year}-12-31` : monthRange ? monthRange[1] : null;
+  const progressByBook = new Map();
+  const datedFinishesByBook = new Map();
+  const undatedFinishesByBook = new Map();
+  const startDaysByBook = new Map();
+
+  const pushMap = (map, key, val) => {
+    let arr = map.get(key);
+    if (!arr) { arr = []; map.set(key, arr); }
+    arr.push(val);
+  };
+  const addStart = (bookId, day) => {
+    if (!day) return;
+    let set = startDaysByBook.get(bookId);
+    if (!set) { set = new Set(); startDaysByBook.set(bookId, set); }
+    set.add(day);
+  };
+
+  for (let i = 0; i < bookIds.length; i += 500) {
+    const chunk = bookIds.slice(i, i + 500);
+    const placeholders = chunk.map(() => '?').join(',');
+    const pRows = db.prepare(`SELECT id, book_id, page, on_day, start_page, duration_seconds, created_at
+      FROM progress
+      WHERE book_id IN (${placeholders}) AND on_day IS NOT NULL ${maxDay ? 'AND on_day <= ?' : ''}
+      ORDER BY book_id, on_day ASC, id ASC`).all(...chunk, ...(maxDay ? [maxDay] : []));
+    for (const r of pRows) pushMap(progressByBook, r.book_id, r);
+
+    const fRows = db.prepare(`SELECT book_id, finished_on, started_on, created_at, date(created_at, 'localtime') AS local_day
+      FROM logs
+      WHERE book_id IN (${placeholders})
+      ORDER BY book_id, COALESCE(finished_on, created_at) ASC, id ASC`).all(...chunk);
+    for (const r of fRows) {
+      addStart(r.book_id, r.started_on);
+      if (r.finished_on) {
+        pushMap(datedFinishesByBook, r.book_id, { day: r.finished_on, created_at: r.created_at || null });
+      } else if (r.created_at) {
+        pushMap(undatedFinishesByBook, r.book_id, { created_at: r.created_at, local_day: r.local_day });
+      }
+    }
+
+    const sRows = db.prepare(`SELECT book_id, started_on FROM shelf
+      WHERE book_id IN (${placeholders}) AND started_on IS NOT NULL`).all(...chunk);
+    for (const r of sRows) addStart(r.book_id, r.started_on);
+
+    if (effectiveMedia !== 'book') {
+      const gRows = db.prepare(`SELECT book_id, read_at AS day FROM reading_guide_items
+        WHERE book_id IN (${placeholders}) AND read_at IS NOT NULL
+        ORDER BY book_id, read_at ASC`).all(...chunk);
+      for (const r of gRows) {
+        pushMap(datedFinishesByBook, r.book_id, { day: r.day, created_at: null });
+      }
+    }
+  }
+
+  const candidates = [];
+  for (const [bookId, rows] of progressByBook) {
+    const datedFinishes = datedFinishesByBook.get(bookId) || [];
+    const undatedFinishes = undatedFinishesByBook.get(bookId) || [];
+    const startDays = startDaysByBook.get(bookId) ? [...startDaysByBook.get(bookId)] : [];
+    const byDay = new Map();
+    for (const r of rows) pushMap(byDay, r.on_day, r);
+
+    let prevDay = null;
+    let prevPage = null;
+    let prevCreatedAt = null;
+    for (const [day, dayRows] of byDay) {
+      const latest = dayRows[dayRows.length - 1];
+      let boundaryTs = null;
+      if (prevDay !== null) {
+        const crossedStart = startDays.some((s) => prevDay < s && s <= day);
+        const crossedDatedFinish = datedFinishes.some((f) => {
+          if (prevDay < f.day && f.day < day) return true;
+          if (f.day === prevDay) {
+            // Progresso gravado depois da conclusão no mesmo dia já pertence à releitura.
+            return !(prevCreatedAt && f.created_at && prevCreatedAt > f.created_at);
+          }
+          return false;
+        });
+        let crossedUndatedFinish = false;
+        for (const u of undatedFinishes) {
+          if (latest.created_at && u.created_at < latest.created_at) {
+            if ((prevCreatedAt && prevCreatedAt < u.created_at) || (!prevCreatedAt && u.local_day && u.local_day >= prevDay)) {
+              crossedUndatedFinish = true;
+              if (!boundaryTs || u.created_at > boundaryTs) boundaryTs = u.created_at;
+            }
+          }
+        }
+        if (crossedStart || crossedDatedFinish || crossedUndatedFinish) {
+          prevPage = null;
+        }
+      } else if (latest.created_at) {
+        for (const u of undatedFinishes) {
+          if (u.created_at < latest.created_at && dayRows.some((r) => r.created_at && r.created_at < u.created_at)) {
+            if (!boundaryTs || u.created_at > boundaryTs) boundaryTs = u.created_at;
+          }
+        }
+      }
+
+      const activeDayRows = boundaryTs
+        ? dayRows.filter((r) => r.created_at && r.created_at > boundaryTs)
+        : dayRows;
+      const effectiveRows = activeDayRows.length ? activeDayRows : [latest];
+      const durationSeconds = effectiveRows.reduce((sum, r) => sum + (r.duration_seconds || 0), 0) || null;
+      let baseline = prevPage;
+      if (baseline === null) {
+        if (effectiveRows[0].start_page !== null && effectiveRows[0].start_page !== undefined) {
+          baseline = effectiveRows[0].start_page;
+        } else if (effectiveRows[0].page === 0 && effectiveRows.length > 1) {
+          baseline = 0;
+        }
+      }
+      const fromPage = baseline !== null && latest.page > baseline ? baseline : null;
+      const pagesRead = fromPage !== null ? latest.page - fromPage : null;
+
+      prevDay = day;
+      prevPage = latest.page;
+      prevCreatedAt = latest.created_at || null;
+
+      const inWindow = year
+        ? day.slice(0, 4) === String(year)
+        : monthRange
+          ? (day >= monthRange[0] && day <= monthRange[1])
+          : true;
+      if (!inWindow || finishedBookDays.has(`${bookId}:${day}`)) continue;
+
+      candidates.push({
+        book_id: bookId,
+        on_day: day,
+        progress_id: latest.id,
+        row_ids: dayRows.map((r) => r.id),
+        page: latest.page,
+        baseline_page: baseline,
+        from_page: fromPage,
+        pages_read: pagesRead,
+        duration_seconds: durationSeconds,
+      });
+    }
+  }
+
+  if (!candidates.length) return [];
+  const candBookIds = [...new Set(candidates.map((c) => c.book_id))];
+  const booksById = getBookRowsMap(candBookIds);
+  const presentedBooks = new Map();
+  for (const [id, row] of booksById) presentedBooks.set(id, presentBook(row));
+
+  const opByProgressId = new Map();
+  for (let i = 0; i < candBookIds.length; i += 500) {
+    const chunk = candBookIds.slice(i, i + 500);
+    const placeholders = chunk.map(() => '?').join(',');
+    const ops = db.prepare(`SELECT op_id, response_json FROM sync_ops
+      WHERE kind = 'progress' AND book_id IN (${placeholders})`).all(...chunk);
+    for (const op of ops) {
+      try {
+        const parsed = JSON.parse(op.response_json);
+        const pid = parsed?.progress_id ?? parsed?.progress_entry?.id;
+        if (pid != null && !opByProgressId.has(pid)) opByProgressId.set(pid, op.op_id);
+      } catch { /* ignora JSON malformado */ }
+    }
+  }
+
+  const guidesByBook = effectiveMedia !== 'book'
+    ? getBookGuidesMap(candBookIds.filter((id) => booksById.get(id)?.media_type === 'comic'))
+    : new Map();
+  return candidates.map((c) => {
+    const guides = guidesByBook.get(c.book_id);
+    const confirmedOpIds = [...new Set(c.row_ids.map((id) => opByProgressId.get(id)).filter(Boolean))];
+    return {
+      id: `progress:${c.book_id}:${c.on_day}`,
+      entry_type: 'progress',
+      progress_id: c.progress_id,
+      on_day: c.on_day,
+      page: c.page,
+      baseline_page: c.baseline_page,
+      from_page: c.from_page,
+      pages_read: c.pages_read,
+      duration_seconds: c.duration_seconds,
+      book: presentedBooks.get(c.book_id),
+      ...(confirmedOpIds.length ? { confirmed_op_ids: confirmedOpIds } : {}),
+      ...(guides?.length ? { guides } : {}),
+    };
+  });
+}
+
+function diaryEntryDate(entry) {
+  return entry.finished_on || entry.on_day || '';
+}
+
+function diaryEntryRank(entry) {
+  return entry.entry_type === 'progress' ? 2 : entry.entry_type === 'guide' ? 1 : 0;
+}
+
 export function diary({ year, media } = {}) {
   const effectiveMedia = resolveDiaryMedia(media);
   const mediaFilter = effectiveMedia === 'all' ? '' : effectiveMedia === 'comic' ? `AND b.media_type = 'comic'` : `AND b.media_type = 'book'`;
   const rows = db.prepare(`SELECT l.*, l.id AS log_id FROM logs l JOIN books b ON b.id = l.book_id
     WHERE l.finished_on IS NOT NULL ${mediaFilter} ${year ? 'AND substr(l.finished_on, 1, 4) = ?' : ''}
     ORDER BY l.finished_on DESC, l.id DESC`).all(...(year ? [String(year)] : []));
-  const booksById = getBookRowsMap(rows.map((r) => r.book_id));
+  const logBookIds = [...new Set(rows.map((r) => r.book_id))];
+  const booksById = getBookRowsMap(logBookIds);
+  const presentedBooks = new Map();
+  for (const [id, row] of booksById) presentedBooks.set(id, presentBook(row));
+  const hiddenProgressDays = new Set();
+  for (let i = 0; i < logBookIds.length; i += 500) {
+    const chunk = logBookIds.slice(i, i + 500);
+    const placeholders = chunk.map(() => '?').join(',');
+    const pDays = db.prepare(`SELECT DISTINCT book_id, on_day FROM progress
+      WHERE book_id IN (${placeholders}) AND on_day IS NOT NULL`).all(...chunk);
+    for (const p of pDays) hiddenProgressDays.add(`${p.book_id}:${p.on_day}`);
+  }
   const guidesByBook = effectiveMedia !== 'book'
-    ? getBookGuidesMap(rows.filter((r) => booksById.get(r.book_id)?.media_type === 'comic').map((r) => r.book_id))
+    ? getBookGuidesMap(logBookIds.filter((id) => booksById.get(id)?.media_type === 'comic'))
     : new Map();
   const logEntries = rows.map((r) => {
     const guides = guidesByBook.get(r.book_id);
+    const hasHiddenProgress = hiddenProgressDays.has(`${r.book_id}:${r.finished_on}`);
     return {
       ...presentLog(r),
-      book: presentBook(booksById.get(r.book_id)),
+      book: presentedBooks.get(r.book_id),
+      ...(hasHiddenProgress ? { has_hidden_progress: true } : {}),
       ...(guides?.length ? { guides } : {}),
     };
   });
 
+  const loggedBookDays = new Set(rows.map((r) => `${r.book_id}:${r.finished_on}`));
+  const finishedBookDays = new Set(loggedBookDays);
   let guideEntries = [];
   if (effectiveMedia !== 'book') {
-    const loggedBookDays = new Set(rows.map((r) => `${r.book_id}:${r.finished_on}`));
     const guideRows = db.prepare(`SELECT i.*, g.title AS guide_title, g.publisher AS guide_publisher, g.creator AS guide_creator
       FROM reading_guide_items i JOIN reading_guides g ON g.id = i.guide_id
       WHERE i.read_at IS NOT NULL ${year ? 'AND substr(i.read_at, 1, 4) = ?' : ''}
       ORDER BY i.read_at DESC, i.guide_id DESC, i.position ASC, i.id ASC`).all(...(year ? [String(year)] : []));
+    for (const r of guideRows) {
+      if (r.book_id) finishedBookDays.add(`${r.book_id}:${r.read_at}`);
+    }
     guideEntries = buildGuideDiaryEntries(guideRows, loggedBookDays);
   }
 
-  const entries = [...logEntries, ...guideEntries].sort((a, b) => {
-    if (a.finished_on !== b.finished_on) return b.finished_on.localeCompare(a.finished_on);
-    const aGuide = a.entry_type === 'guide' ? 1 : 0;
-    const bGuide = b.entry_type === 'guide' ? 1 : 0;
-    if (aGuide !== bGuide) return aGuide - bGuide;
+  const progressEntries = buildProgressEntries({
+    effectiveMedia,
+    mediaFilter,
+    year,
+    finishedBookDays,
+  });
+
+  const entries = [...logEntries, ...guideEntries, ...progressEntries].sort((a, b) => {
+    const da = diaryEntryDate(a);
+    const dbDate = diaryEntryDate(b);
+    if (da !== dbDate) return dbDate.localeCompare(da);
+    const ra = diaryEntryRank(a);
+    const rb = diaryEntryRank(b);
+    if (ra !== rb) return ra - rb;
+    if (a.entry_type === 'progress' && b.entry_type === 'progress') {
+      return (b.progress_id ?? 0) - (a.progress_id ?? 0);
+    }
     return String(b.id).localeCompare(String(a.id), undefined, { numeric: true });
   });
 
@@ -269,6 +509,10 @@ export function diary({ year, media } = {}) {
       const y = Number(r.y);
       if (Number.isInteger(y) && y > 0) yearSet.add(y);
     }
+  }
+  for (const r of db.prepare(`SELECT DISTINCT substr(p.on_day, 1, 4) AS y FROM progress p JOIN books b ON b.id = p.book_id WHERE p.on_day IS NOT NULL ${mediaFilter}`).all()) {
+    const y = Number(r.y);
+    if (Number.isInteger(y) && y > 0) yearSet.add(y);
   }
   return {
     years: [...yearSet].sort((a, b) => b - a),
@@ -293,13 +537,17 @@ export function diaryCalendar(month, { media } = {}) {
     LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
     WHERE l.finished_on BETWEEN ? AND ? ${mediaFilter} ORDER BY l.finished_on, l.id`).all(first, last);
   const finishes = finishesRows.map((row) => ({ id: row.log_id, finished_on: row.finished_on, book: presentBook(row) }));
+  const finishedBookDays = new Set(finishesRows.map((r) => `${r.id}:${r.finished_on}`));
 
   if (effectiveMedia !== 'book') {
-    const loggedBookDays = new Set(finishesRows.map((r) => `${r.id}:${r.finished_on}`));
+    const loggedBookDays = new Set(finishedBookDays);
     const guideRows = db.prepare(`SELECT i.*, g.title AS guide_title, g.publisher AS guide_publisher, g.creator AS guide_creator
       FROM reading_guide_items i JOIN reading_guides g ON g.id = i.guide_id
       WHERE i.read_at BETWEEN ? AND ?
       ORDER BY i.read_at ASC, i.guide_id ASC, i.position ASC, i.id ASC`).all(first, last);
+    for (const r of guideRows) {
+      if (r.book_id) finishedBookDays.add(`${r.book_id}:${r.read_at}`);
+    }
     for (const entry of buildGuideDiaryEntries(guideRows, loggedBookDays)) {
       finishes.push({
         id: entry.id,
@@ -315,12 +563,20 @@ export function diaryCalendar(month, { media } = {}) {
       : String(a.id).localeCompare(String(b.id), undefined, { numeric: true })));
   }
 
-  const progress = db.prepare(`SELECT DISTINCT p.on_day FROM progress p JOIN books b ON b.id = p.book_id
-    WHERE p.on_day BETWEEN ? AND ? ${mediaFilter} ORDER BY p.on_day`).all(first, last);
+  const progress = buildProgressEntries({
+    effectiveMedia,
+    mediaFilter,
+    monthRange: [first, last],
+    finishedBookDays,
+  }).sort((a, b) => (a.on_day !== b.on_day
+    ? a.on_day.localeCompare(b.on_day)
+    : (a.progress_id ?? 0) - (b.progress_id ?? 0)));
+
   return {
     month,
     finishes,
-    progress_days: progress.map((row) => row.on_day),
+    progress_days: [...new Set(progress.map((row) => row.on_day))],
+    progress,
   };
 }
 
