@@ -16,6 +16,7 @@ import {
   getBookRowsMap,
   hasActiveLoan,
   maybePruneExpiredApiCache,
+  nextBookTimestamp,
   normalizeOwnedFormats,
   parseOpId,
   presentBook,
@@ -42,6 +43,7 @@ export {
   HttpError,
   presentBook,
   getBookRow,
+  nextBookTimestamp,
   pruneSyncOps,
   pruneExpiredApiCache,
 } from './library/shared.js';
@@ -277,15 +279,15 @@ export function addProgress(bookId, body) {
         started_on = COALESCE(CASE WHEN status IS NOT 'read' THEN started_on END, ?), updated_at = datetime('now') WHERE book_id = ?`)
         .run(page, day, bookId);
     }
+    const createdAt = lateTimerOnRead ? null : nextBookTimestamp(db, bookId);
     const { lastInsertRowid: id } = db.prepare(
       `INSERT INTO progress (book_id, page, on_day, start_page, duration_seconds, created_at)
-       VALUES (?, ?, ?, ?, ?, CASE WHEN ? THEN NULL ELSE datetime('now') END)`,
-    ).run(bookId, page, day, startPage, seconds, lateTimerOnRead ? 1 : 0);
-    const inserted = db.prepare('SELECT created_at FROM progress WHERE id = ?').get(id);
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(bookId, page, day, startPage, seconds, createdAt);
     const result = presentBook(getBookRow(bookId));
     const bounds = progressBounds(result);
     result.progress_entry = result.status === 'reading'
-      && isProgressInBounds({ on_day: day, created_at: inserted.created_at }, bounds)
+      && isProgressInBounds({ on_day: day, created_at: createdAt }, bounds)
       ? { id, page, on_day: day, duration_seconds: seconds }
       : null;
     saveSyncOp(opId, 'progress', bookId, result);
@@ -317,7 +319,7 @@ function progressBounds(book) {
 function isProgressInBounds(point, { start, after, afterCreatedAt }) {
   if (!point.on_day || point.on_day < start) return false;
   if (point.on_day > after) return true;
-  // Em empate de segundo (resolução de datetime('now')) ou linha antiga (NULL), fica de fora para não vazar a leitura anterior.
+  // Em empate exato de timestamp ou linha antiga (NULL), fica de fora para não vazar a leitura anterior.
   return point.on_day === after && !!afterCreatedAt && !!point.created_at && point.created_at > afterCreatedAt;
 }
 

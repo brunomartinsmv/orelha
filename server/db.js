@@ -117,7 +117,7 @@ CREATE TABLE IF NOT EXISTS logs (
   format TEXT CHECK (format IN ('paper','ebook','audio')),
   import_key TEXT UNIQUE,
   demo INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now'))
 );
 CREATE INDEX IF NOT EXISTS logs_book ON logs(book_id);
 CREATE INDEX IF NOT EXISTS logs_finished ON logs(finished_on);
@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS progress (
   start_page INTEGER,       -- só em sessões cronometradas
   duration_seconds INTEGER, -- idem
   demo INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT
+  created_at TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now'))
 );
 CREATE INDEX IF NOT EXISTS progress_day ON progress(on_day);
 CREATE INDEX IF NOT EXISTS progress_book_day ON progress(book_id, on_day, id);
