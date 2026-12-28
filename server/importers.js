@@ -3,7 +3,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { COVERS_DIR, db, transaction } from './db.js';
-import { ALL_OWNED_FORMATS, COMIC_FORMATS, HttpError, OWNED_FORMATS, nextBookTimestamp, parseOwnedFormats } from './library.js';
+import { ALL_OWNED_FORMATS, COMIC_FORMATS, HttpError, OWNED_FORMATS, maxBookYear, nextBookTimestamp, parseOwnedFormats } from './library.js';
 import { importSettings } from './library/settings.js';
 import { importKindle, isKindleClippings } from './kindle.js';
 import * as ol from './openlibrary.js';
@@ -244,6 +244,10 @@ const parsePositiveInt = (v) => {
   const n = Number(String(v ?? '').trim());
   return Number.isInteger(n) && n > 0 ? n : null;
 };
+const parseBookYear = (v) => {
+  const n = parsePositiveInt(v);
+  return n !== null && n <= maxBookYear() ? n : null;
+};
 
 // Remove apóstrofo inserido pelo próprio Orelha para neutralizar fórmulas em planilhas.
 const unescapeCsvCell = (v) => {
@@ -280,7 +284,7 @@ function fromGoodreadsOrSkoob(r) {
     authors: [r.Author, ...(r['Additional Authors'] || '').split(',')].map((a) => unescapeCsvCell(a)).filter(Boolean),
     isbn: cleanIsbn(r.ISBN13) || cleanIsbn(r.ISBN),
     pages: parsePositiveInt(r['Number of Pages']),
-    year: parsePositiveInt(r['Original Publication Year']) || parsePositiveInt(r['Year Published']),
+    year: parseBookYear(r['Original Publication Year']) || parseBookYear(r['Year Published']),
     status: shelf.status,
     rating: parseRating(r['My Rating']),
     finished_on: normalizeDate(r['Date Read']),
@@ -357,7 +361,7 @@ function fromPortugueseCsv(r) {
     authors: rawAuthors.split(authorSep).map((a) => unescapeCsvCell(a)).filter(Boolean),
     isbn: firstValidIsbn(r, 'isbn13', 'isbn 13', 'isbn', 'isbn10', 'isbn 10'),
     pages: parsePositiveInt(get('paginas', 'numero de paginas', 'num paginas')),
-    year: parsePositiveInt(get('ano', 'ano publicacao', 'ano de publicacao')),
+    year: parseBookYear(get('ano', 'ano publicacao', 'ano de publicacao')),
     status: shelf.status,
     rating: parseRating(get('nota', 'avaliacao', 'estrelas', 'minha nota')),
     finished_on: normalizeDate(get('terminado em', 'lido em', 'data de leitura', 'data leitura', 'data fim')),
@@ -719,7 +723,8 @@ export function importOrelhaJson(data) {
       const oldId = safeBookId(raw.id);
       const subtitle = raw.subtitle ? String(raw.subtitle).trim().slice(0, 300) : null;
       const originalTitle = raw.original_title ? String(raw.original_title).trim().slice(0, 300) : null;
-      const year = safeInt(raw.year);
+      const maxYear = maxBookYear();
+      const year = safeInt(raw.year, { min: 1, max: maxYear });
       const pages = safeInt(raw.pages, { min: 1 });
       const coverId = safeInt(raw.cover_id, { min: 1 });
       const coverIsbn = cleanIsbn(raw.cover_isbn) || isbn;
@@ -733,7 +738,7 @@ export function importOrelhaJson(data) {
       const comicFormat = typeof raw.comic_format === 'string' && VALID_COMIC_FORMAT.has(raw.comic_format) ? raw.comic_format : null;
       const publisher = raw.publisher ? String(raw.publisher).trim().slice(0, 80) : null;
       const seriesName = raw.series_name ? String(raw.series_name).trim().slice(0, 160) : null;
-      const seriesYear = safeInt(raw.series_year, { min: 1900, max: 2100 });
+      const seriesYear = safeInt(raw.series_year, { min: 1900, max: maxYear });
       const issueNumber = raw.issue_number ? String(raw.issue_number).trim().slice(0, 32) : null;
       const issuesCount = safeInt(raw.issues_count, { min: 1 });
       const currentIssue = safeInt(raw.current_issue, { min: 0 });
@@ -1437,7 +1442,7 @@ export function importOrelhaJson(data) {
       const pos = safeInt(it.position) ?? 0;
       const arc = it.arc ? String(it.arc).trim().slice(0, 120) : null;
       const arcOrder = safeInt(it.arc_order, { min: 0 }) ?? 0;
-      const seriesYear = safeInt(it.series_year, { min: 1900, max: 2100 });
+      const seriesYear = safeInt(it.series_year, { min: 1900, max: maxBookYear() });
       const title = it.title ? String(it.title).trim().slice(0, 200) : null;
       const collectedIn = it.collected_in ? String(it.collected_in).trim().slice(0, 160) : null;
       const optional = it.optional ? 1 : 0;

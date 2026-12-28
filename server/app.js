@@ -201,11 +201,19 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
   });
   route('GET', '/api/export.csv', ({ res }) => {
     const csv = lib.exportCsv();
-    res.writeHead(200, {
+    let body = Buffer.from(`\uFEFF${csv}`);
+    const headers = {
       'Content-Type': 'text/csv; charset=utf-8',
       'Content-Disposition': `attachment; filename="orelha-${new Date().toISOString().slice(0, 10)}.csv"`,
-    });
-    res.end(`\uFEFF${csv}`);
+      'Cache-Control': 'no-store',
+      Vary: 'Accept-Encoding',
+    };
+    if (body.length >= MIN_GZIP && acceptsGzip(res.req)) {
+      body = gzipSync(body);
+      headers['Content-Encoding'] = 'gzip';
+    }
+    res.writeHead(200, headers);
+    res.end(body);
     return undefined;
   });
 

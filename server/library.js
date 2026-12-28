@@ -43,6 +43,7 @@ export {
   HttpError,
   presentBook,
   getBookRow,
+  maxBookYear,
   nextBookTimestamp,
   pruneSyncOps,
   pruneExpiredApiCache,

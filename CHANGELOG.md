@@ -15,10 +15,13 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ### Modificado
 
-- Service Worker atualizado para `orelha-v29`.
+- Busca interativa de livros (`/api/search`) deixa de pedir o bloco pesado de edições na consulta geral da Open Library e usa prazo total curto entre tentativas (inclusive para ISBN e buscas de quadrinhos na Open Library), mantendo o modo completo e o prazo por tentativa no enriquecimento em segundo plano.
+- `GET /api/export.csv` agora sai comprimido em gzip quando o cliente aceita e o arquivo passa de 1 KB.
+- Service Worker atualizado para `orelha-v30`.
 
 ### Corrigido
 
+- `POST /api/books`, `PATCH /api/books/:id`, consultas/cadastros de séries de quadrinhos, importações (`/api/import`) e fontes externas passam a recusar ou descartar anos acima de 5 anos no futuro (como `99999`).
 - Concluir um livro, iniciar releitura e anotar avanço de página no mesmo segundo (inclusive ao drenar a fila offline) não oculta mais o primeiro progresso: `logs` e `progress` agora gravam timestamps UTC em milissegundos em ordem monotônica por livro, preservando os milissegundos na exportação e restauração do backup JSON.
 
 ## [1.6.0] - 2026-12-27

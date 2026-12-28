@@ -224,7 +224,7 @@ function EditSheet({ book, comicMode = false, onClose }) {
         <label class="field"><span>Cores (opcional)</span><input class="input" value=${form.colorist} onInput=${set('colorist')} /></label>
         <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px">
           <label class="field"><span>Série</span><input class="input" value=${form.series_name} onInput=${set('series_name')} /></label>
-          <label class="field"><span>Ano da série</span><input class="input" type="number" inputmode="numeric" min="1900" value=${form.series_year} onInput=${set('series_year')} /></label>
+          <label class="field"><span>Ano da série</span><input class="input" type="number" inputmode="numeric" min="1900" max=${new Date().getFullYear() + 5} value=${form.series_year} onInput=${set('series_year')} /></label>
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
           <label class="field"><span>Edição / Faixa</span><input class="input" value=${form.issue_number} onInput=${set('issue_number')} /></label>
@@ -236,7 +236,7 @@ function EditSheet({ book, comicMode = false, onClose }) {
       `}
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <label class="field"><span>Páginas</span><input class="input" type="number" inputmode="numeric" min="1" value=${form.pages} onInput=${set('pages')} /></label>
-        <label class="field"><span>Ano</span><input class="input" type="number" inputmode="numeric" min="1" value=${form.year} onInput=${set('year')} /></label>
+        <label class="field"><span>Ano</span><input class="input" type="number" inputmode="numeric" min="1" max=${new Date().getFullYear() + 5} value=${form.year} onInput=${set('year')} /></label>
       </div>
       <label class="field"><span>ISBN</span><input class="input" placeholder="10 ou 13 dígitos" value=${form.isbn} onInput=${set('isbn')} /></label>
       <label class="field"><span>Sinopse</span><textarea class="input" rows="4" value=${form.description} onInput=${set('description')}></textarea></label>

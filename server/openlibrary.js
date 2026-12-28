@@ -1,6 +1,7 @@
 // Busca de livros: Open Library, com BrasilAPI (ISBN) e Apple Books (título e autor) cobrindo o que falta nela.
 import { findByIsbn, searchAppleBooks } from './applebooks.js';
 import { fetchJson } from './fetch-json.js';
+import { maxBookYear } from './library/shared.js';
 import { authorsMatch, cleanIsbn, compactKey, foldText, isValidOlWorkKey, sameTitle } from './text.js';
 
 const HOUR = 3600_000;
@@ -13,6 +14,11 @@ const DOC_FIELDS = [
   'editions.cover_i', 'editions.language', 'editions.isbn',
   'ratings_average', 'ratings_count', 'readinglog_count', 'author_alternative_name',
 ].join(',');
+
+const LIGHT_DOC_FIELDS = DOC_FIELDS
+  .split(',')
+  .filter((f) => f !== 'editions' && !f.startsWith('editions.'))
+  .join(',');
 
 const NOISE_SUBJECT = /^(fiction$|ficção$|novel$|novels$|literature$|general$|large type|accessible|protected|in library|overdrive|open_syllabus|open library staff picks|nyt:|new york times|reading level|internet archive|lending library|spanish language|translations|english |american |long now|ficción$|roman$|fiction,? general|award|staff picks|thesis|textbooks)/i;
 
@@ -82,7 +88,7 @@ export function normalizeDoc(doc) {
     original_title: ptTitle && ptTitle !== doc.title ? doc.title : null,
     subtitle: ptTitle ? null : doc.subtitle || null,
     authors: readableAuthors(doc),
-    year: doc.first_publish_year || null,
+    year: validYear(doc.first_publish_year),
     pages: doc.number_of_pages_median || null,
     isbn: isbns.find((i) => i.length === 13) || isbns[0] || null,
     cover_id: (editionIsPt && edition?.cover_i) || doc.cover_i || null,
@@ -107,10 +113,14 @@ export function sanitizeSearchQuery(rawQuery) {
     .trim();
 }
 
-async function searchDocs(query, { limit = 20, sort, ttl = 24 * HOUR, staleMs } = {}) {
-  const params = new URLSearchParams({ q: query, limit: String(limit), fields: DOC_FIELDS, lang: 'por' });
+async function searchDocs(query, { limit = 20, sort, ttl = 24 * HOUR, staleMs, editions = true, timeoutMs, totalTimeoutMs, retries } = {}) {
+  const params = new URLSearchParams({ q: query, limit: String(limit), fields: editions ? DOC_FIELDS : LIGHT_DOC_FIELDS, lang: 'por' });
   if (sort) params.set('sort', sort);
-  const data = await fetchJson(`https://openlibrary.org/search.json?${params}`, ttl, { staleMs });
+  const opts = { staleMs };
+  if (timeoutMs !== undefined) opts.timeoutMs = timeoutMs;
+  if (totalTimeoutMs !== undefined) opts.totalTimeoutMs = totalTimeoutMs;
+  if (retries !== undefined) opts.retries = retries;
+  const data = await fetchJson(`https://openlibrary.org/search.json?${params}`, ttl, opts);
   return (data?.docs || []).map(normalizeDoc).filter(Boolean);
 }
 
@@ -146,18 +156,27 @@ function matchesAnyQueryTerm(doc, query) {
 
 // Duas consultas em paralelo: a geral e a restrita a edições em português.
 // Obras com edição em pt sobem para o topo e aparecem com o título brasileiro.
-export async function searchBooks(rawQuery, { appleBooks = true } = {}) {
+// Na busca interativa (/api/search), a consulta geral dispensa `editions` (que multiplica o tempo na Open Library)
+// e usa orçamento curto; o enriquecimento em segundo plano mantém o modo completo com retries padrão.
+export async function searchBooks(rawQuery, { appleBooks = true, interactive = false } = {}) {
   const query = String(rawQuery || '').trim();
   if (!query) return [];
   const compact = query.replace(/[-\s]/g, '').toUpperCase();
-  if (ISBN_RE.test(compact)) return searchIsbn(compact, { appleBooks });
+  if (ISBN_RE.test(compact)) return searchIsbn(compact, { appleBooks, interactive });
 
   const safeQuery = sanitizeSearchQuery(query);
   if (!safeQuery) return [];
 
+  const generalOpts = interactive
+    ? { limit: 20, editions: false, timeoutMs: 6_500, totalTimeoutMs: 6_500, retries: 1 }
+    : { limit: 20 };
+  const ptOpts = interactive
+    ? { limit: 15, editions: true, timeoutMs: 6_000, totalTimeoutMs: 6_000, retries: 1 }
+    : { limit: 15 };
+
   const [general, pt, apple] = await Promise.allSettled([
-    searchDocs(safeQuery, { limit: 20 }),
-    searchDocs(`${safeQuery} language:por`, { limit: 15 }),
+    searchDocs(safeQuery, generalOpts),
+    searchDocs(`${safeQuery} language:por`, ptOpts),
     appleBooks ? searchAppleBooks(safeQuery) : [],
   ]);
   const appleDocs = apple.status === 'fulfilled' ? apple.value : [];
@@ -197,29 +216,37 @@ const positiveInt = (v) => {
   return Number.isInteger(n) && n > 0 ? n : null;
 };
 
-const brasilApi = (isbn) => fetchJson(`https://brasilapi.com.br/api/isbn/v1/${isbn}`, 7 * 24 * HOUR);
+const validYear = (v) => {
+  const n = positiveInt(v);
+  return n !== null && n <= maxBookYear() ? n : null;
+};
+
+const brasilApi = (isbn, opts) => fetchJson(`https://brasilapi.com.br/api/isbn/v1/${isbn}`, 7 * 24 * HOUR, opts);
 
 // A BrasilAPI às vezes aponta para uma capa da própria Open Library.
 const olCoverId = (url) => Number(String(url || '').match(/^https:\/\/covers\.openlibrary\.org\/b\/id\/(\d+)-/)?.[1]) || null;
 
-async function searchIsbn(isbn, { appleBooks }) {
+async function searchIsbn(isbn, { appleBooks, interactive = false }) {
+  const olOpts = interactive ? { limit: 5, timeoutMs: 5_000, totalTimeoutMs: 5_000, retries: 1 } : { limit: 5 };
+  const brOpts = interactive ? { timeoutMs: 5_000, totalTimeoutMs: 5_000, retries: 1 } : undefined;
+  const brFillOpts = interactive ? { timeoutMs: 3_500, totalTimeoutMs: 3_500, retries: 0 } : undefined;
   let olErr = null;
   let docs = [];
   try {
-    docs = await searchDocs(`isbn:${isbn}`, { limit: 5 });
+    docs = await searchDocs(`isbn:${isbn}`, olOpts);
   } catch (err) {
     olErr = err;
   }
   if (docs.length) {
     // Mesmo ISBN, mesma edição: a BrasilAPI pode completar o que a Open Library não tem.
-    const br = docs.some((d) => !d.pages) ? await brasilApi(isbn).catch(() => null) : null;
+    const br = docs.some((d) => !d.pages) ? await brasilApi(isbn, brFillOpts).catch(() => null) : null;
     return docs.map((d) => ({ ...d, isbn, pages: d.pages || positiveInt(br?.page_count) }));
   }
 
   let br = null;
   let brErr = null;
   try {
-    br = await brasilApi(isbn);
+    br = await brasilApi(isbn, brOpts);
   } catch (err) {
     brErr = err;
   }
@@ -231,7 +258,7 @@ async function searchIsbn(isbn, { appleBooks }) {
       original_title: null,
       subtitle: br.subtitle || null,
       authors: Array.isArray(br.authors) ? br.authors : [],
-      year: positiveInt(br.year),
+      year: validYear(br.year),
       pages: positiveInt(br.page_count),
       isbn,
       cover_id: olCoverId(br.cover_url),
@@ -310,9 +337,9 @@ export async function searchComicsOpenLibrary(rawQuery) {
   const query = String(rawQuery || '').trim();
   if (!query) return [];
   const compact = query.replace(/[-\s]/g, '').toUpperCase();
-  if (ISBN_RE.test(compact)) return searchIsbn(compact, { appleBooks: true });
+  if (ISBN_RE.test(compact)) return searchIsbn(compact, { appleBooks: true, interactive: true });
   const safeQuery = sanitizeSearchQuery(compactAcronym(query));
   if (!safeQuery) return [];
-  const docs = await searchDocs(`${safeQuery} subject:"Comics & graphic novels"`, { limit: 12 });
+  const docs = await searchDocs(`${safeQuery} subject:"Comics & graphic novels"`, { limit: 12, timeoutMs: 6_500, totalTimeoutMs: 6_500, retries: 1 });
   return docs.filter((d) => d.cover_id || (d.subjects || []).some((s) => COMIC_SUBJECT_RE.test(s)));
 }
