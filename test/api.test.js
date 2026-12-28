@@ -1318,6 +1318,86 @@ test('restauração JSON preserva identidades distintas, favoritos sem estante, 
   assert.ok(enrichedRow.details_at);
 });
 
+test('enrichImported mantém modo completo e recupera de 503 em language:por; /api/import descarta anos absurdos', async (t) => {
+  // 1) Importação CSV e JSON descarta anos acima do teto sem rejeitar o arquivo.
+  const csvRes = await call('POST', '/import', 'Título,Autor,Ano,Status\nLivro Ano Absurdo CSV,Autora CSV,99999,Quero ler\n');
+  assert.equal(csvRes.status, 200);
+  const csvRow = db.prepare('SELECT year FROM books WHERE title = ?').get('Livro Ano Absurdo CSV');
+  assert.equal(csvRow.year, null);
+
+  const jsonRes = await call('POST', '/import', JSON.stringify({
+    app: 'orelha',
+    version: 1,
+    books: [{
+      id: 'm_absurd_year_json',
+      title: 'HQ Ano Absurdo JSON',
+      authors: '["Autora JSON"]',
+      year: 88888,
+      media_type: 'comic',
+      comic_format: 'tpb',
+      series_name: 'Série Teste',
+      series_year: 99999,
+      source: 'manual',
+    }],
+  }));
+  assert.equal(jsonRes.status, 200);
+  const jsonRow = db.prepare('SELECT year, series_year FROM books WHERE id = ?').get('m_absurd_year_json');
+  assert.equal(jsonRow.year, null);
+  assert.equal(jsonRow.series_year, null);
+
+  // 2) enrichImported com 503 temporário em language:por continua casando o título em português.
+  db.exec('DELETE FROM api_cache');
+  db.prepare(`UPDATE books SET details_at = '2026-01-01' WHERE source = 'import' AND details_at IS NULL`).run();
+  const lotr = await newBook('O Senhor dos Anéis', { authors: 'J. R. R. Tolkien' });
+  db.prepare(`UPDATE books SET source = 'import', details_at = NULL, ol_key = NULL, user_edited = 0 WHERE id = ?`).run(lotr.id);
+
+  let ptAttempts = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.startsWith('https://openlibrary.org/search.json')) {
+      const q = new URL(s).searchParams.get('q') || '';
+      if (q.includes('language:por')) {
+        ptAttempts++;
+        if (ptAttempts === 1) return new Response('', { status: 503 });
+        return Response.json({
+          docs: [{
+            key: '/works/OL27448W',
+            title: 'The Lord of the Rings',
+            author_name: ['J. R. R. Tolkien'],
+            first_publish_year: 1954,
+            editions: { docs: [{ title: 'O Senhor dos Anéis', language: ['por'], cover_i: 777 }] },
+          }],
+        });
+      }
+      return Response.json({
+        docs: [{
+          key: '/works/OL27448W',
+          title: 'The Lord of the Rings',
+          author_name: ['J. R. R. Tolkien'],
+          first_publish_year: 1954,
+          editions: { docs: [{ title: 'O Senhor dos Anéis', language: ['por'], cover_i: 777 }] },
+        }],
+      });
+    }
+    return new Response('', { status: 404 });
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  delete process.env.ORELHA_NO_ENRICH;
+  try {
+    await enrichImported({ delayMs: 0 });
+  } finally {
+    process.env.ORELHA_NO_ENRICH = '1';
+  }
+  const enrichedLotr = db.prepare('SELECT ol_key, cover_id, year, details_at FROM books WHERE id = ?').get(lotr.id);
+  assert.equal(ptAttempts, 2, 'language:por no modo de fundo faz retry em 503');
+  assert.equal(enrichedLotr.ol_key, 'OL27448W');
+  assert.equal(enrichedLotr.cover_id, 777);
+  assert.equal(enrichedLotr.year, 1954);
+  assert.equal(enrichedLotr.details_at, null);
+});
+
 test('reserva IDs do backup no fallback por ISBN, preserva títulos não latinos, edições pós-CSV, releitura e 13+ autores', async () => {
   db.exec('DELETE FROM lists; DELETE FROM books;');
 

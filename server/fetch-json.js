@@ -19,6 +19,7 @@ function retryDelayMs(res, attempt) {
 
 export async function fetchJson(url, ttlMs, {
   timeoutMs = 12_000,
+  totalTimeoutMs = null, // quando definido, impõe prazo total único somando todas as tentativas
   retries = RETRY_DELAYS_MS.length,
   beforeFetch,
   cacheKey = url,
@@ -41,14 +42,26 @@ export async function fetchJson(url, ttlMs, {
   const task = (async () => {
     try {
       await beforeFetch?.(); // só quando a resposta não está no cache
+      const deadline = totalTimeoutMs !== null ? Date.now() + totalTimeoutMs : null;
+      const minAttemptMs = deadline !== null ? Math.min(250, Math.floor(totalTimeoutMs / 4)) : 0;
       let res;
       for (let attempt = 0; ; attempt++) {
+        let attemptTimeout = timeoutMs;
+        if (deadline !== null) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+          }
+          attemptTimeout = Math.min(timeoutMs, remaining);
+        }
         res = await fetchImpl(url, {
           headers: { 'User-Agent': USER_AGENT, Accept: 'application/json', ...headers },
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.timeout(attemptTimeout),
         });
         if (RETRY_STATUSES.has(res.status) && attempt < retries) {
-          await sleep(retryDelayMs(res, attempt));
+          const delay = retryDelayMs(res, attempt);
+          if (deadline !== null && Date.now() + delay + minAttemptMs >= deadline) break;
+          await sleep(delay);
           continue;
         }
         break;

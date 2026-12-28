@@ -67,12 +67,106 @@ test('ETag responde 304 sem corpo e só para a mesma versão', async () => {
   assert.equal((await get('/app/main.js', { 'If-None-Match': 'W/"outra"' })).status, 200);
 });
 
-test('JSON grande da API sai em gzip e o pequeno não', async () => {
+test('JSON e CSV grandes da API saem em gzip e respostas pequenas não', async () => {
   assert.equal((await get('/api/health', { 'Accept-Encoding': 'gzip' })).headers['content-encoding'], undefined);
-  await call('POST', '/books', { title: 'Grande', status: 'want', description: 'texto '.repeat(1000) });
+  for (let i = 0; i < 15; i++) {
+    await call('POST', '/books', { title: `Livro Exportação ${i}`, authors: ['Autora Teste'], status: 'want', description: 'texto '.repeat(100) });
+  }
   const big = await get('/api/export.json', { 'Accept-Encoding': 'gzip' });
   assert.equal(big.headers['content-encoding'], 'gzip');
   assert.ok(JSON.parse(gunzipSync(big.body)).books.length);
+
+  const csvPlain = await get('/api/export.csv');
+  assert.equal(csvPlain.headers['content-encoding'], undefined);
+  assert.ok(csvPlain.body.length >= 1024);
+  assert.ok(csvPlain.body.toString('utf8').startsWith('\uFEFF'), 'CSV preserva BOM UTF-8');
+  assert.equal((await get('/api/export.csv', { 'Accept-Encoding': 'gzip;q=0' })).headers['content-encoding'], undefined);
+  const csvZip = await get('/api/export.csv', { 'Accept-Encoding': 'gzip' });
+  assert.equal(csvZip.headers['content-encoding'], 'gzip');
+  assert.equal(csvZip.headers.vary, 'Accept-Encoding');
+  assert.deepEqual(gunzipSync(csvZip.body), csvPlain.body);
+});
+
+test('fetchJson respeita totalTimeoutMs entre tentativas sem afetar o modo padrão por tentativa', async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls++;
+    await new Promise((resolve) => { setTimeout(resolve, 120); });
+    return new Response('', { status: 503 });
+  };
+  const t0 = Date.now();
+  await assert.rejects(
+    () => fetchJson('https://exemplo.test/lento-503', 60_000, { timeoutMs: 260, totalTimeoutMs: 260, retries: 2, fetchImpl }),
+    (err) => err.httpStatus === 503 || err.name === 'TimeoutError',
+  );
+  const elapsed = Date.now() - t0;
+  assert.equal(calls, 1, 'não abre nova tentativa quando o backoff + nova chamada estourariam o prazo total');
+  assert.ok(elapsed < 400, `levou ${elapsed}ms, acima do prazo total`);
+
+  // Com 503 rápido na 1ª tentativa, faz a 2ª tentativa usando apenas o saldo restante de totalTimeoutMs.
+  let calls2 = 0;
+  const fetchHangSecond = async (_url, { signal }) => {
+    calls2++;
+    if (calls2 === 1) {
+      await new Promise((resolve) => { setTimeout(resolve, 120); });
+      return new Response('', { status: 503, headers: { 'Retry-After': '0' } });
+    }
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  };
+  const t1 = Date.now();
+  await assert.rejects(
+    () => fetchJson('https://exemplo.test/503-depois-trava', 60_000, { timeoutMs: 360, totalTimeoutMs: 360, retries: 2, fetchImpl: fetchHangSecond }),
+    (err) => err.name === 'TimeoutError',
+  );
+  const elapsed2 = Date.now() - t1;
+  assert.equal(calls2, 2, 'executa a segunda tentativa quando ainda há saldo');
+  assert.ok(elapsed2 < 520, `segunda tentativa deveria abortar no saldo restante (~360ms), levou ${elapsed2}ms`);
+
+  // Sem totalTimeoutMs (modo de fundo), cada tentativa mantém seu próprio timeoutMs.
+  let calls3 = 0;
+  const fetchSlowBg = async () => {
+    calls3++;
+    await new Promise((resolve) => { setTimeout(resolve, 120); });
+    if (calls3 === 1) return new Response('', { status: 503, headers: { 'Retry-After': '0' } });
+    return Response.json({ ok: true });
+  };
+  const bgRes = await fetchJson('https://exemplo.test/bg-retry', 60_000, { timeoutMs: 200, retries: 1, fetchImpl: fetchSlowBg });
+  assert.deepEqual(bgRes, { ok: true });
+  assert.equal(calls3, 2);
+});
+
+test('GET /api/search usa modo interativo (sem editions na consulta geral e limit=15 em português)', async (t) => {
+  db.exec('DELETE FROM api_cache');
+  const seen = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const s = String(url);
+    if (s.startsWith(`http://127.0.0.1:${port}/`)) return origFetch(url, init);
+    seen.push(s);
+    if (s.startsWith('https://itunes.apple.com/')) return Response.json({ results: [] });
+    return Response.json({
+      docs: [{
+        key: '/works/OL999991W',
+        title: 'Dune',
+        author_name: ['Frank Herbert'],
+        first_publish_year: 99999,
+        editions: { docs: [{ title: 'Duna', language: ['por'] }] },
+      }],
+    });
+  };
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const res = await call('GET', '/search?q=duna');
+  assert.equal(res.status, 200);
+  const gen = new URL(seen.find((u) => u.includes('openlibrary.org') && !u.includes('language%3Apor')));
+  const pt = new URL(seen.find((u) => u.includes('openlibrary.org') && u.includes('language%3Apor')));
+  assert.ok(!gen.searchParams.get('fields').includes('editions'), '/api/search não pede editions na geral');
+  assert.ok(pt.searchParams.get('fields').includes('editions'), '/api/search mantém editions em português');
+  assert.equal(pt.searchParams.get('limit'), '15');
+  assert.equal(res.json[0].title, 'Duna');
+  assert.equal(res.json[0].year, null, 'ano absurdo vindo da Open Library é descartado');
 });
 
 test('DELETE apaga livro manual com seus registros e recusa obra de catálogo', async () => {

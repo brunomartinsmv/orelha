@@ -141,10 +141,15 @@ test('asInt rejeita valores inválidos com 400 sem limpar campos existentes, mas
   assert.equal((await call('POST', '/books', { title: 'Páginas Negativas', pages: -5 })).status, 400);
   assert.equal((await call('POST', '/books', { title: 'Ano Decimal', year: 2024.5 })).status, 400);
   assert.equal((await call('POST', '/books', { title: 'Ano Zero', year: 0 })).status, 400);
+  assert.equal((await call('POST', '/books', { title: 'Ano Absurdo', year: 99999 })).status, 400);
+  assert.equal((await call('POST', '/books', { title: 'HQ Ano Absurdo', media_type: 'comic', series_year: 99999 })).status, 400);
 
-  const book = await newBook('Inteiros Válidos', { pages: 320, year: 2020 });
+  const nextYear = new Date().getFullYear() + 1;
+  const book = await newBook('Inteiros Válidos', { pages: 320, year: nextYear });
   assert.equal((await call('PATCH', `/books/${book.id}`, { pages: 'nao-numero' })).status, 400);
   assert.equal((await call('PATCH', `/books/${book.id}`, { year: -10 })).status, 400);
+  assert.equal((await call('PATCH', `/books/${book.id}`, { year: 99999 })).status, 400);
+  assert.equal((await call('PATCH', `/books/${book.id}`, { series_year: 99999 })).status, 400);
   assert.equal((await call('PATCH', `/books/${book.id}`, { pages: 0 })).status, 400);
   assert.equal((await call('POST', `/books/${book.id}/quotes`, { text: 'Trecho', page: 'xyz' })).status, 400);
   assert.equal((await call('POST', `/books/${book.id}/quotes`, { text: 'Trecho', page: -1 })).status, 400);
@@ -152,7 +157,7 @@ test('asInt rejeita valores inválidos com 400 sem limpar campos existentes, mas
   // Os valores anteriores permaneceram intactos.
   const intact = (await call('GET', `/books/${book.id}`)).json.book;
   assert.equal(intact.pages, 320);
-  assert.equal(intact.year, 2020);
+  assert.equal(intact.year, nextYear);
 
   // Null explícito continua limpando o campo.
   const cleared = await call('PATCH', `/books/${book.id}`, { pages: null, year: null });

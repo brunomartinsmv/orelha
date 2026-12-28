@@ -100,7 +100,7 @@ function ManualSheet({ initialTitle, initialComic = false, comicMode = false, on
           </div>
           <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px">
             <label class="field"><span>Série (opcional)</span><input class="input" placeholder="Ex.: S.H.I.E.L.D." value=${form.series_name} onInput=${set('series_name')} /></label>
-            <label class="field"><span>Ano da série</span><input class="input" type="number" inputmode="numeric" min="1900" placeholder="2010" value=${form.series_year} onInput=${set('series_year')} /></label>
+            <label class="field"><span>Ano da série</span><input class="input" type="number" inputmode="numeric" min="1900" max=${new Date().getFullYear() + 5} placeholder="2010" value=${form.series_year} onInput=${set('series_year')} /></label>
           </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
             <label class="field"><span>Edição / Faixa</span><input class="input" placeholder="Ex.: #1-6 ou Vol. 1" value=${form.issue_number} onInput=${set('issue_number')} /></label>
@@ -113,7 +113,7 @@ function ManualSheet({ initialTitle, initialComic = false, comicMode = false, on
         : html`<label class="field"><span>Autoria (separe por vírgula)</span><input class="input" value=${form.authors} onInput=${set('authors')} /></label>`}
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <label class="field"><span>Páginas</span><input class="input" type="number" inputmode="numeric" min="1" value=${form.pages} onInput=${set('pages')} /></label>
-        <label class="field"><span>Ano</span><input class="input" type="number" inputmode="numeric" min="1" value=${form.year} onInput=${set('year')} /></label>
+        <label class="field"><span>Ano</span><input class="input" type="number" inputmode="numeric" min="1" max=${new Date().getFullYear() + 5} value=${form.year} onInput=${set('year')} /></label>
       </div>
       <div class="field">
         <span class="field-label">Onde entra</span>

@@ -144,9 +144,24 @@ test('searchBooks escapa ":" na query, mescla pt e coalesce requisições in-fli
   ]);
   // Duas chamadas concorrentes para a mesma busca geram apenas 3 requests (general + pt + Apple Books), não 6.
   assert.equal(urls.length, 3);
+  const bgGeneral = new URL(urls.find((u) => u.includes('openlibrary.org') && !u.includes('language%3Apor')));
+  const bgPt = new URL(urls.find((u) => u.includes('openlibrary.org') && u.includes('language%3Apor')));
+  assert.ok(bgGeneral.searchParams.get('fields').includes('editions'), 'modo padrão mantém editions na consulta geral');
+  assert.equal(bgPt.searchParams.get('limit'), '15');
   assert.equal(a[0].title, 'Grande Sertão: Veredas');
   assert.equal(a[0].pages, 600);
   assert.deepEqual(b, a);
+
+  // Modo interativo (/api/search) dispensa editions na consulta geral, mas preserva limit=15 e editions em português.
+  urls.length = 0;
+  db.exec('DELETE FROM api_cache');
+  const interactiveRes = await ol.searchBooks('Grande Sertão: Veredas', { interactive: true });
+  const intGeneral = new URL(urls.find((u) => u.includes('openlibrary.org') && !u.includes('language%3Apor')));
+  const intPt = new URL(urls.find((u) => u.includes('openlibrary.org') && u.includes('language%3Apor')));
+  assert.ok(!intGeneral.searchParams.get('fields').includes('editions'), 'busca interativa não pede editions na geral');
+  assert.ok(intPt.searchParams.get('fields').includes('editions'), 'busca interativa mantém editions em português');
+  assert.equal(intPt.searchParams.get('limit'), '15');
+  assert.equal(interactiveRes[0].title, 'Grande Sertão: Veredas');
 });
 
 test('mescla PT em searchBooks preserva year, isbn, cover_id e subjects quando ptDoc não os traz', async (t) => {

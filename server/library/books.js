@@ -18,6 +18,7 @@ import {
   clampText,
   getBookRow,
   getBookRowsMap,
+  maxBookYear,
   maybePruneExpiredApiCache,
   normalizeOwnedFormats,
   presentBook,
@@ -142,7 +143,7 @@ export function searchLocal(q) {
 export async function search(q) {
   if (!q?.trim()) return [];
   maybePruneExpiredApiCache();
-  const docs = await ol.searchBooks(q);
+  const docs = await ol.searchBooks(q, { interactive: true });
   // O que já está na sua estante também aparece mesmo sem cadastro na Open Library.
   const local = searchLocal(q);
   const isLocal = (doc) => local.some((b) => sameTitle(b.title, doc.title) && authorsMatch(b.authors, doc.authors));
@@ -196,7 +197,8 @@ export function createManualBook(body) {
   const comicFormat = asComicFormat(body.comic_format);
   const publisher = clampText(body.publisher, 80);
   const seriesName = clampText(body.series_name, 160);
-  const seriesYear = asInt(body.series_year, { min: 1900, message: 'Ano da série inválido.' });
+  const maxYear = maxBookYear();
+  const seriesYear = asInt(body.series_year, { min: 1900, max: maxYear, message: 'Ano da série inválido.' });
   const issueNumber = clampText(body.issue_number, 32);
   const issuesCount = asInt(body.issues_count, { min: 1, message: 'Número de edições inválido.' });
   const currentIssue = asInt(body.current_issue, { min: 0, message: 'Edição atual inválida.' });
@@ -212,7 +214,7 @@ export function createManualBook(body) {
   if (!authors.length && credits) {
     authors = [...new Set([...(credits.writer || []), ...(credits.artist || [])])].slice(0, 6);
   }
-  const year = asInt(body.year, { min: 1, message: 'Ano inválido.' });
+  const year = asInt(body.year, { min: 1, max: maxYear, message: 'Ano inválido.' });
   const pages = asInt(body.pages, { min: 1, message: 'Número de páginas inválido.' });
   const isbn = asIsbn(body.isbn);
   const description = clampText(body.description, 10_000);
@@ -273,8 +275,9 @@ export function updateBook(id, body) {
   const title = body.title !== undefined ? clampText(body.title, 300) : undefined;
   if (body.title !== undefined && !title) throw new HttpError(400, 'O título é obrigatório.');
   const authors = body.authors !== undefined ? parseAuthors(body.authors) : undefined;
+  const maxYear = maxBookYear();
   const pages = body.pages !== undefined ? asInt(body.pages, { min: 1, message: 'Número de páginas inválido.' }) : undefined;
-  const year = body.year !== undefined ? asInt(body.year, { min: 1, message: 'Ano inválido.' }) : undefined;
+  const year = body.year !== undefined ? asInt(body.year, { min: 1, max: maxYear, message: 'Ano inválido.' }) : undefined;
   const isbn = body.isbn !== undefined ? asIsbn(body.isbn) : undefined;
   const description = body.description !== undefined ? clampText(body.description, 10_000) : undefined;
   const subjects = body.subjects !== undefined ? asSubjects(body.subjects) : undefined;
@@ -283,7 +286,7 @@ export function updateBook(id, body) {
   const comicFormat = body.comic_format !== undefined ? asComicFormat(body.comic_format) : undefined;
   const publisher = body.publisher !== undefined ? clampText(body.publisher, 80) : undefined;
   const seriesName = body.series_name !== undefined ? clampText(body.series_name, 160) : undefined;
-  const seriesYear = body.series_year !== undefined ? asInt(body.series_year, { min: 1900, message: 'Ano da série inválido.' }) : undefined;
+  const seriesYear = body.series_year !== undefined ? asInt(body.series_year, { min: 1900, max: maxYear, message: 'Ano da série inválido.' }) : undefined;
   const issueNumber = body.issue_number !== undefined ? clampText(body.issue_number, 32) : undefined;
   const issuesCount = body.issues_count !== undefined ? asInt(body.issues_count, { min: 1, message: 'Número de edições inválido.' }) : undefined;
   const currentIssue = body.current_issue !== undefined ? asInt(body.current_issue, { min: 0, message: 'Edição atual inválida.' }) : undefined;

@@ -17,6 +17,7 @@ import {
   clampText,
   getBookRow,
   getBookRowsMap,
+  maxBookYear,
   maybePruneExpiredApiCache,
   parseJsonSafe,
   presentBook,
@@ -295,7 +296,7 @@ export async function getComicIssue(params, { fetchImpl = globalThis.fetch } = {
 
   const seriesName = clampText(params?.series || guideItem?.series_name, 160);
   if (!seriesName) throw new HttpError(400, 'Informe o nome da série.');
-  const seriesYear = params?.year ? asInt(params.year, { min: 1900, message: 'Ano inválido.' }) : (guideItem?.series_year ?? null);
+  const seriesYear = params?.year ? asInt(params.year, { min: 1900, max: maxBookYear(), message: 'Ano inválido.' }) : (guideItem?.series_year ?? null);
   const issueNumber = clampText(params?.number || guideItem?.issue_number || '1', 24) || '1';
   const collectedIn = clampText(params?.collected_in || guideItem?.collected_in, 160);
   const publisher = clampText(params?.publisher || guideItem?.guide_publisher, 80);
@@ -363,7 +364,7 @@ export async function getComicIssue(params, { fetchImpl = globalThis.fetch } = {
 export async function importComicIssue(body, { fetchImpl = globalThis.fetch } = {}) {
   const seriesName = clampText(body?.series_name, 160);
   if (!seriesName) throw new HttpError(400, 'Informe o nome da série.');
-  const seriesYear = body?.series_year ? asInt(body.series_year, { min: 1900, message: 'Ano inválido.' }) : null;
+  const seriesYear = body?.series_year ? asInt(body.series_year, { min: 1900, max: maxBookYear(), message: 'Ano inválido.' }) : null;
   const issueNumber = clampText(body?.issue_number ?? '1', 24) || '1';
   const guideItemId = body?.guide_item_id ? asInt(body.guide_item_id, { min: 1, message: 'Item de guia inválido.' }) : null;
 
@@ -784,7 +785,7 @@ function normalizeGuideItems(rawItems) {
     const series = clampText(raw.series_name, 160);
     const num = clampText(raw.issue_number ?? '1', 24) || '1';
     if (!series) continue;
-    const seriesYear = asInt(raw.series_year, { min: 1900, message: 'Ano da série inválido.' });
+    const seriesYear = asInt(raw.series_year, { min: 1900, max: maxBookYear(), message: 'Ano da série inválido.' });
     const arcOrder = asInt(raw.arc_order, { min: 0, message: 'Ordem do arco inválida.' }) ?? 0;
     const bookId = raw.book_id ? String(raw.book_id) : null;
     if (bookId) requireBook(bookId);

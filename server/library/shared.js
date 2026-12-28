@@ -83,13 +83,15 @@ export const clampText = (v, max) => {
   return s ? s.slice(0, max) : null;
 };
 
-export const asInt = (v, { min = 0, message = 'Número inválido.' } = {}) => {
+export const maxBookYear = () => new Date().getFullYear() + 5;
+
+export const asInt = (v, { min = 0, max = Infinity, message = 'Número inválido.' } = {}) => {
   if (v === undefined || v === null || v === '') return null;
   if (typeof v === 'boolean' || (typeof v === 'string' && !v.trim())) {
     throw new HttpError(400, message);
   }
   const n = Number(v);
-  if (!Number.isInteger(n) || n < min) throw new HttpError(400, message);
+  if (!Number.isInteger(n) || n < min || n > max) throw new HttpError(400, message);
   return n;
 };
 
