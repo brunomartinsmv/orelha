@@ -16,6 +16,7 @@ import {
   onOffline,
   ownedSummary,
   plural,
+  progressMetrics,
   STATUS,
   toast,
   useFetch,
@@ -510,7 +511,7 @@ function AppendIssuesSheet({ guide, onClose }) {
 function GuideCard({ guide, onQuickRead, busyId, offline = false }) {
   const total = guide.core_total || guide.total;
   const read = guide.core_total ? guide.core_read : guide.read;
-  const pct = total > 0 ? Math.min(100, Math.round((read / total) * 100)) : 0;
+  const progress = progressMetrics(read, total);
   const next = guide.next_item;
   const done = guide.total > 0 && !next;
 
@@ -523,10 +524,10 @@ function GuideCard({ guide, onQuickRead, busyId, offline = false }) {
             ${guide.subtitle || [guide.publisher, guide.creator].filter(Boolean).join(' · ')}
           </p>`}
         </div>
-        <span class="comic-pill">${pct}%</span>
+        <span class="comic-pill">${progress.label || '0%'}</span>
       </div>
 
-      <div class="progress collection-bar"><i style=${{ width: `${pct}%` }}></i></div>
+      <div class="progress collection-bar"><i class=${progress.hasFill ? 'filled' : ''} style=${{ width: progress.width }}></i></div>
       <div class="collection-progress-line">
         <span>${num(read)} de ${plural(total, 'edição', 'edições')}${guide.optional_count > 0 ? ' essenciais' : ''}</span>
         ${guide.arcs?.length > 1 && html`<span>${plural(guide.arcs.length, 'arco', 'arcos')}</span>`}
@@ -944,7 +945,7 @@ export function ComicGuideView({ id }) {
 
   const totalCount = hideOptional ? guide.core_total : guide.total;
   const readCount = hideOptional ? guide.core_read : guide.read;
-  const pct = totalCount > 0 ? Math.min(100, Math.round((readCount / totalCount) * 100)) : 0;
+  const progress = progressMetrics(readCount, totalCount);
   const nextItem = hideOptional
     ? (guide.items || []).find((i) => !i.read_at && !i.optional)
     : guide.next_item;
@@ -1035,11 +1036,11 @@ export function ComicGuideView({ id }) {
       <div class="collection-summary-top">
         <div>
           <strong>${num(readCount)} de ${plural(totalCount, 'edição lida', 'edições lidas')}${hideOptional && guide.optional_count > 0 ? ' (essenciais)' : ''}</strong>
-          <span class="muted">${pct}% concluído · ${plural(guide.arcs?.length || 0, 'arco', 'arcos')}${guide.optional_count > 0 ? ` · ${plural(guide.optional_count, 'opcional', 'opcionais')}` : ''}</span>
+          <span class="muted">${progress.label || '0%'} concluído · ${plural(guide.arcs?.length || 0, 'arco', 'arcos')}${guide.optional_count > 0 ? ` · ${plural(guide.optional_count, 'opcional', 'opcionais')}` : ''}</span>
         </div>
         <button type="button" class="btn small" onClick=${() => setAppending(true)}><${Icon.plus} /> Adicionar edições</button>
       </div>
-      <div class="progress collection-bar"><i style=${{ width: `${pct}%` }}></i></div>
+      <div class="progress collection-bar"><i class=${progress.hasFill ? 'filled' : ''} style=${{ width: progress.width }}></i></div>
       <div class="guide-controls">
         <div class="chips" style="margin:0;padding:0" role="group" aria-label="Filtrar edições">
           ${[['all', 'Todas'], ['unread', 'Pendentes'], ['read', 'Lidas']].map(([fid, label]) => html`<button key=${fid} type="button" class=${`chip ${filter === fid ? 'on' : ''}`} aria-pressed=${filter === fid} onClick=${() => setFilter(fid)}>${label}</button>`)}
@@ -1064,7 +1065,7 @@ export function ComicGuideView({ id }) {
 
     <div class="guide-arcs">
       ${groupedArcs.map((arc, idx) => {
-        const arcPct = arc.total > 0 ? Math.round((arc.read / arc.total) * 100) : 0;
+        const arcProgress = progressMetrics(arc.read, arc.total);
         const arcDone = arc.total > 0 && arc.read >= arc.total;
         const defaultOpen = groupedArcs.length <= 2 || arc.name === activeArcName || filter !== 'all';
         return html`<details key=${`${arc.name}-${filter}-${hideOptional}`} id=${`arco-${idx}`} class="arc-card" open=${defaultOpen}>
@@ -1073,7 +1074,7 @@ export function ComicGuideView({ id }) {
               <span class="arc-index">${idx + 1}</span>
               <div style="min-width:0">
                 <strong class="arc-title">${arc.name}</strong>
-                <small class="arc-sub">${arc.read} de ${plural(arc.total, 'edição', 'edições')} · ${arcPct}%</small>
+                <small class="arc-sub">${arc.read} de ${plural(arc.total, 'edição', 'edições')} · ${arcProgress.label || '0%'}</small>
               </div>
             </div>
             <div class="arc-head-actions">
@@ -1082,7 +1083,7 @@ export function ComicGuideView({ id }) {
               </button>
             </div>
           </summary>
-          <div class="progress arc-bar"><i style=${{ width: `${arcPct}%` }}></i></div>
+          <div class="progress arc-bar"><i class=${arcProgress.hasFill ? 'filled' : ''} style=${{ width: arcProgress.width }}></i></div>
           <div class="arc-items">
             ${arc.items.map((item) => {
               const checked = !!item.read_at;

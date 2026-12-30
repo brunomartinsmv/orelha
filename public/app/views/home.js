@@ -1,5 +1,5 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, invalidate, num, plural, useBookTone, useFetch } from '../lib.js';
+import { act, api, authorLine, invalidate, num, plural, progressMetrics, useBookTone, useFetch } from '../lib.js';
 import { Cover, ErrorBox, Icon, ReadingEstimate, ThemeToggle } from '../ui.js';
 import { GoalLine, LogSheet, ProgressSheet, TimerControl } from '../sheets.js';
 import { formatIssueRef, useOfflineState } from './comics.js';
@@ -27,7 +27,7 @@ function BookObject({ book }) {
 
 export function ReadingCard({ book, single = false, timer = false }) {
   const [sheet, setSheet] = useState(null);
-  const pct = book.pages && book.current_page ? Math.min(100, Math.round((book.current_page / book.pages) * 100)) : 0;
+  const progress = progressMetrics(book.current_page, book.pages);
   const where = book.current_page ? `pág. ${num(book.current_page)}${book.pages ? ` de ${num(book.pages)}` : ''}` : 'Ainda no começo';
   const update = () => setSheet('progress');
   return html`<article class="reading-card">
@@ -39,10 +39,10 @@ export function ReadingCard({ book, single = false, timer = false }) {
         <p class="reading-author">${authorLine(book)}</p>
       </a>
       <button class="reading-progress" onClick=${update} aria-label=${`Atualizar página: ${where}`}>
-        <span class="progress" role="progressbar" aria-valuenow=${pct} aria-valuemin="0" aria-valuemax="100"><i style=${{ width: `${pct}%` }}></i></span>
+        ${progress.known && html`<span class="progress" role="progressbar" aria-valuenow=${progress.ariaValue} aria-valuetext=${progress.label} aria-valuemin="0" aria-valuemax="100"><i class=${progress.hasFill ? 'filled' : ''} style=${{ width: progress.width }}></i></span>`}
         <span class="progress-row">
           <span>${where}</span>
-          <span class="progress-edit">${book.pages && book.current_page ? `${pct}%` : ''}<${Icon.edit} /></span>
+          <span class="progress-edit">${progress.known ? (book.current_page ? progress.label : '') : 'definir total'}<${Icon.edit} /></span>
         </span>
       </button>
       <${ReadingEstimate} estimate=${book.reading_estimate} />
@@ -139,12 +139,12 @@ function HomeComicsSection({ comics }) {
       ${guides.map((g) => {
         const total = g.core_total || g.total;
         const read = g.core_total ? g.core_read : g.read;
-        const pct = total > 0 ? Math.min(100, Math.round((read / total) * 100)) : 0;
+        const progress = progressMetrics(read, total);
         return html`<div key=${g.id} class="home-guide-row">
           <a href=${`/quadrinhos/guia/${g.id}`} style="min-width:0;flex:1">
             <div class="home-guide-title">${g.title}</div>
             <div class="home-guide-next">Próxima: <strong>${formatIssueRef(g.next_item)}</strong>${g.next_item?.arc ? ` · ${g.next_item.arc}` : ''}</div>
-            <div class="progress collection-bar" style="margin:6px 0 3px"><i style=${{ width: `${pct}%` }}></i></div>
+            <div class="progress collection-bar" style="margin:6px 0 3px"><i class=${progress.hasFill ? 'filled' : ''} style=${{ width: progress.width }}></i></div>
             <div class="muted" style="font-size:12px">${num(read)} de ${plural(total, 'edição', 'edições')}</div>
           </a>
           <button type="button" class="btn small primary" disabled=${offline || busyId === g.next_item?.id} title=${offline ? 'Sem conexão com o servidor' : undefined} onClick=${() => markNext(g)}>

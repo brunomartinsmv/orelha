@@ -1,5 +1,5 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, COMIC_FORMAT_LABEL, COMIC_FORMATS, COMIC_OWNED_FORMATS, formatDate, goBack, invalidate, localDate, navigate, num, OWNED_FORMATS, plural, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch, usePageTitle } from '../lib.js';
+import { act, api, authorLine, COMIC_FORMAT_LABEL, COMIC_FORMATS, COMIC_OWNED_FORMATS, formatDate, goBack, invalidate, localDate, navigate, num, OWNED_FORMATS, plural, progressMetrics, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch, usePageTitle } from '../lib.js';
 import { durationText } from '../timer.js';
 import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, Stars } from '../ui.js';
 import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteActions, QuoteSheet, GenrePicker, ReadingTime, TimerControl, useReadingSession } from '../sheets.js';
@@ -414,10 +414,8 @@ function BookLoaded({ data, sheet, setSheet }) {
     if (nextIssue >= book.issues_count) setSheet('log');
   };
 
-  const pct = book.pages && book.current_page ? Math.min(100, Math.round((book.current_page / book.pages) * 100)) : 0;
-  const issuePct = isComic && book.issues_count > 1 && book.current_issue
-    ? Math.min(100, Math.round((book.current_issue / book.issues_count) * 100))
-    : 0;
+  const pageProgress = progressMetrics(book.current_page, book.pages);
+  const issueProgress = progressMetrics(book.current_issue, isComic && book.issues_count > 1 ? book.issues_count : 0);
   const ownedSet = new Set(ownedLocal);
   const showCommunity = community && (!isComic || (community.count || 0) >= 10);
   const credits = isComic ? book.credits : null;
@@ -511,9 +509,9 @@ function BookLoaded({ data, sheet, setSheet }) {
               </a>`)}
             </div>`}
             ${isComic && book.status === 'reading' && book.issues_count > 1 && html`<div class="issue-stepper">
-              <div class="progress"><i style=${{ width: `${issuePct}%` }}></i></div>
+              <div class="progress" role="progressbar" aria-valuenow=${issueProgress.ariaValue} aria-valuetext=${issueProgress.label} aria-valuemin="0" aria-valuemax="100"><i class=${issueProgress.hasFill ? 'filled' : ''} style=${{ width: issueProgress.width }}></i></div>
               <div class="progress-row">
-                <span>${book.current_issue ? `Edição ${num(book.current_issue)} de ${num(book.issues_count)} · ${issuePct}%` : `0 de ${num(book.issues_count)} edições`}</span>
+                <span>${book.current_issue ? `Edição ${num(book.current_issue)} de ${num(book.issues_count)} · ${issueProgress.label}` : `0 de ${num(book.issues_count)} edições`}</span>
                 <div class="btn-row">
                   <button type="button" class="btn small" disabled=${savingIssue || !(book.current_issue > 0)} onClick=${() => stepIssue(-1)}>−1</button>
                   <button type="button" class="btn small primary" disabled=${savingIssue} onClick=${() => stepIssue(1)}>+1 edição</button>
@@ -521,9 +519,9 @@ function BookLoaded({ data, sheet, setSheet }) {
               </div>
             </div>`}
             ${book.status === 'reading' && (!isComic || !(book.issues_count > 1) || book.pages) && html`<div>
-              <div class="progress"><i style=${{ width: `${pct}%` }}></i></div>
+              ${pageProgress.known && html`<div class="progress" role="progressbar" aria-valuenow=${pageProgress.ariaValue} aria-valuetext=${pageProgress.label} aria-valuemin="0" aria-valuemax="100"><i class=${pageProgress.hasFill ? 'filled' : ''} style=${{ width: pageProgress.width }}></i></div>`}
               <div class="progress-row">
-                <span>${book.current_page ? `pág. ${num(book.current_page)}${book.pages ? ` de ${num(book.pages)} · ${pct}%` : ''}` : 'Ainda no começo'}</span>
+                <span>${book.current_page ? `pág. ${num(book.current_page)}${pageProgress.known ? ` de ${num(book.pages)} · ${pageProgress.label}` : ''}` : 'Ainda no começo'}</span>
                 <button class="btn small" onClick=${() => setSheet('progress')}>Atualizar página</button>
               </div>
               <${ReadingEstimate} estimate=${book.reading_estimate} />

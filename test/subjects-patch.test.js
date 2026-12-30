@@ -32,6 +32,7 @@ const noopStub = stubModule(`
   export const COMIC_FORMATS = [];
   export const COMIC_FORMAT_LABEL = {};
   export const plural = () => '';
+  export const progressMetrics = () => ({ known: false, rawPct: 0, pct: 0, ariaValue: 0, hasFill: false, width: '0%', label: '' });
   export const queueShelfUpdate = async () => ({});
   export const ratingText = () => '';
   export const refreshLoanCaches = () => {};

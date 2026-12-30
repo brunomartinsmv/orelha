@@ -1,5 +1,5 @@
 import { html, useMemo, useState } from '/vendor/htm-preact.js';
-import { act, api, authorLine, fold, invalidate, moveOrderItem, navigate, num, ownedSummary, plural, queueShelfUpdate, STATUS, toast, useFetch, usePageTitle } from '../lib.js';
+import { act, api, authorLine, fold, invalidate, moveOrderItem, navigate, num, ownedSummary, plural, progressMetrics, queueShelfUpdate, STATUS, toast, useFetch, usePageTitle } from '../lib.js';
 import { computeForecast, formatCalendarSpan, formatFinishDate, formatReadingTime } from '../forecast.js';
 import { Cover, ErrorBox, Icon, PageHeader, Sheet } from '../ui.js';
 import { BookPickerSheet, MissingPagesSheet } from '../sheets.js';
@@ -70,7 +70,7 @@ function CollectionCard({ collection, pace }) {
     () => computeForecast(unread, { minutesPerPage: pace?.minutes_per_page, dailyMinutes: pace?.daily_minutes }),
     [unread, pace?.minutes_per_page, pace?.daily_minutes],
   );
-  const pct = collection.total > 0 ? Math.round((collection.read / collection.total) * 100) : 0;
+  const progress = progressMetrics(collection.read, collection.total);
   const preview = (collection.books || []).slice(0, 5);
 
   return html`<a class="collection-card" href=${`/colecoes/${collection.id}`}>
@@ -87,7 +87,7 @@ function CollectionCard({ collection, pace }) {
         ${collection.want > 0 && html`<span>${plural(collection.want, 'em Quero ler', 'em Quero ler')}</span>`}
         ${collection.owned > 0 && html`<span>${plural(collection.owned, 'possuído', 'possuídos')}</span>`}
       </div>
-      <div class="progress collection-bar"><i style=${{ width: `${pct}%` }}></i></div>
+      <div class="progress collection-bar"><i class=${progress.hasFill ? 'filled' : ''} style=${{ width: progress.width }}></i></div>
       <div class="collection-card-foot">
         ${unread.length === 0 && collection.total > 0
           ? html`<span>${collection.read >= collection.total ? 'Coleção concluída' : 'Sem volumes pendentes'}</span>`
@@ -188,7 +188,7 @@ export function CollectionView({ id }) {
   if (!collection) return html`<main class="page"><${PageHeader} title="Coleção" back="/colecoes" /><div class="skel" style="height:80px;margin-top:20px"></div></main>`;
 
   const missingFromShelf = collection.books.filter((b) => !b.status && !b.has_log).length;
-  const pct = collection.total > 0 ? Math.round((collection.read / collection.total) * 100) : 0;
+  const progress = progressMetrics(collection.read, collection.total);
   const finishText = formatFinishDate(forecast.finishDate, forecast.daysNeeded);
   const spanText = formatCalendarSpan(forecast.daysNeeded);
 
@@ -280,7 +280,7 @@ export function CollectionView({ id }) {
           <span>${spanText ? `${spanText} · ${finishText}` : finishText}</span>
         </div>`}
       </div>
-      <div class="progress collection-bar"><i style=${{ width: `${pct}%` }}></i></div>
+      <div class="progress collection-bar"><i class=${progress.hasFill ? 'filled' : ''} style=${{ width: progress.width }}></i></div>
       ${forecast.missingBooks.length > 0 && html`<div class="forecast-alert" style="margin-top:12px">
         <span class="forecast-alert-copy"><${Icon.alert} /> ${plural(forecast.missingBooks.length, 'volume não lido sem páginas', 'volumes não lidos sem páginas')} fora da previsão.</span>
         <button type="button" class="btn small" onClick=${() => setFixingPages(true)}>Preencher</button>

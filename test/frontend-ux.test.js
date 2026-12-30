@@ -3,15 +3,18 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { registerHooks } from 'node:module';
+import { pathToFileURL } from 'node:url';
 
 const ROOT = join(import.meta.dirname, '..');
+const VENDOR_URL = pathToFileURL(join(ROOT, 'public', 'vendor', 'htm-preact.js')).href;
 const read = (...parts) => readFileSync(join(ROOT, ...parts), 'utf8');
 
-// Stub leve de /vendor/htm-preact.js para importar módulos de browser (ex.: spine.js) no Node.
+// Stub leve de /vendor/htm-preact.js usando o html real do htm e hooks simples no Node.
 const preactStubUrl = `data:text/javascript,${encodeURIComponent(`
-  export const html = () => null;
+  export { html } from ${JSON.stringify(VENDOR_URL)};
   export const useState = (init) => [typeof init === 'function' ? init() : init, () => {}];
   export const useEffect = () => {};
+  export const useLayoutEffect = () => {};
   export const useMemo = (fn) => fn();
   export const useRef = (v) => ({ current: v });
 `)}`;
@@ -26,6 +29,9 @@ registerHooks({
 });
 
 const spine = await import('../public/app/spine.js');
+const { progressMetrics } = await import('../public/app/lib.js');
+const { ReadingCard } = await import('../public/app/views/home.js');
+const { ProgressSheet } = await import('../public/app/sheets.js');
 
 function luminance(hex) {
   const c = [1, 3, 5]
@@ -178,4 +184,138 @@ test('site/index.html e site/styles.css otimizam layout, toque e BookPeek para c
   assert.match(css, /\.peek-foot\s*\{[^}]*grid-template-columns:\s*1fr 1fr;/, 'ações do BookPeek mobile ficam em grade tocável');
   assert.match(css, /env\(safe-area-inset-top\)/, 'respeita safe-area superior');
   assert.match(css, /env\(safe-area-inset-bottom\)/, 'respeita safe-area inferior');
+});
+
+function walkVnode(node, fn) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) { node.forEach((n) => walkVnode(n, fn)); return; }
+  fn(node);
+  walkVnode(node.props?.children, fn);
+}
+
+function textOfVnode(node) {
+  if (node == null || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(textOfVnode).join('');
+  return textOfVnode(node.props?.children);
+}
+
+test('progressMetrics preserva preenchimento visível em avanços pequenos, limita antes de 100% e trata total ausente', () => {
+  assert.deepEqual(progressMetrics(180, null), {
+    known: false, rawPct: 0, pct: 0, ariaValue: 0, hasFill: false, width: '0%', label: '',
+  });
+  assert.deepEqual(progressMetrics(0, 503), {
+    known: true, rawPct: 0, pct: 0, ariaValue: 0, hasFill: false, width: '0%', label: '0%',
+  });
+
+  const start = progressMetrics(1, 503);
+  assert.equal(start.known, true);
+  assert.equal(start.hasFill, true);
+  assert.equal(start.width, '0.2%');
+  assert.equal(start.label, '<1%');
+  assert.equal(start.ariaValue, 0.2);
+
+  const tiny = progressMetrics(1, 50_000);
+  assert.equal(tiny.hasFill, true);
+  assert.equal(tiny.width, '0.01%');
+  assert.equal(tiny.ariaValue, 0.1);
+  assert.equal(tiny.label, '<1%');
+
+  const almostOne = progressMetrics(5, 503);
+  assert.equal(almostOne.label, '<1%');
+  assert.equal(almostOne.ariaValue, 0.9);
+
+  const mid = progressMetrics(118, 182);
+  assert.equal(mid.hasFill, true);
+  assert.equal(mid.pct, 65);
+  assert.equal(mid.label, '65%');
+  assert.equal(mid.width, '64.84%');
+
+  const almostDone = progressMetrics(502, 503);
+  assert.equal(almostDone.pct, 99);
+  assert.equal(almostDone.label, '99%');
+  assert.equal(almostDone.width, '99.8%');
+
+  assert.equal(progressMetrics(503, 503).label, '100%');
+  assert.equal(progressMetrics(250, 200).width, '100%');
+  assert.equal(progressMetrics(-3, 200).hasFill, false);
+});
+
+test('ReadingCard preenche barra para pág. 1 de 503, oculta barra vazia sem total e estilos garantem largura mínima', () => {
+  const withPages = ReadingCard({
+    book: { id: 'OL93082W', title: 'Divina comedia', authors: ['Dante Alighieri'], pages: 503, current_page: 1 },
+  });
+  let bar = null;
+  let editText = '';
+  walkVnode(withPages, (n) => {
+    if (n.type === 'span' && n.props?.role === 'progressbar') bar = n;
+    if (n.type === 'span' && n.props?.class === 'progress-edit') editText = textOfVnode(n);
+  });
+  assert.ok(bar, 'livro com total de páginas exibe a barra de progresso');
+  assert.equal(bar.props['aria-valuenow'], 0.2);
+  assert.equal(bar.props['aria-valuetext'], '<1%');
+  assert.equal(bar.props.children?.props?.class, 'filled');
+  assert.equal(bar.props.children?.props?.style?.width, '0.2%');
+  assert.equal(editText, '<1%');
+
+  const notStarted = ReadingCard({
+    book: { id: 'b-zero', title: 'Início', authors: ['Autor'], pages: 300, current_page: null },
+  });
+  let zeroBar = null;
+  walkVnode(notStarted, (n) => {
+    if (n.type === 'span' && n.props?.role === 'progressbar') zeroBar = n;
+  });
+  assert.ok(zeroBar, 'livro com total ainda no começo exibe a barra vazia');
+  assert.equal(zeroBar.props.children?.props?.class, '');
+  assert.equal(zeroBar.props.children?.props?.style?.width, '0%');
+
+  const withoutPages = ReadingCard({
+    book: { id: 'c_odisseia', title: 'Odisseia', authors: ['Homero'], pages: null, current_page: 180 },
+  });
+  let missingBar = null;
+  let missingEdit = '';
+  walkVnode(withoutPages, (n) => {
+    if (n.type === 'span' && n.props?.role === 'progressbar') missingBar = n;
+    if (n.type === 'span' && n.props?.class === 'progress-edit') missingEdit = textOfVnode(n);
+  });
+  assert.equal(missingBar, null, 'livro sem total de páginas não mostra barra falsa em 0%');
+  assert.equal(missingEdit, 'definir total');
+
+  const css = read('public', 'styles.css');
+  assert.match(css, /\.progress > i\.filled\s*\{\s*min-width:\s*6px;\s*\}/, 'barra preenchida garante largura mínima visível');
+  assert.match(css, /\.goal-bar > i\.filled\s*\{\s*min-width:\s*4px;\s*\}/, 'barra fina da meta garante largura mínima visível');
+});
+
+test('ProgressSheet exibe campo opcional de total de páginas quando o livro não tem total e barra preenchida quando tem', () => {
+  const withoutTotal = ProgressSheet({
+    book: { id: 'c_odisseia', title: 'Odisseia', authors: ['Homero'], pages: null, current_page: 180 },
+    onClose: () => {},
+  });
+  const inputsWithout = [];
+  let barWithout = null;
+  walkVnode(withoutTotal, (n) => {
+    if (n.type === 'input') inputsWithout.push(n);
+    if (n.type === 'div' && n.props?.role === 'progressbar') barWithout = n;
+  });
+  assert.equal(inputsWithout.length, 2, 'livro sem total exibe página atual e total de páginas');
+  assert.equal(inputsWithout[1].props.placeholder, 'Opcional');
+  assert.equal(barWithout, null, 'sem total informado não mostra barra vazia');
+
+  const withTotal = ProgressSheet({
+    book: { id: 'OL93082W', title: 'Divina comedia', authors: ['Dante Alighieri'], pages: 503, current_page: 1 },
+    onClose: () => {},
+  });
+  const inputsWith = [];
+  let barWith = null;
+  let sheetText = '';
+  walkVnode(withTotal, (n) => {
+    if (n.type === 'input') inputsWith.push(n);
+    if (n.type === 'div' && n.props?.role === 'progressbar') barWith = n;
+  });
+  sheetText = textOfVnode(withTotal);
+  assert.equal(inputsWith.length, 1, 'livro com total mantém formulário simples');
+  assert.ok(barWith, 'livro com total exibe barra de progresso');
+  assert.equal(barWith.props.children?.props?.class, 'filled');
+  assert.equal(barWith.props.children?.props?.style?.width, '0.2%');
+  assert.match(sheetText, /<1% do livro/);
 });

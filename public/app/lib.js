@@ -839,6 +839,30 @@ export const monthName = (i) => MONTHS[i];
 export const num = (n) => Number(n || 0).toLocaleString('pt-BR');
 export const plural = (n, one, many) => `${num(n)} ${n === 1 ? one : many}`;
 
+// Calcula preenchimento e rótulo de barra de progresso sem zerar avanços pequenos (< 0,5%)
+// nem arredondar para 100% antes da última página/edição.
+export function progressMetrics(current, total) {
+  const max = Number(total);
+  if (!Number.isFinite(max) || max <= 0) {
+    return { known: false, rawPct: 0, pct: 0, ariaValue: 0, hasFill: false, width: '0%', label: '' };
+  }
+  const done = Number(current);
+  if (!Number.isFinite(done) || done <= 0) {
+    return { known: true, rawPct: 0, pct: 0, ariaValue: 0, hasFill: false, width: '0%', label: '0%' };
+  }
+  if (done >= max) {
+    return { known: true, rawPct: 100, pct: 100, ariaValue: 100, hasFill: true, width: '100%', label: '100%' };
+  }
+  const rawPct = (done / max) * 100;
+  const width = `${Math.max(0.01, Math.round(rawPct * 100) / 100)}%`;
+  if (rawPct < 1) {
+    const ariaValue = Math.min(0.9, Math.max(0.1, Math.round(rawPct * 10) / 10));
+    return { known: true, rawPct, pct: 0, ariaValue, hasFill: true, width, label: '<1%' };
+  }
+  const pct = Math.min(99, Math.round(rawPct));
+  return { known: true, rawPct, pct, ariaValue: pct, hasFill: true, width, label: `${pct}%` };
+}
+
 export function localDate(offsetDays = 0) {
   const d = new Date();
   d.setDate(d.getDate() + offsetDays);
