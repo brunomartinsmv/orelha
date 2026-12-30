@@ -13,6 +13,7 @@ import {
   OWNED_FORMATS,
   ownedSummary,
   plural,
+  progressMetrics,
   queueCreateLog,
   queueDeleteLog,
   queueDeleteQuote,
@@ -207,23 +208,75 @@ export function LogSheet({ book, log, logs = null, onClose, onSaved }) {
 
 export function ProgressSheet({ book, onClose, onFinish }) {
   const [page, setPage] = useState(book.current_page ?? '');
+  const [totalPages, setTotalPages] = useState('');
   const [saving, setSaving] = useState(false);
-  const pct = book.pages && page ? Math.min(100, Math.round((Number(page) / book.pages) * 100)) : null;
+  const needsTotal = !book.pages;
+  const hasPage = page !== '';
+  const hasNewTotal = needsTotal && totalPages !== '';
+  const parsedTotal = hasNewTotal ? Number(totalPages) : null;
+  const effectivePages = book.pages || (Number.isInteger(parsedTotal) && parsedTotal > 0 ? parsedTotal : null);
+  const progress = progressMetrics(hasPage ? Number(page) : 0, effectivePages);
 
   const save = async (e) => {
     e.preventDefault();
-    if (page === '' || saving) return;
-    const numPage = Number(page);
-    if (!Number.isInteger(numPage) || numPage < 0) {
-      toast('Página inválida.', 'err');
-      return;
+    if ((!hasPage && !hasNewTotal) || saving) return;
+    let numTotal = book.pages || null;
+    if (hasNewTotal) {
+      if (!Number.isInteger(parsedTotal) || parsedTotal < 1) {
+        toast('Total de páginas inválido.', 'err');
+        return;
+      }
+      numTotal = parsedTotal;
     }
-    if (book.pages && numPage >= book.pages) {
-      if (onFinish) { onClose(); onFinish(); return; }
-      if (numPage > book.pages) { toast(`Este livro tem ${book.pages} páginas.`, 'err'); return; }
+    let numPage = null;
+    if (hasPage) {
+      numPage = Number(page);
+      if (!Number.isInteger(numPage) || numPage < 0) {
+        toast('Página inválida.', 'err');
+        return;
+      }
+      if (numTotal && numPage > numTotal) {
+        if (!hasNewTotal && onFinish) { onClose(); onFinish(); return; }
+        toast(hasNewTotal ? 'A página atual não pode passar do total de páginas.' : `Este livro tem ${num(numTotal)} páginas.`, 'err');
+        return;
+      }
+      if (!hasNewTotal && numTotal && numPage === numTotal && onFinish) {
+        onClose();
+        onFinish();
+        return;
+      }
     }
     setSaving(true);
-    const res = await queueProgress(book, { page: numPage, on_day: localDate() });
+    let targetBook = book;
+    if (hasNewTotal) {
+      try {
+        await api(`/books/${encodeURIComponent(book.id)}`, { method: 'PATCH', body: { pages: numTotal } });
+        invalidate();
+        targetBook = { ...book, pages: numTotal };
+      } catch (err) {
+        setSaving(false);
+        toast(err.message || 'Não foi possível salvar o total de páginas.', 'err');
+        return;
+      }
+    }
+    if (!hasPage || (hasNewTotal && numPage === book.current_page)) {
+      setSaving(false);
+      if (hasPage && numTotal && numPage >= numTotal && onFinish) {
+        onClose();
+        onFinish();
+        return;
+      }
+      toast('Total de páginas salvo.');
+      onClose();
+      return;
+    }
+    if (numTotal && numPage >= numTotal && onFinish) {
+      setSaving(false);
+      onClose();
+      onFinish();
+      return;
+    }
+    const res = await queueProgress(targetBook, { page: numPage, on_day: localDate() });
     setSaving(false);
     if (res.status === 'synced') {
       toast('Página atualizada.');
@@ -239,13 +292,24 @@ export function ProgressSheet({ book, onClose, onFinish }) {
 
   return html`<${Sheet} title="Em que página você está?" onClose=${onClose}>
     <form onSubmit=${save}>
-      <p class="muted" style="font-size:14px">${book.title}${book.pages ? ` · ${book.pages} páginas` : ''}</p>
-      <label class="field"><span>Página atual</span>
-        <input class="input" type="number" inputmode="numeric" min="0" max=${book.pages || undefined} autofocus value=${page} onInput=${(e) => setPage(e.target.value)} />
-      </label>
-      ${book.pages && html`<div class="progress"><i style=${{ width: `${pct || 0}%` }}></i></div>
-        <p class="muted" style="font-size:13px">${pct ?? 0}% do livro</p>`}
-      <button class="btn primary block" style="margin-top:16px" disabled=${saving || page === ''}>Salvar</button>
+      <p class="muted" style="font-size:14px">${book.title}${effectivePages ? ` · ${num(effectivePages)} páginas` : ''}</p>
+      ${needsTotal
+        ? html`<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            <label class="field"><span>Página atual</span>
+              <input class="input" type="number" inputmode="numeric" min="0" max=${effectivePages || undefined} autofocus value=${page} onInput=${(e) => setPage(e.target.value)} />
+            </label>
+            <label class="field"><span>Total de páginas</span>
+              <input class="input" type="number" inputmode="numeric" min="1" placeholder="Opcional" value=${totalPages} onInput=${(e) => setTotalPages(e.target.value)} />
+            </label>
+          </div>`
+        : html`<label class="field"><span>Página atual</span>
+            <input class="input" type="number" inputmode="numeric" min="0" max=${book.pages || undefined} autofocus value=${page} onInput=${(e) => setPage(e.target.value)} />
+          </label>`}
+      ${effectivePages
+        ? html`<div class="progress" role="progressbar" aria-valuenow=${progress.ariaValue} aria-valuetext=${progress.label} aria-valuemin="0" aria-valuemax="100"><i class=${progress.hasFill ? 'filled' : ''} style=${{ width: progress.width }}></i></div>
+          <p class="muted" style="font-size:13px">${progress.label} do livro</p>`
+        : html`<p class="muted" style="font-size:13px;margin-top:8px">Informe o total de páginas para acompanhar a barra e o percentual.</p>`}
+      <button class="btn primary block" style="margin-top:16px" disabled=${saving || (!hasPage && !hasNewTotal)}>Salvar</button>
       ${onFinish && html`<button type="button" class="btn block" style="margin-top:8px" onClick=${() => { onClose(); onFinish(); }}><${Icon.check} /> Terminei este livro</button>`}
     </form>
   <//>`;
@@ -376,7 +440,7 @@ function GoalSheet({ goal, onClose }) {
 // Meta como rodapé: o número leva aos Números da leitura (onde pedir), o lápis muda a meta.
 export function GoalLine({ goal, statsLink = false }) {
   const [open, setOpen] = useState(false);
-  const pct = goal.target ? Math.min(100, (goal.done / goal.target) * 100) : 0;
+  const progress = progressMetrics(goal.done, goal.target);
   const edit = () => setOpen(true);
   const label = html`<span>Meta de ${goal.year}</span><span class="goal-count"><b>${goal.done}</b> de ${goal.target} livros</span>`;
   return html`<div class=${`goal ${goal.target ? 'has-target' : 'no-target'}`}>
@@ -387,7 +451,7 @@ export function GoalLine({ goal, statsLink = false }) {
             : html`<span class="goal-label">${label}</span>`}
           <button class="goal-edit" onClick=${edit} aria-label="Alterar meta" title="Alterar meta"><${Icon.edit} /></button>
         </div>
-        <span class="progress goal-bar"><i style=${{ width: `${pct}%` }}></i></span>`
+        <span class="progress goal-bar" role="progressbar" aria-valuenow=${progress.ariaValue} aria-valuetext=${progress.label} aria-valuemin="0" aria-valuemax="100"><i class=${progress.hasFill ? 'filled' : ''} style=${{ width: progress.width }}></i></span>`
       : html`<button class="goal-set" onClick=${edit}><${Icon.edit} /><span>Definir meta de livros para ${goal.year}</span></button>`}
     ${open && html`<${GoalSheet} goal=${goal} onClose=${() => setOpen(false)} />`}
   </div>`;

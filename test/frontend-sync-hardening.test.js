@@ -1237,6 +1237,18 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
       return { y, m: m - 1, d, weekday: 'seg' };
     };
     export const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+    export const progressMetrics = (current, total) => {
+      const max = Number(total);
+      if (!Number.isFinite(max) || max <= 0) return { known: false, rawPct: 0, pct: 0, ariaValue: 0, hasFill: false, width: '0%', label: '' };
+      const done = Number(current);
+      if (!Number.isFinite(done) || done <= 0) return { known: true, rawPct: 0, pct: 0, ariaValue: 0, hasFill: false, width: '0%', label: '0%' };
+      if (done >= max) return { known: true, rawPct: 100, pct: 100, ariaValue: 100, hasFill: true, width: '100%', label: '100%' };
+      const rawPct = (done / max) * 100;
+      const width = Math.max(0.01, Math.round(rawPct * 100) / 100) + '%';
+      if (rawPct < 1) return { known: true, rawPct, pct: 0, ariaValue: Math.min(0.9, Math.max(0.1, Math.round(rawPct * 10) / 10)), hasFill: true, width, label: '<1%' };
+      const pct = Math.min(99, Math.round(rawPct));
+      return { known: true, rawPct, pct, ariaValue: pct, hasFill: true, width, label: pct + '%' };
+    };
     export const prefetchCover = () => {};
     export const prefetchCovers = () => () => {};
     export const queueShelfUpdate = async (book, patch) => {
@@ -1572,6 +1584,187 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
     ctx.harness.unmount();
     delete globalThis.__ORELHA_VIEW_TEST__;
     globalThis.history = prevHistory;
+    hooks.deregister();
+  }
+});
+
+test('ProgressSheet salva total de páginas opcional sem duplicar progresso e atualiza prévia ao vivo', async () => {
+  const makeHarness = () => ({
+    idx: 0,
+    states: [],
+    resetRender() { this.idx = 0; },
+  });
+
+  const ctx = {
+    harness: makeHarness(),
+    apiCalls: [],
+    queuedProgress: [],
+    toasts: [],
+    invalidated: 0,
+  };
+  globalThis.__ORELHA_PROGRESS_TEST__ = ctx;
+
+  const preactUrl = `data:text/javascript,${encodeURIComponent(`
+    export { html } from ${JSON.stringify(VENDOR_URL)};
+    export const useState = (init) => {
+      const h = globalThis.__ORELHA_PROGRESS_TEST__.harness;
+      const i = h.idx++;
+      if (!(i in h.states)) h.states[i] = typeof init === 'function' ? init() : init;
+      return [h.states[i], (v) => { h.states[i] = typeof v === 'function' ? v(h.states[i]) : v; }];
+    };
+    export const useEffect = () => {};
+    export const useRef = (v) => ({ current: v });
+  `)}`;
+
+  const libStubUrl = `data:text/javascript,${encodeURIComponent(`
+    const c = () => globalThis.__ORELHA_PROGRESS_TEST__;
+    export const act = async (fn) => fn();
+    export const api = async (path, opts) => { c().apiCalls.push({ path, opts }); return {}; };
+    export const authorLine = (b) => (b.authors || []).join(', ');
+    export const COMIC_OWNED_FORMATS = [];
+    export const discardSyncItem = () => {};
+    export const formatDate = (d) => d || '';
+    export const invalidate = () => { c().invalidated += 1; };
+    export const localDate = () => '2026-12-29';
+    export const num = (n) => String(n ?? 0);
+    export const OWNED_FORMATS = [];
+    export const ownedSummary = () => '';
+    export const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+    export const progressMetrics = (current, total) => {
+      const max = Number(total);
+      if (!Number.isFinite(max) || max <= 0) return { known: false, rawPct: 0, pct: 0, ariaValue: 0, hasFill: false, width: '0%', label: '' };
+      const done = Number(current);
+      if (!Number.isFinite(done) || done <= 0) return { known: true, rawPct: 0, pct: 0, ariaValue: 0, hasFill: false, width: '0%', label: '0%' };
+      if (done >= max) return { known: true, rawPct: 100, pct: 100, ariaValue: 100, hasFill: true, width: '100%', label: '100%' };
+      const rawPct = (done / max) * 100;
+      const width = Math.max(0.01, Math.round(rawPct * 100) / 100) + '%';
+      if (rawPct < 1) return { known: true, rawPct, pct: 0, ariaValue: Math.min(0.9, Math.max(0.1, Math.round(rawPct * 10) / 10)), hasFill: true, width, label: '<1%' };
+      const pct = Math.min(99, Math.round(rawPct));
+      return { known: true, rawPct, pct, ariaValue: pct, hasFill: true, width, label: pct + '%' };
+    };
+    export const queueCreateLog = async () => ({ status: 'synced' });
+    export const queueDeleteLog = async () => ({ status: 'synced' });
+    export const queueDeleteQuote = async () => ({ status: 'synced' });
+    export const queueProgress = async (book, payload) => { c().queuedProgress.push({ book, payload }); return { status: 'synced' }; };
+    export const queueQuote = async () => ({ status: 'synced' });
+    export const queueShelfUpdate = async () => ({ status: 'synced' });
+    export const queueUpdateLog = async () => ({ status: 'synced' });
+    export const queueUpdateQuote = async () => ({ status: 'synced' });
+    export const ratingText = () => '';
+    export const refreshLoanCaches = () => {};
+    export const retrySyncItem = () => {};
+    export const STATUS = {};
+    export const syncNow = () => {};
+    export const toast = (msg, kind = 'ok') => { c().toasts.push({ msg, kind }); };
+    export const useFetch = () => ({ data: null, error: null });
+    export const useSyncState = () => ({ items: [] });
+  `)}`;
+
+  const uiStubUrl = `data:text/javascript,${encodeURIComponent(`
+    const Comp = ({ children }) => children || null;
+    export const Cover = Comp;
+    export const ErrorBox = Comp;
+    export const Icon = new Proxy({}, { get: () => () => null });
+    export const Sheet = Comp;
+    export const StarInput = Comp;
+    export const Toggle = Comp;
+  `)}`;
+
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '/vendor/htm-preact.js') return { url: preactUrl, shortCircuit: true };
+      if (context.parentURL?.includes('/public/app/sheets.js')) {
+        if (specifier === './lib.js') return { url: libStubUrl, shortCircuit: true };
+        if (specifier === './ui.js') return { url: uiStubUrl, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+
+  const walk = (node, fn) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach((n) => walk(n, fn)); return; }
+    fn(node);
+    walk(node.props?.children, fn);
+  };
+  const textOf = (node) => {
+    if (node == null || typeof node === 'boolean') return '';
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map(textOf).join('');
+    return textOf(node.props?.children);
+  };
+
+  try {
+    const { ProgressSheet } = await import(`../public/app/sheets.js?progress=${Date.now()}`);
+    const book = { id: 'c_odisseia', title: 'Odisseia', authors: ['Homero'], pages: null, current_page: 180 };
+
+    // 1) Informar só o total de páginas: exibe prévia ao vivo, faz PATCH e não duplica entrada em progress.
+    let closed = 0;
+    ctx.harness = makeHarness();
+    ctx.harness.resetRender();
+    let tree = ProgressSheet({ book, onClose: () => { closed += 1; } });
+    const inputs = [];
+    walk(tree, (n) => { if (n.type === 'input') inputs.push(n); });
+    assert.equal(inputs.length, 2);
+
+    inputs[1].props.onInput({ target: { value: '576' } });
+    ctx.harness.resetRender();
+    tree = ProgressSheet({ book, onClose: () => { closed += 1; } });
+    let bar = null;
+    let form = null;
+    walk(tree, (n) => {
+      if (n.type === 'div' && n.props?.role === 'progressbar') bar = n;
+      if (n.type === 'form') form = n;
+    });
+    assert.ok(bar, 'prévia da barra aparece assim que o total é digitado');
+    assert.equal(bar.props.children?.props?.class, 'filled');
+    assert.equal(bar.props.children?.props?.style?.width, '31.25%');
+    assert.match(textOf(tree), /31% do livro/);
+
+    await form.props.onSubmit({ preventDefault() {} });
+    assert.deepEqual(ctx.apiCalls, [{ path: '/books/c_odisseia', opts: { method: 'PATCH', body: { pages: 576 } } }]);
+    assert.equal(ctx.queuedProgress.length, 0);
+    assert.equal(ctx.invalidated, 1);
+    assert.equal(closed, 1);
+
+    // 2) Total menor que a página atual bloqueia antes de enviar PATCH.
+    ctx.apiCalls.length = 0;
+    ctx.toasts.length = 0;
+    ctx.harness = makeHarness();
+    ctx.harness.resetRender();
+    tree = ProgressSheet({ book, onClose: () => {} });
+    const inputsErr = [];
+    walk(tree, (n) => { if (n.type === 'input') inputsErr.push(n); });
+    inputsErr[1].props.onInput({ target: { value: '100' } });
+    ctx.harness.resetRender();
+    tree = ProgressSheet({ book, onClose: () => {} });
+    form = null;
+    walk(tree, (n) => { if (n.type === 'form') form = n; });
+    await form.props.onSubmit({ preventDefault() {} });
+    assert.equal(ctx.apiCalls.length, 0);
+    assert.equal(ctx.toasts.at(-1)?.kind, 'err');
+
+    // 3) Alterar página atual e total juntos envia PATCH e depois queueProgress com book.pages atualizado.
+    ctx.apiCalls.length = 0;
+    ctx.queuedProgress.length = 0;
+    ctx.harness = makeHarness();
+    ctx.harness.resetRender();
+    tree = ProgressSheet({ book, onClose: () => {} });
+    const inputsBoth = [];
+    walk(tree, (n) => { if (n.type === 'input') inputsBoth.push(n); });
+    inputsBoth[0].props.onInput({ target: { value: '195' } });
+    inputsBoth[1].props.onInput({ target: { value: '576' } });
+    ctx.harness.resetRender();
+    tree = ProgressSheet({ book, onClose: () => {} });
+    form = null;
+    walk(tree, (n) => { if (n.type === 'form') form = n; });
+    await form.props.onSubmit({ preventDefault() {} });
+    assert.equal(ctx.apiCalls.length, 1);
+    assert.equal(ctx.queuedProgress.length, 1);
+    assert.equal(ctx.queuedProgress[0].book.pages, 576);
+    assert.equal(ctx.queuedProgress[0].payload.page, 195);
+  } finally {
+    delete globalThis.__ORELHA_PROGRESS_TEST__;
     hooks.deregister();
   }
 });
