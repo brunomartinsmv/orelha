@@ -1,24 +1,30 @@
 import { html, useState } from '/vendor/htm-preact.js';
-import { act, api, filterQuotes, invalidate, num, plural, useFetch } from '../lib.js';
-import { Cover, ErrorBox, Icon, PageHeader, ThemeToggle } from '../ui.js';
-import { BookPickerSheet, QuoteActions } from '../sheets.js';
+import { authorLine, filterQuotes, invalidate, num, plural, ratingText, useFetch } from '../lib.js';
+import { Cover, ErrorBox, Icon, PageHeader, Stars, ThemeToggle } from '../ui.js';
+import { QuoteActions } from '../sheets.js';
 import { DemoNotice } from './home.js';
 
-function Favorites({ slots }) {
-  const [picking, setPicking] = useState(null);
-  const pick = async (book) => {
-    const slot = picking;
-    setPicking(null);
-    await act(() => api(`/favorites/${slot}`, { method: 'PUT', body: { book_id: book.id } }), 'Agora está nos seus 4 favoritos.');
-  };
+function guideHref(book) {
+  return `/quadrinhos/guia/${book.guide_id}${book.arc_name ? `?arco=${encodeURIComponent(book.arc_name)}` : ''}`;
+}
+
+export function Favorites({ items }) {
+  const books = (items || []).filter(Boolean);
   return html`<section class="section">
-    <div class="section-head"><h2 class="section-title">Meus 4 favoritos</h2></div>
-    <div class="fav-grid">
-      ${slots.map((book, i) => (book
-        ? html`<a key=${i} class="cover-link" href=${`/livro/${encodeURIComponent(book.id)}`}><${Cover} book=${book} /></a>`
-        : html`<button key=${i} class="fav-empty" onClick=${() => setPicking(i + 1)} aria-label=${`Escolher livro ${i + 1}`}><${Icon.plus} /></button>`))}
-    </div>
-    ${picking && html`<${BookPickerSheet} title="Escolha um livro" onPick=${pick} onClose=${() => setPicking(null)} />`}
+    <div class="section-head"><h2 class="section-title">Meus favoritos</h2></div>
+    ${books.length > 0
+      ? html`<div class="fav-grid">
+          ${books.map((book) => {
+            const isGuide = !!book.guide_id;
+            const href = isGuide ? guideHref(book) : `/livro/${encodeURIComponent(book.id)}`;
+            const meta = [book.title, authorLine(book), book.rating ? `${ratingText(book.rating)} estrelas` : null].filter(Boolean).join(', ');
+            return html`<a key=${book.id} class="cover-link fav-item" href=${href} title=${meta} aria-label=${meta}>
+              <${Cover} book=${book} />
+              ${book.rating && html`<div class="fav-rating"><${Stars} value=${book.rating} size=${13} />${isGuide && html`<span>${ratingText(book.rating)}</span>`}</div>`}
+            </a>`;
+          })}
+        </div>`
+      : html`<p class="muted fav-empty-copy">Dê nota às suas leituras para ver seus favoritos aqui.</p>`}
   </section>`;
 }
 
@@ -43,7 +49,7 @@ export function YouView() {
       <a href="/numeros"><b>${num(data.goal.done)}</b>em ${year}</a>
     </div>
 
-    <${Favorites} slots=${data.favorites} />
+    <${Favorites} items=${data.favorites} />
 
     <section class="section">
       <div class="menu">

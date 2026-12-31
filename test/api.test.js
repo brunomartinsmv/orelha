@@ -818,14 +818,52 @@ test('números do ano somam leituras, páginas e meias estrelas', async () => {
   assert.ok(Array.isArray(p.recap_years) && p.recap_years.includes(2019), 'perfil lista anos com leitura concluída para a retrospectiva');
 });
 
-test('favoritos: um livro ocupa só um lugar', async () => {
-  const book = await newBook('Favorito');
-  await call('PUT', '/favorites/1', { book_id: book.id });
-  const after = (await call('PUT', '/favorites/3', { book_id: book.id })).json;
-  assert.equal(after[0], null);
-  assert.equal(after[2].id, book.id);
-  assert.equal((await call('PUT', '/favorites/9', { book_id: book.id })).status, 400);
-  await call('PUT', '/favorites/3', { book_id: null });
+test('favoritos: ordena automaticamente pelas maiores notas (até 6), desempata por data e reage a alterações', async () => {
+  db.exec('DELETE FROM logs; DELETE FROM shelf; DELETE FROM books;');
+  const b1 = await newBook('Nota 10 Antigo');
+  const b2 = await newBook('Nota 10 Recente');
+  const b3 = await newBook('Nota 9');
+  const b4 = await newBook('Nota 8 Datado');
+  const b5 = await newBook('Nota 8 Sem Data');
+  const b6 = await newBook('Nota 7');
+  const b7 = await newBook('Nota 6 Fora do Top 6');
+  const unrated = await newBook('Sem Nota');
+
+  await call('POST', `/books/${b1.id}/logs`, { rating: 10, finished_on: '2024-01-10' });
+  await call('POST', `/books/${b2.id}/logs`, { rating: 10, finished_on: '2026-05-01' });
+  const log3 = (await call('POST', `/books/${b3.id}/logs`, { rating: 9, finished_on: '2025-03-01' })).json;
+  await call('POST', `/books/${b4.id}/logs`, { rating: 8, finished_on: '2025-02-01' });
+  await call('POST', `/books/${b5.id}/logs`, { rating: 8 });
+  await call('POST', `/books/${b6.id}/logs`, { rating: 7, finished_on: '2026-01-01' });
+  await call('POST', `/books/${b7.id}/logs`, { rating: 6, finished_on: '2026-06-01' });
+  await call('POST', `/books/${unrated.id}/logs`, { finished_on: '2026-07-01' });
+
+  const p1 = (await call('GET', '/profile')).json;
+  assert.deepEqual(
+    p1.favorites.map((b) => [b.id, b.rating]),
+    [
+      [b2.id, 10],
+      [b1.id, 10],
+      [b3.id, 9],
+      [b4.id, 8],
+      [b5.id, 8],
+      [b6.id, 7],
+    ],
+  );
+
+  // Releitura mais recente com nota menor prevalece sobre a nota antiga.
+  await call('POST', `/books/${b1.id}/logs`, { rating: 4, finished_on: '2026-08-01', reread: true });
+  const p2 = (await call('GET', '/profile')).json;
+  assert.deepEqual(p2.favorites.map((b) => b.id), [b2.id, b3.id, b4.id, b5.id, b6.id, b7.id]);
+
+  // Limpar nota tira o livro dos favoritos.
+  await call('PATCH', `/logs/${log3.id}`, { rating: null });
+  const p3 = (await call('GET', '/profile')).json;
+  assert.ok(!p3.favorites.some((b) => b.id === b3.id));
+  assert.deepEqual(p3.favorites.map((b) => b.id), [b2.id, b4.id, b5.id, b6.id, b7.id, b1.id]);
+
+  // Endpoint manual antigo não existe mais.
+  assert.equal((await call('PUT', '/favorites/1', { book_id: unrated.id })).status, 404);
 });
 
 test('listas: adiciona sem duplicar, reordena e remove', async () => {
@@ -1101,7 +1139,7 @@ test('reimporta o próprio CSV do Orelha e restaura backup JSON completo de form
   const list = (await call('POST', '/lists', { title: 'Lista do Backup', description: 'Top', ranked: true })).json;
   await call('POST', `/lists/${list.id}/items`, { book_id: b2.id });
   await call('POST', `/lists/${list.id}/items`, { book_id: b1.id });
-  await call('PUT', '/favorites/2', { book_id: b1.id });
+  db.prepare('INSERT INTO favorites (slot, book_id, demo) VALUES (?, ?, 0)').run(2, b1.id);
 
   const exportedJson = (await call('GET', '/export.json')).json;
   const exportedCsv = (await call('GET', '/export.csv')).text;
@@ -1126,7 +1164,7 @@ test('reimporta o próprio CSV do Orelha e restaura backup JSON completo de form
   assert.equal(page1.logs[0].format, 'paper');
   assert.equal(page1.quotes[0].text, 'Frase marcante do backup.');
   assert.equal(page1.quotes[0].page, 123);
-  assert.equal(page1.favorite_slot, 2);
+  assert.equal(db.prepare('SELECT slot FROM favorites WHERE book_id = ?').get(b1.id)?.slot, 2);
 
   const page2 = (await call('GET', `/books/${b2.id}`)).json;
   assert.equal(page2.book.status, 'reading');
@@ -1219,7 +1257,7 @@ test('restauração JSON preserva identidades distintas, favoritos sem estante, 
   const vol1 = await newBook('Coleção: Volume I', { authors: 'Ana', isbn: '9788500000501' });
   const vol2 = await newBook('Coleção: Volume II', { authors: 'Ana', isbn: '9788500000502' });
   const favOnly = await newBook('Só Favorito');
-  await call('PUT', '/favorites/1', { book_id: favOnly.id });
+  db.prepare('INSERT INTO favorites (slot, book_id, demo) VALUES (?, ?, 0)').run(1, favOnly.id);
 
   await call('POST', `/books/${vol1.id}/logs`, { rating: 4 });
   await call('POST', `/books/${vol1.id}/logs`, { rating: 4 });
@@ -1258,7 +1296,7 @@ test('restauração JSON preserva identidades distintas, favoritos sem estante, 
   assert.equal(restored.skipped, 0);
   assert.equal((await call('GET', `/books/${vol1.id}`)).json.logs.length, 2);
   assert.equal((await call('GET', `/books/${vol2.id}`)).json.book.rating, 10);
-  assert.equal((await call('GET', `/books/${favOnly.id}`)).json.favorite_slot, 1);
+  assert.equal(db.prepare('SELECT slot FROM favorites WHERE book_id = ?').get(favOnly.id)?.slot, 1);
   assert.equal((await call('GET', '/lists')).json.filter((l) => l.title === 'Mesmo Nome').length, 2);
   assert.equal((await call('GET', '/home')).json.demo, true);
 
@@ -2750,7 +2788,7 @@ test('export.csv falha com 500 JSON antes de enviar cabeçalhos, goal rejeita bo
   await call('PUT', `/books/${demoOwned.id}/shelf`, { owned_formats: ['physical'] });
   await call('POST', `/books/${demoProgress.id}/progress`, { page: 42, on_day: '2026-06-10' });
   await call('POST', `/books/${demoQuote.id}/quotes`, { text: 'Trecho pessoal em livro demo' });
-  await call('PUT', '/favorites/4', { book_id: demoFav.id });
+  db.prepare('INSERT INTO favorites (slot, book_id, demo) VALUES (?, ?, 0)').run(4, demoFav.id);
   db.prepare(`INSERT INTO drops (book_id, dropped_on, demo) VALUES (?, '2026-06-11', 0)`).run(demoDrop.id);
 
   assert.equal((await call('POST', '/demo/clear')).status, 200);

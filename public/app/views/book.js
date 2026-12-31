@@ -249,22 +249,6 @@ function EditSheet({ book, comicMode = false, onClose }) {
   <//>`;
 }
 
-function FavoritePicker({ book, onClose }) {
-  const { data } = useFetch('/profile');
-  const slots = data?.favorites || [null, null, null, null];
-  const pick = async (i) => {
-    const ok = await act(() => api(`/favorites/${i + 1}`, { method: 'PUT', body: { book_id: book.id } }), 'Agora está nos seus 4 favoritos.');
-    if (ok) onClose();
-  };
-  return html`<${Sheet} title="Qual dos 4 favoritos ele substitui?" onClose=${onClose}>
-    <div class="fav-grid" style="grid-template-columns:repeat(4,1fr)">
-      ${slots.map((b, i) => html`<button key=${i} onClick=${() => pick(i)} aria-label=${b ? `Substituir ${b.title}` : `Lugar ${i + 1}`}>
-        ${b ? html`<${Cover} book=${b} />` : html`<span class="fav-empty"><${Icon.plus} /></span>`}
-      </button>`)}
-    </div>
-  <//>`;
-}
-
 function Related({ id }) {
   const { data } = useFetch(`/books/${encodeURIComponent(id)}/related`);
   return (data || []).map((rail) => html`<${Rail} key=${rail.title} title=${rail.title} books=${rail.books} />`);
@@ -332,7 +316,7 @@ function SeriesBanner({ book, savedCollections, onAddCollection }) {
 }
 
 function BookLoaded({ data, sheet, setSheet }) {
-  const { book, community, logs, loans = [], progress, quotes, lists, collections = [], guides = [], comic_mode: comicMode = false, favorite_slot: favoriteSlot } = data;
+  const { book, community, logs, loans = [], progress, quotes, lists, collections = [], guides = [], comic_mode: comicMode = false } = data;
   const isComic = book.media_type === 'comic';
   const ownedChoices = isComic ? COMIC_OWNED_FORMATS : OWNED_FORMATS;
   const tone = useBookTone(book);
@@ -411,7 +395,6 @@ function BookLoaded({ data, sheet, setSheet }) {
     setReturningLoan(false);
     if (ok) refreshLoanCaches(book.id);
   };
-  const removeFavorite = () => act(() => api(`/favorites/${favoriteSlot}`, { method: 'PUT', body: { book_id: null } }), 'Saiu dos 4 favoritos.');
 
   const stepIssue = async (delta) => {
     if (savingIssue || !book.issues_count) return;
@@ -637,12 +620,9 @@ function BookLoaded({ data, sheet, setSheet }) {
 
       <aside style="min-width:0">
         ${showCommunity && html`<div class="section"><${Community} data=${community} /></div>`}
-        <div class="section" style="display:grid;gap:8px">
-          ${!isComic && (favoriteSlot
-            ? html`<button class="btn" onClick=${removeFavorite}>Tirar dos 4 favoritos</button>`
-            : html`<button class="btn" onClick=${() => setSheet('favorite')}>Adicionar aos 4 favoritos</button>`)}
-          ${lists.length > 0 && html`<p class="muted" style="font-size:13px;text-align:center">Nas listas: ${lists.map((l, i) => html`${i ? ', ' : ''}<a href=${`/listas/${l.id}`} style="text-decoration:underline">${l.title}</a>`)}</p>`}
-        </div>
+        ${lists.length > 0 && html`<div class="section" style="display:grid;gap:8px">
+          <p class="muted" style="font-size:13px;text-align:center">Nas listas: ${lists.map((l, i) => html`${i ? ', ' : ''}<a href=${`/listas/${l.id}`} style="text-decoration:underline">${l.title}</a>`)}</p>
+        </div>`}
       </aside>
     </div>
 
@@ -656,7 +636,6 @@ function BookLoaded({ data, sheet, setSheet }) {
     ${sheet === 'quote' && html`<${QuoteSheet} book=${book} onClose=${() => setSheet(null)} />`}
     ${sheet === 'list' && html`<${ListPickerSheet} book=${book} memberOf=${lists} onClose=${() => setSheet(null)} />`}
     ${sheet === 'edit' && html`<${EditSheet} book=${book} comicMode=${comicMode} onClose=${() => setSheet(null)} />`}
-    ${sheet === 'favorite' && html`<${FavoritePicker} book=${book} onClose=${() => setSheet(null)} />`}
     ${(sheet === 'add' || sheet === 'add-collection') && html`<${AddBookSheet} book=${book} initialMode=${sheet === 'add-collection' ? 'collection' : 'book'} onClose=${() => setSheet(null)} />`}
   </main>`;
 }

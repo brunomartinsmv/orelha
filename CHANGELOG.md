@@ -17,11 +17,12 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ### Modificado
 
+- A seção de favoritos em *Você* passa a se chamar *Meus favoritos* e exibe automaticamente as obras com maior nota (incluindo volumes e arcos concluídos de quadrinhos quando o modo quadrinhos estiver ligado), preenchendo a largura da tela em uma linha responsiva (4 no celular, 5 em telas médias e 6 no desktop) sem escolha manual em espaços fixos.
 - Edições avulsas de quadrinhos (`issue`) podem receber nota (sincronizada nos dois sentidos entre Diário, página da HQ e Guia) e continuam no Diário, nos Guias e nos Números, sem entrar na Estante de livros nem em Quadrinhos > Estante.
 - Na página de uma obra já lida, o botão principal e o botão de status *Lido* passam a abrir a edição da leitura atual (*Avaliar leitura* / *Editar leitura*), mantendo *Registrar releitura* em botão dedicado ao lado e no cabeçalho de *Seu diário*.
 - Busca interativa de livros (`/api/search`) deixa de pedir o bloco pesado de edições na consulta geral da Open Library e usa prazo total curto entre tentativas (inclusive para ISBN e buscas de quadrinhos na Open Library), mantendo o modo completo e o prazo por tentativa no enriquecimento em segundo plano.
 - `GET /api/export.csv` agora sai comprimido em gzip quando o cliente aceita e o arquivo passa de 1 KB.
-- Service Worker atualizado para `orelha-v32`.
+- Service Worker atualizado para `orelha-v33`.
 
 ### Corrigido
 

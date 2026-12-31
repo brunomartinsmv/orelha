@@ -187,7 +187,6 @@ export function createApp(config, { fetchImpl = fetch } = {}) {
   route('POST', '/api/collections/:id/want-missing', ({ params }) => lib.addMissingCollectionBooksToWant(id(params.id)));
   route('POST', '/api/collections/:id/refresh', ({ params }) => lib.refreshCollection(id(params.id)));
 
-  route('PUT', '/api/favorites/:slot', ({ params, body }) => lib.setFavorite(id(params.slot), body.book_id ?? null));
   route('PUT', '/api/settings', ({ body }) => {
     lib.updateSettings(body);
     return lib.profile();

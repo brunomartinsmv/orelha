@@ -615,7 +615,7 @@ test('série reaproveita livro local sem ol_key, exige autor compatível, preser
   const manualOnly = await newBook('Livro Só Cadastrado Busca', { authors: 'Autora Manual' });
   assert.ok(lib.searchLocal('Livro Só Cadastrado Busca').some((b) => b.id === manualOnly.id));
   assert.equal(lib.searchLocal('進撃の巨人').length, 0);
-  await call('PUT', '/favorites/1', { book_id: resolved.books[2].id });
+  db.prepare('INSERT INTO favorites (slot, book_id, demo) VALUES (?, ?, 0)').run(1, resolved.books[2].id);
   assert.ok(lib.searchLocal('進撃の巨人').some((b) => b.id === resolved.books[2].id));
   await call('POST', `/books/${resolved.books[1].id}/quotes`, { text: 'Trecho de teste em provisório' });
   assert.ok(lib.searchLocal('Homônimo').some((b) => b.id === resolved.books[1].id));

@@ -1707,6 +1707,14 @@ test('edições avulsas ficam fora das estantes, sincronizam nota com o guia e c
   assert.equal(mainShelf[0].cover, '/covers/file/ci-0000000000000003.jpg');
   assert.equal(mainShelf[0].pages, 42 + 32);
 
+  // Em /profile, Meus favoritos inclui os arcos concluídos ordenados pela maior média (sem edições avulsas).
+  const profileWithArcs = (await call('GET', '/profile')).json;
+  assert.deepEqual(profileWithArcs.favorites.map((b) => [b.title, b.rating]), [
+    ['Fantastic Four & FF', 9.4],
+    ['Secret Wars', 9],
+  ]);
+  assert.equal(profileWithArcs.favorites.some((b) => b.comic_format === 'issue'), false, 'edição avulsa não entra nos favoritos');
+
   comicShelf = (await call('GET', '/comics/shelf?status=read')).json;
   assert.deepEqual(comicShelf.map((b) => [b.title, b.rating]), [
     ['Secret Wars', 9],
@@ -1728,9 +1736,10 @@ test('edições avulsas ficam fora das estantes, sincronizam nota com o guia e c
   assert.deepEqual((await call('GET', '/shelf?status=all')).json.map((b) => b.title), ['Fantastic Four & FF']);
   assert.deepEqual((await call('GET', '/comics/shelf?status=all')).json.map((b) => b.title), ['Fantastic Four & FF']);
 
-  // Desligar modo quadrinhos tira o arco concluído da estante de livros.
+  // Desligar modo quadrinhos tira o arco concluído da estante de livros e dos favoritos do perfil.
   await call('PUT', '/settings', { comic_mode: false });
   assert.equal((await call('GET', '/shelf?status=all')).json.length, 0);
+  assert.equal((await call('GET', '/profile')).json.favorites.length, 0);
 
   // Encadernado (TPB) ligado a um item de guia não tem a própria nota sobrescrita pela nota da edição.
   await call('PUT', '/settings', { comic_mode: true });
@@ -1741,6 +1750,11 @@ test('edições avulsas ficam fora das estantes, sincronizam nota com o guia e c
     publisher: 'Marvel',
   })).json;
   await call('POST', `/books/${tpb.id}/logs`, { finished_on: `${year}-06-01`, rating: 9 });
+  const profileWithTpb = (await call('GET', '/profile')).json;
+  assert.deepEqual(profileWithTpb.favorites.map((b) => [b.title, b.rating]), [
+    ['Fantastic Four & FF', 10],
+    ['Secret Wars TPB', 9],
+  ]);
   const tpbGuide = (await call('POST', '/comics/guides', {
     title: 'Guia TPB',
     items: [{ series_name: 'Secret Wars', issue_number: '1', book_id: tpb.id }],

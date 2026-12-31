@@ -350,7 +350,7 @@ test('seed-demo preserva shelf e favorites pessoais existentes e clearDemoData n
   const demoOnly = await newBook('Só Demo', { pages: 150 });
   await call('PUT', `/books/${mine.id}/shelf`, { status: 'reading', owned_formats: ['physical'] });
   await call('POST', `/books/${mine.id}/progress`, { page: 77, on_day: '2026-05-01' });
-  await call('PUT', '/favorites/1', { book_id: mine.id });
+  db.prepare('INSERT INTO favorites (slot, book_id, demo) VALUES (?, ?, 0)').run(1, mine.id);
 
   applyDemoSeed({
     read: [{ id: mine.id, rating: 5, date: '2026-01-01', liked: false, review: 'demo', reread: false, format: 'paper' }],
@@ -372,7 +372,7 @@ test('seed-demo preserva shelf e favorites pessoais existentes e clearDemoData n
   const afterMine = (await call('GET', `/books/${mine.id}`)).json;
   assert.equal(afterMine.book.status, 'reading');
   assert.equal(afterMine.book.current_page, 77);
-  assert.equal(afterMine.favorite_slot, 1);
+  assert.equal(db.prepare('SELECT slot FROM favorites WHERE book_id = ?').get(mine.id)?.slot, 1);
   assert.equal((await call('GET', `/books/${demoOnly.id}`)).json.book.status, null);
 });
 
