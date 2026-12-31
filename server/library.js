@@ -101,7 +101,8 @@ export {
 export { updateSettings } from './library/settings.js';
 
 export {
-  setFavorite,
+  FAVORITES_LIMIT,
+  favorites,
   profile,
   stats,
   exportAll,
@@ -163,7 +164,6 @@ export async function bookPage(id) {
     guides: db.prepare(`SELECT DISTINCT g.id, g.title FROM reading_guides g
       JOIN reading_guide_items i ON i.guide_id = g.id WHERE i.book_id = ? ORDER BY g.title COLLATE NOCASE`).all(id),
     comic_mode: comicModeEnabled(),
-    favorite_slot: db.prepare('SELECT slot FROM favorites WHERE book_id = ?').get(id)?.slot ?? null,
     community: await community,
   };
 }

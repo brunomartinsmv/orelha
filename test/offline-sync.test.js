@@ -1411,6 +1411,33 @@ test('delete_log com remaining_logs > 0 usa fallback_rating e other_last_finishe
   assert.equal(profileUpdated.favorites[0].rating, 6);
   assert.equal(profileUpdated.favorites[0].last_finished, '2025-04-01');
 
+  // Projeção offline de favoritos automáticos promove livros com nota maior, reordena e remove ao limpar nota.
+  const highBook = { id: 'b-high', title: 'Obra Máxima', authors: ['Autora'], pages: 320, status: 'want', rating: null, last_finished: null };
+  const logHigh = {
+    kind: 'log',
+    op_id: 'op-log-high',
+    book_id: highBook.id,
+    book_snapshot: highBook,
+    payload: { rating: 10, finished_on: '2026-12-01' },
+  };
+  const promoted = applyPendingToPath('/profile', profileUpdated, [logHigh]);
+  assert.deepEqual(promoted.favorites.map((b) => [b.id, b.rating]), [
+    [highBook.id, 10],
+    [book.id, 6],
+  ]);
+
+  const clearHighRating = {
+    kind: 'update_log',
+    op_id: 'op-clear-high',
+    book_id: highBook.id,
+    target_id: 99,
+    book_snapshot: { ...highBook, status: 'read', rating: 10, last_finished: '2026-12-01' },
+    payload: { rating: null, finished_on: '2026-12-01' },
+    meta: { is_latest_rated: true, fallback_rating: null, prev_rating: 10, prev_finished_on: '2026-12-01', other_last_finished: null },
+  };
+  const demoted = applyPendingToPath('/profile', promoted, [clearHighRating]);
+  assert.deepEqual(demoted.favorites.map((b) => b.id), [book.id]);
+
   // Operação antiga sem fallback_rating/other_last_finished mantém o comportamento anterior.
   const delLegacy = {
     kind: 'delete_log',

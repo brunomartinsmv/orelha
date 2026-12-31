@@ -873,6 +873,63 @@ function statusDelta(prevStatus, nextStatus) {
   return delta;
 }
 
+const FAVORITES_LIMIT = 6;
+
+function isFavoriteEligible(op, confirmed, comicsOn) {
+  const comic = isComicOp(op, confirmed);
+  if (!comic) return true;
+  if (!comicsOn) return false;
+  const fmt = confirmed?.comic_format ?? confirmed?.book?.comic_format ?? op?.book_snapshot?.comic_format ?? null;
+  return fmt !== 'issue';
+}
+
+function compareFavoriteBooks(a, b) {
+  const ratingDiff = (b.rating ?? 0) - (a.rating ?? 0);
+  if (ratingDiff !== 0) return ratingDiff;
+  const aHasDate = a.last_finished ? 1 : 0;
+  const bHasDate = b.last_finished ? 1 : 0;
+  if (bHasDate !== aHasDate) return bHasDate - aHasDate;
+  const dateDiff = (b.last_finished || '').localeCompare(a.last_finished || '');
+  if (dateDiff !== 0) return dateDiff;
+  return (a.title || '').localeCompare(b.title || '', 'pt-BR');
+}
+
+function updateProfileFavorites(favorites, op, confirmed, comicsOn) {
+  if (!Array.isArray(favorites)) return favorites;
+  const current = favorites.filter(Boolean);
+  const existingIdx = current.findIndex((f) => f.id === op.book_id);
+  const existing = existingIdx >= 0 ? current[existingIdx] : null;
+  const eligible = isFavoriteEligible(op, confirmed, comicsOn);
+
+  let nextBook = null;
+  if (op.kind === 'delete_log') {
+    if (!existing) return favorites;
+    nextBook = confirmed?.book ? mergeConfirmedBook(existing, confirmed.book, 'delete_log') : applyBookOp(existing, op);
+  } else {
+    if (!existing && !eligible) return favorites;
+    const base = existing || (op.book_snapshot ? { ...op.book_snapshot } : null);
+    if (!base) return favorites;
+    nextBook = confirmed?.book ? mergeConfirmedBook(base, confirmed.book, op.kind) : applyBookOp(base, op);
+  }
+
+  let nextList;
+  if (nextBook?.rating != null && eligible) {
+    nextList = existing
+      ? current.map((f, idx) => (idx === existingIdx ? nextBook : f))
+      : [...current, nextBook];
+    nextList = [...nextList].sort(compareFavoriteBooks).slice(0, FAVORITES_LIMIT);
+  } else if (existing) {
+    nextList = current.filter((f) => f.id !== op.book_id);
+  } else {
+    return favorites;
+  }
+
+  if (nextList.length === favorites.length && nextList.every((item, idx) => item === favorites[idx])) {
+    return favorites;
+  }
+  return nextList;
+}
+
 function applyOpsToProfile(data, ops, confirmedMap = null) {
   if (!data || !data.counts || !ops.length) return data;
   let booksDelta = 0;
@@ -941,9 +998,7 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
         const finished = confirmed?.finished_on ?? op.payload?.finished_on ?? null;
         if (goalYear && yearOf(finished) === goalYear) goalDoneDelta += 1;
       }
-      if (Array.isArray(favorites)) {
-        favorites = mapIfChanged(favorites, (f) => (f && f.id === op.book_id ? applyBookOp(f, op) : f));
-      }
+      favorites = updateProfileFavorites(favorites, op, confirmed, comicsOn);
       continue;
     }
 
@@ -954,9 +1009,7 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
         if (!wasIn && isIn) goalDoneDelta += 1;
         else if (wasIn && !isIn) goalDoneDelta -= 1;
       }
-      if (Array.isArray(favorites)) {
-        favorites = mapIfChanged(favorites, (f) => (f && f.id === op.book_id ? applyBookOp(f, op) : f));
-      }
+      favorites = updateProfileFavorites(favorites, op, confirmed, comicsOn);
       continue;
     }
 
@@ -982,11 +1035,7 @@ function applyOpsToProfile(data, ops, confirmedMap = null) {
       if ((!comic || volComic) && goalYear && yearOf(op.meta?.finished_on) === goalYear) {
         goalDoneDelta -= 1;
       }
-      if (Array.isArray(favorites)) {
-        favorites = mapIfChanged(favorites, (f) => (f && f.id === op.book_id
-          ? (confirmed?.book ? mergeConfirmedBook(f, confirmed.book, 'delete_log') : applyBookOp(f, op))
-          : f));
-      }
+      favorites = updateProfileFavorites(favorites, op, confirmed, comicsOn);
       continue;
     }
 

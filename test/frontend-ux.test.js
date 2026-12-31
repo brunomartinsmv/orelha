@@ -31,6 +31,7 @@ registerHooks({
 const spine = await import('../public/app/spine.js');
 const { progressMetrics } = await import('../public/app/lib.js');
 const { ReadingCard } = await import('../public/app/views/home.js');
+const { Favorites } = await import('../public/app/views/you.js');
 const { ProgressSheet } = await import('../public/app/sheets.js');
 
 function luminance(hex) {
@@ -319,4 +320,40 @@ test('ProgressSheet exibe campo opcional de total de páginas quando o livro nã
   assert.equal(barWith.props.children?.props?.class, 'filled');
   assert.equal(barWith.props.children?.props?.style?.width, '0.2%');
   assert.match(sheetText, /<1% do livro/);
+});
+
+test('Favorites exibe "Meus favoritos" por nota (incluindo arcos de HQ), sem botões manuais e com grade responsiva', () => {
+  const emptyTree = Favorites({ items: [null, null] });
+  let heading = '';
+  let buttons = 0;
+  walkVnode(emptyTree, (n) => {
+    if (n.type === 'h2') heading = textOfVnode(n);
+    if (n.type === 'button') buttons++;
+  });
+  assert.equal(heading, 'Meus favoritos');
+  assert.equal(buttons, 0, 'sem botões manuais de escolha');
+  assert.match(textOfVnode(emptyTree), /Dê nota às suas leituras/);
+
+  const populated = Favorites({
+    items: [
+      { id: 'b1', title: 'A Biblioteca da Meia Noite', authors: ['Matt Haig'], rating: 8 },
+      { id: 'guide:1:arc:8:secret-wars', guide_id: 1, arc_name: 'Secret Wars', title: 'Secret Wars', authors: ['Jonathan Hickman'], rating: 8.4 },
+    ],
+  });
+  const links = [];
+  walkVnode(populated, (n) => {
+    if (n.type === 'a') links.push(n);
+  });
+  assert.equal(links.length, 2);
+  assert.equal(links[0].props.href, '/livro/b1');
+  assert.equal(links[1].props.href, '/quadrinhos/guia/1?arco=Secret%20Wars');
+  assert.match(textOfVnode(links[1]), /4,2/);
+
+  const css = read('public', 'styles.css');
+  assert.match(css, /\.fav-grid\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/);
+  assert.match(css, /@media \(min-width: 600px\) and \(max-width: 959\.98px\)[\s\S]*?grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\);/);
+  assert.match(css, /@media \(min-width: 960px\)[\s\S]*?grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\);/);
+
+  const bookJs = read('public', 'app', 'views', 'book.js');
+  assert.doesNotMatch(bookJs, /FavoritePicker|Adicionar aos 4 favoritos|Tirar dos 4 favoritos/);
 });

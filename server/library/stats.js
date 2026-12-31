@@ -4,36 +4,85 @@ import * as rec from '../recommend.js';
 import {
   DEFAULT_DAILY_MINUTES,
   DEFAULT_MINUTES_PER_PAGE,
-  HttpError,
   getBookRowsMap,
   parseOwnedFormats,
   presentBook,
-  requireBook,
 } from './shared.js';
 import { appleCoversEnabled, comicModeEnabled, comicVineApiKey, exportSettings, homeQuoteSource, metronCredentials, readingTimerEnabled } from './settings.js';
-import { comicCounts, completedGuideSummaries } from './comics.js';
+import { comicCounts, completedArcShelfEntries, completedGuideSummaries } from './comics.js';
 import { komgaStatus } from './komga.js';
 
-export function setFavorite(slot, bookId) {
-  if (![1, 2, 3, 4].includes(slot)) throw new HttpError(400, 'Espaço inválido.');
-  transaction(() => {
-    if (bookId) {
-      requireBook(bookId);
-      db.prepare('DELETE FROM favorites WHERE book_id = ?').run(bookId);
-      db.prepare('INSERT INTO favorites (slot, book_id) VALUES (?, ?) ON CONFLICT(slot) DO UPDATE SET book_id = excluded.book_id, demo = 0').run(slot, bookId);
-    } else {
-      db.prepare('DELETE FROM favorites WHERE slot = ?').run(slot);
-    }
-  });
-  return favorites();
+export const FAVORITES_LIMIT = 6;
+
+const FAVORITE_MEDIA_SQL = (includeComics) => (includeComics
+  ? `(b.media_type = 'book' OR (b.media_type = 'comic' AND COALESCE(b.comic_format, '') != 'issue'))`
+  : `b.media_type = 'book'`);
+
+function compareFavorites(a, b) {
+  const ratingDiff = (b.rating ?? 0) - (a.rating ?? 0);
+  if (ratingDiff !== 0) return ratingDiff;
+  const exactDiff = (b._rating_exact ?? b.rating ?? 0) - (a._rating_exact ?? a.rating ?? 0);
+  if (exactDiff !== 0) return exactDiff;
+  const aHasDate = a.last_finished ? 1 : 0;
+  const bHasDate = b.last_finished ? 1 : 0;
+  if (bHasDate !== aHasDate) return bHasDate - aHasDate;
+  const dateDiff = (b.last_finished || '').localeCompare(a.last_finished || '');
+  if (dateDiff !== 0) return dateDiff;
+  const ratedAtDiff = (b._rated_at || '').localeCompare(a._rated_at || '');
+  if (ratedAtDiff !== 0) return ratedAtDiff;
+  return (a.title || '').localeCompare(b.title || '', 'pt-BR');
 }
 
-export function favorites() {
-  const slots = [null, null, null, null];
-  const rows = db.prepare('SELECT * FROM favorites').all();
-  const booksById = getBookRowsMap(rows.map((f) => f.book_id));
-  for (const f of rows) slots[f.slot - 1] = presentBook(booksById.get(f.book_id));
-  return slots;
+export function favorites({ limit = FAVORITES_LIMIT, comicsOn = comicModeEnabled() } = {}) {
+  const mediaSql = FAVORITE_MEDIA_SQL(comicsOn);
+  const rows = db.prepare(`
+    WITH log_stats AS (
+      SELECT book_id, MAX(finished_on) AS last_finished
+      FROM logs
+      GROUP BY book_id
+    ),
+    latest_rating AS (
+      SELECT book_id, rating AS my_rating, rated_at FROM (
+        SELECT book_id, rating, COALESCE(finished_on, created_at) AS rated_at,
+          ROW_NUMBER() OVER (PARTITION BY book_id ORDER BY COALESCE(finished_on, created_at) DESC, id DESC) AS rn
+        FROM logs
+        WHERE rating IS NOT NULL
+      ) WHERE rn = 1
+    )
+    SELECT b.*, s.status, s.liked, s.current_page, s.started_on, s.owned_formats,
+      lr.my_rating, lr.rated_at, ls.last_finished,
+      al.id AS active_loan_id, al.borrower AS active_loan_borrower,
+      al.lent_on AS active_loan_lent_on, al.notes AS active_loan_notes
+    FROM latest_rating lr
+    JOIN books b ON b.id = lr.book_id
+    LEFT JOIN shelf s ON s.book_id = b.id
+    LEFT JOIN log_stats ls ON ls.book_id = b.id
+    LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
+    WHERE ${mediaSql}
+    ORDER BY lr.my_rating DESC, ls.last_finished IS NULL, ls.last_finished DESC, lr.rated_at DESC, b.title COLLATE NOCASE ASC
+    LIMIT ?`).all(limit);
+
+  const items = rows.map((row) => ({
+    ...presentBook(row),
+    _rating_exact: row.my_rating,
+    _rated_at: row.rated_at || '',
+  }));
+
+  if (comicsOn) {
+    for (const arc of completedArcShelfEntries({ includeInternal: true })) {
+      if (arc.rating == null) continue;
+      items.push({
+        ...arc,
+        _rating_exact: arc.rating_exact ?? arc.rating,
+        _rated_at: arc._sort_at || '',
+      });
+    }
+  }
+
+  return items
+    .sort(compareFavorites)
+    .slice(0, limit)
+    .map(({ _rating_exact, _rated_at, _sort_at, rating_exact, ...item }) => item);
 }
 
 // Encadernados, capa dura, omnibus, graphic novels e mangás somam em "livros lidos" e na meta
@@ -106,7 +155,7 @@ export function profile() {
   return {
     name: getSetting('name', 'Leitor'),
     counts,
-    favorites: favorites(),
+    favorites: favorites({ comicsOn }),
     goal: goal({ doneGuides }),
     reading_pace: readingPace(),
     home_quote: homeQuoteSource(),

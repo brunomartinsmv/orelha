@@ -199,7 +199,7 @@ async function invalidateDataCacheForMutation(path, body) {
     includeCollections = true;
     includeShelf = true;
     includeBooks = true;
-  } else if (pathname === '/settings' || pathname.startsWith('/favorites/')) {
+  } else if (pathname === '/settings') {
     includeDiaryOrStats = true;
     // Estas opções mudam o que as telas de livros mostram.
     if (body?.reading_timer !== undefined || body?.apple_covers !== undefined || body?.comic_mode !== undefined) {
