@@ -53,6 +53,8 @@ function focusTargetFor(trigger, origin, opener) {
 export function BookPeek({ book, origin, trigger = null, kind, onClosed }) {
   const { data, error } = useFetch(`/books/${encodeURIComponent(book.id)}`);
   const [editLog, setEditLog] = useState(null);
+  const editLogRef = useRef(null);
+  editLogRef.current = editLog;
   const peekRef = useRef(null);
   const bookRef = useRef(null);
   const pageRef = useRef(null);
@@ -76,12 +78,22 @@ export function BookPeek({ book, origin, trigger = null, kind, onClosed }) {
     ];
   };
 
+  const handleOverlayBack = () => {
+    if (editLogRef.current) {
+      editLogRef.current = null;
+      setEditLog(null);
+      pushOverlay(handleOverlayBack);
+      return;
+    }
+    close(true);
+  };
+
   useLayoutEffect(() => {
     mountedRef.current = true;
     openerRef.current = document.activeElement;
     document.body.classList.add('locked');
     closeRef.current?.focus({ preventScroll: true });
-    pushOverlay(() => close(true));
+    pushOverlay(handleOverlayBack);
     if (reducedMotion() || !origin?.isConnected || !bookRef.current) return;
     const { depth, scale, frames } = originFrames(origin, kind, bookRef.current);
     bookRef.current.style.setProperty('--d', `${depth}px`);

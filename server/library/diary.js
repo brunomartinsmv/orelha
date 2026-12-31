@@ -46,11 +46,12 @@ function logFields(body, existing = null) {
   return { finished_on, started_on, rating, format, review, spoilers, reread };
 }
 
-function syncSingleIssueGuideRatings(bookId) {
+function syncSingleIssueGuideRatings(bookId, { allowClear = true } = {}) {
   const book = getBookRow(bookId);
   if (!book || book.media_type !== 'comic' || book.comic_format !== 'issue') return;
   const latest = db.prepare(`SELECT rating FROM logs WHERE book_id = ? AND rating IS NOT NULL
     ORDER BY COALESCE(finished_on, created_at) DESC, id DESC LIMIT 1`).get(bookId);
+  if (!latest && !allowClear) return;
   db.prepare('UPDATE reading_guide_items SET rating = ? WHERE book_id = ?')
     .run(latest?.rating ?? null, bookId);
 }
@@ -100,7 +101,7 @@ export function updateLog(id, body) {
       db.prepare('UPDATE shelf SET liked = ?, demo = 0 WHERE book_id = ?').run(body.liked ? 1 : 0, existing.book_id);
     }
     if (f.rating !== existing.rating || f.finished_on !== existing.finished_on) {
-      syncSingleIssueGuideRatings(existing.book_id);
+      syncSingleIssueGuideRatings(existing.book_id, { allowClear: f.rating !== existing.rating });
     }
     const result = presentLog(db.prepare('SELECT * FROM logs WHERE id = ?').get(id));
     saveSyncOp(opId, 'update_log', scope, result);

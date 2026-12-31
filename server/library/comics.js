@@ -745,15 +745,22 @@ export function completedGuideSummaries({ year = null } = {}) {
     if (!arr) { arr = []; byGuide.set(item.guide_id, arr); }
     arr.push(item);
   }
-  const presentedBooks = loadPresentedBooksMap(allItems);
   const yearStr = year ? String(year) : null;
-
-  const out = [];
+  const emptyBooks = new Map();
+  const matched = [];
   for (const guide of guides) {
     const items = byGuide.get(guide.id) || [];
+    const prelim = analyzeGuide(guide, items, emptyBooks);
+    if (!prelim.completed) continue;
+    if (yearStr && prelim.finishedOn?.slice(0, 4) !== yearStr) continue;
+    matched.push({ guide, items });
+  }
+  if (!matched.length) return [];
+  const presentedBooks = loadPresentedBooksMap(matched.flatMap((m) => m.items));
+
+  const out = [];
+  for (const { guide, items } of matched) {
     const info = analyzeGuide(guide, items, presentedBooks);
-    if (!info.completed) continue;
-    if (yearStr && info.finishedOn?.slice(0, 4) !== yearStr) continue;
     const authors = guide.creator
       ? guide.creator.split(/[,;]/).map((s) => s.trim()).filter(Boolean)
       : (guide.publisher ? [guide.publisher] : []);
@@ -793,16 +800,28 @@ export function completedArcShelfEntries({
     if (!arr) { arr = []; byGuide.set(item.guide_id, arr); }
     arr.push(item);
   }
-  const presentedBooks = loadPresentedBooksMap(allItems);
   const yearStr = year ? String(year) : null;
   const qNorm = q ? foldText(q.trim()) : '';
   const pubNorm = publisher ? publisher.trim().toLowerCase() : '';
   const charNorm = character ? character.trim().toLowerCase() : '';
 
-  const out = [];
+  const emptyBooks = new Map();
+  const matched = [];
   for (const guide of guides) {
     if (pubNorm && (guide.publisher || '').toLowerCase() !== pubNorm) continue;
     const items = byGuide.get(guide.id) || [];
+    const prelim = analyzeGuide(guide, items, emptyBooks);
+    const completedArcItems = prelim.arcs
+      .filter((arc) => arc.completed && (!yearStr || arc.finished_on?.slice(0, 4) === yearStr))
+      .flatMap((arc) => arc._items);
+    if (!completedArcItems.length) continue;
+    matched.push({ guide, items, completedArcItems });
+  }
+  if (!matched.length) return [];
+  const presentedBooks = loadPresentedBooksMap(matched.flatMap((m) => m.completedArcItems));
+
+  const out = [];
+  for (const { guide, items } of matched) {
     const info = analyzeGuide(guide, items, presentedBooks);
     const guideCharacters = parseJsonSafe(guide.characters, []);
     const guideAuthors = guide.creator && guide.creator !== 'Vários autores'
@@ -1328,21 +1347,20 @@ function syncLinkedIssueRead(bookId, prevReadAt, nextReadAt, rating = null) {
   }
 }
 
-function syncLinkedIssueRating(bookId, readAt, rating, sourceItemId = null) {
+function syncLinkedIssueRating(bookId, rating) {
   if (!bookId) return;
   const book = getBookRow(bookId);
   if (!book || book.media_type !== 'comic' || book.comic_format !== 'issue') return;
-  if (sourceItemId != null) {
-    db.prepare('UPDATE reading_guide_items SET rating = ? WHERE book_id = ? AND id != ?').run(rating, bookId, sourceItemId);
+  db.prepare('UPDATE reading_guide_items SET rating = ? WHERE book_id = ?').run(rating, bookId);
+  if (rating === null) {
+    // Limpar a nota pelo guia zera a nota efetiva da edição (inclusive releituras) para evitar divergência.
+    db.prepare('UPDATE logs SET rating = NULL WHERE book_id = ? AND rating IS NOT NULL').run(bookId);
+    return;
   }
-  let targetLog = readAt
-    ? db.prepare('SELECT id FROM logs WHERE book_id = ? AND finished_on = ? ORDER BY id DESC LIMIT 1').get(bookId, readAt)
-    : null;
-  if (!targetLog) {
-    targetLog = db.prepare('SELECT id FROM logs WHERE book_id = ? ORDER BY COALESCE(finished_on, created_at) DESC, id DESC LIMIT 1').get(bookId);
-  }
-  if (targetLog) {
-    db.prepare('UPDATE logs SET rating = ? WHERE id = ?').run(rating, targetLog.id);
+  const latestLog = db.prepare(`SELECT id FROM logs WHERE book_id = ?
+    ORDER BY COALESCE(finished_on, created_at) DESC, id DESC LIMIT 1`).get(bookId);
+  if (latestLog) {
+    db.prepare('UPDATE logs SET rating = ? WHERE id = ?').run(rating, latestLog.id);
   }
 }
 
@@ -1369,10 +1387,10 @@ export function updateGuideItem(guideId, itemId, body) {
         ? (body.read_at ? asDate(body.read_at) : null)
         : (body.read ? today() : null);
       db.prepare('UPDATE reading_guide_items SET read_at = ? WHERE id = ?').run(nextReadAt, itemId);
-      syncLinkedIssueRead(nextBookId, item.read_at ?? null, nextReadAt, nextRating);
+      syncLinkedIssueRead(nextBookId, item.read_at ?? null, nextReadAt, body.rating !== undefined ? null : nextRating);
     }
     if (body.rating !== undefined) {
-      syncLinkedIssueRating(nextBookId, nextReadAt, nextRating, itemId);
+      syncLinkedIssueRating(nextBookId, nextRating);
     }
     if (body.note !== undefined) {
       db.prepare('UPDATE reading_guide_items SET note = ? WHERE id = ?').run(clampText(body.note, 240), itemId);

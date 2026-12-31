@@ -49,14 +49,17 @@ function completedGuides({ year = null } = {}) {
   return completedGuideSummaries({ year });
 }
 
-export function goal() {
+export function goal({ doneGuides = null } = {}) {
   const year = new Date().getFullYear();
   const target = Number(getSetting('goal', 0)) || null;
   const comicsOn = comicModeEnabled();
   const mediaSql = bookOrVolumeSql(comicsOn);
   const fromLogs = db.prepare(`SELECT COUNT(*) AS n FROM logs l JOIN books b ON b.id = l.book_id
     WHERE ${mediaSql} AND substr(l.finished_on, 1, 4) = ?`).get(String(year)).n;
-  const fromGuides = comicsOn ? completedGuides({ year }).length : 0;
+  const yearStr = String(year);
+  const fromGuides = comicsOn
+    ? (doneGuides ? doneGuides.filter((g) => g.finished_on?.slice(0, 4) === yearStr).length : completedGuides({ year }).length)
+    : 0;
   return { year, target, done: fromLogs + fromGuides };
 }
 
@@ -104,7 +107,7 @@ export function profile() {
     name: getSetting('name', 'Leitor'),
     counts,
     favorites: favorites(),
-    goal: goal(),
+    goal: goal({ doneGuides }),
     reading_pace: readingPace(),
     home_quote: homeQuoteSource(),
     reading_timer: readingTimerEnabled(),
@@ -319,7 +322,7 @@ export function stats({ year }) {
     shortest: sortedByPages[sortedByPages.length - 1] || null,
     top,
     stack: withPages.slice(-60),
-    goal: goal(),
+    goal: goal({ doneGuides: allDoneGuides }),
   };
 }
 

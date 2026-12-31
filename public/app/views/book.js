@@ -345,6 +345,7 @@ function BookLoaded({ data, sheet, setSheet }) {
   const [returningLoan, setReturningLoan] = useState(false);
   const latestLog = logs[0] || null;
   const latestEditableLog = latestLog && !latestLog.pending ? latestLog : null;
+  const hasPendingRead = book.status === 'read' && !latestEditableLog && !!latestLog?.pending;
   const ownedKey = (book.owned_formats || []).join(',');
   const [ownedLocal, setOwnedLocal] = useState(() => [...(book.owned_formats || [])]);
   const ownedRef = useRef(ownedLocal);
@@ -360,6 +361,7 @@ function BookLoaded({ data, sheet, setSheet }) {
   const setStatus = async (status) => {
     if (status === 'read') {
       if (book.status === 'read' && latestEditableLog) setEditLog(latestEditableLog);
+      else if (hasPendingRead) toast('Aguarde a sincronização do registro para editar esta leitura.');
       else setSheet('log');
       return;
     }
@@ -498,7 +500,9 @@ function BookLoaded({ data, sheet, setSheet }) {
                     <button class="btn primary" onClick=${() => setEditLog(latestEditableLog)}>${latestEditableLog.rating || latestEditableLog.review ? 'Editar leitura' : 'Avaliar leitura'}</button>
                     <button class="ear-btn" onClick=${() => setSheet('log')} aria-label="Registrar releitura" title="Registrar releitura"><${Icon.reread} /></button>
                   `
-                : html`<button class="btn primary" onClick=${() => setSheet('log')}>${logs.length ? 'Registrar releitura' : 'Registrar leitura'}</button>`}
+                : hasPendingRead
+                  ? html`<button class="btn primary" disabled>Aguardando sincronização</button>`
+                  : html`<button class="btn primary" onClick=${() => setSheet('log')}>${logs.length ? 'Registrar releitura' : 'Registrar leitura'}</button>`}
               <button class="ear-btn" onClick=${() => setSheet('add')} aria-label="Posse e coleção" title="Posse e coleção"><${Icon.collection} /></button>
               <button class="ear-btn" onClick=${() => setSheet('list')} aria-label="Adicionar à lista" title="Adicionar à lista"><${Icon.list} /></button>
             </div>

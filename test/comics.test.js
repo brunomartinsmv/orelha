@@ -540,7 +540,7 @@ test('migração v3 -> v4 adiciona colunas de quadrinhos e tabelas de guias sem 
       import assert from 'node:assert/strict';
       const { db } = await import('./server/db.js');
       const lib = await import('./server/library.js');
-      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
       const book = lib.getBookRow('b1');
       assert.equal(book.media_type, 'book');
       const guide = lib.installPresetGuide('hickman-secret-wars');
@@ -1747,4 +1747,164 @@ test('edições avulsas ficam fora das estantes, sincronizam nota com o guia e c
   })).json;
   await call('PATCH', `/comics/guides/${tpbGuide.id}/items/${tpbGuide.items[0].id}`, { rating: 4 });
   assert.equal((await call('GET', `/books/${tpb.id}`)).json.book.rating, 9);
+});
+
+test('sincronização de nota de edição avulsa preserva nota legada ao mudar data, converge com releitura e PATCH combinado e respeita filtros de arcos', async () => {
+  await call('PUT', '/settings', { comic_mode: true });
+  const year = new Date().getFullYear();
+
+  const issue = (await call('POST', '/books', {
+    title: 'Secret Wars (2015) #1',
+    media_type: 'comic',
+    comic_format: 'issue',
+    publisher: 'Marvel',
+    series_name: 'Secret Wars',
+    series_year: 2015,
+    issue_number: '1',
+    pages: 42,
+    characters: ['Doutor Destino'],
+  })).json;
+
+  const guideA = (await call('POST', '/comics/guides', {
+    title: 'Guia A',
+    publisher: 'Marvel',
+    characters: ['Doutor Destino'],
+    items: [{ arc: 'Arco A', arc_order: 0, series_name: 'Secret Wars', series_year: 2015, issue_number: '1', book_id: issue.id }],
+  })).json;
+  const guideB = (await call('POST', '/comics/guides', {
+    title: 'Guia B',
+    publisher: 'DC',
+    items: [{ arc: 'Arco B', arc_order: 0, series_name: 'Secret Wars', series_year: 2015, issue_number: '1', book_id: issue.id }],
+  })).json;
+
+  // M1: legado com nota no item do guia (8) e log sem nota (null). Mudar apenas finished_on não apaga o 8.
+  await call('PATCH', `/comics/guides/${guideA.id}/items/${guideA.items[0].id}`, { read_at: `${year}-01-10` });
+  db.prepare('UPDATE reading_guide_items SET rating = 8 WHERE id = ?').run(guideA.items[0].id);
+  const firstLog = (await call('GET', `/books/${issue.id}`)).json.logs[0];
+  assert.equal(firstLog.rating, null);
+  await call('PATCH', `/logs/${firstLog.id}`, { finished_on: `${year}-01-12` });
+  assert.equal((await call('GET', `/comics/guides/${guideA.id}`)).json.items[0].rating, 8);
+
+  // M2: releitura (jan=7, mai=10). Avaliar pelo guia atualiza a nota efetiva (mai=4, mantendo jan=7) e limpar zera tudo.
+  await call('PATCH', `/logs/${firstLog.id}`, { rating: 7 });
+  const rereadLog = (await call('POST', `/books/${issue.id}/logs`, { finished_on: `${year}-05-10`, rating: 10, reread: true })).json;
+  assert.equal((await call('GET', `/comics/guides/${guideA.id}`)).json.items[0].rating, 10);
+  assert.equal((await call('GET', `/comics/guides/${guideB.id}`)).json.items[0].rating, 10);
+
+  await call('PATCH', `/comics/guides/${guideA.id}/items/${guideA.items[0].id}`, { rating: 4 });
+  let bookState = (await call('GET', `/books/${issue.id}`)).json;
+  assert.equal(bookState.book.rating, 4);
+  assert.equal(bookState.logs.find((l) => l.id === rereadLog.id).rating, 4);
+  assert.equal(bookState.logs.find((l) => l.id === firstLog.id).rating, 7);
+  assert.equal((await call('GET', `/comics/guides/${guideA.id}`)).json.items[0].rating, 4);
+  assert.equal((await call('GET', `/comics/guides/${guideB.id}`)).json.items[0].rating, 4);
+
+  // Limpar nota no guia zera os logs e todos os guias vinculados, sem voltar para 7 nem 10.
+  await call('PATCH', `/comics/guides/${guideA.id}/items/${guideA.items[0].id}`, { rating: null });
+  bookState = (await call('GET', `/books/${issue.id}`)).json;
+  assert.equal(bookState.book.rating, null);
+  assert.equal(bookState.logs.every((l) => l.rating === null), true);
+  assert.equal((await call('GET', `/comics/guides/${guideA.id}`)).json.items[0].rating, null);
+  assert.equal((await call('GET', `/comics/guides/${guideB.id}`)).json.items[0].rating, null);
+
+  // M3: livro já tem log de 2025 com nota 9; PATCH no guia B com read_at antigo (2020-01-01) e rating 6 converge em 6 em todos os pontos.
+  await call('PATCH', `/logs/${rereadLog.id}`, { finished_on: '2025-05-10', rating: 9 });
+  const patchedB = (await call('PATCH', `/comics/guides/${guideB.id}/items/${guideB.items[0].id}`, { read_at: '2020-01-01', rating: 6 })).json;
+  assert.equal(patchedB.items[0].rating, 6);
+  assert.equal((await call('GET', `/comics/guides/${guideA.id}`)).json.items[0].rating, 6);
+  assert.equal((await call('GET', `/books/${issue.id}`)).json.book.rating, 6);
+
+  // Filtros publisher e character em /comics/shelf funcionam para arcos concluídos.
+  const marvelOnly = (await call('GET', '/comics/shelf?status=read&publisher=Marvel')).json;
+  assert.deepEqual(marvelOnly.map((b) => b.title), ['Arco A']);
+  const doomOnly = (await call('GET', `/comics/shelf?status=read&character=${encodeURIComponent('Doutor Destino')}`)).json;
+  assert.equal(doomOnly.some((b) => b.title === 'Arco A'), true);
+  assert.equal(doomOnly.some((b) => b.title === 'Arco B'), true);
+  const dcOnly = (await call('GET', '/comics/shelf?status=read&publisher=DC')).json;
+  assert.deepEqual(dcOnly.map((b) => b.title), ['Arco B']);
+
+  // Arco só com opcionais entra na estante somente quando todos os opcionais são lidos.
+  const optGuide = (await call('POST', '/comics/guides', {
+    title: 'Guia Opcional',
+    publisher: 'Marvel',
+    items: [
+      { arc: 'Extras', arc_order: 0, series_name: 'Battleworld', issue_number: '1', optional: true },
+      { arc: 'Extras', arc_order: 0, series_name: 'Battleworld', issue_number: '2', optional: true },
+    ],
+  })).json;
+  await call('PATCH', `/comics/guides/${optGuide.id}/items/${optGuide.items[0].id}`, { read_at: `${year}-07-01`, rating: 8 });
+  assert.equal((await call('GET', '/shelf?status=read')).json.some((b) => b.title === 'Extras'), false);
+  await call('PATCH', `/comics/guides/${optGuide.id}/items/${optGuide.items[1].id}`, { read_at: `${year}-07-02`, rating: 10 });
+  const optEntry = (await call('GET', '/shelf?status=read')).json.find((b) => b.title === 'Extras');
+  assert.ok(optEntry);
+  assert.equal(optEntry.rating, 9);
+});
+
+test('migração v5 -> v6 copia nota legada do guia para log sem nota da mesma data sem afetar TPB', () => {
+  const migDir = mkdtempSync(join(tmpdir(), 'orelha-mig-v6-'));
+  try {
+    const db5 = new DatabaseSync(join(migDir, 'orelha.sqlite'));
+    db5.exec(`
+      CREATE TABLE books (
+        id TEXT PRIMARY KEY, ol_key TEXT UNIQUE, title TEXT NOT NULL, title_is_pt INTEGER NOT NULL DEFAULT 0,
+        original_title TEXT, subtitle TEXT, authors TEXT NOT NULL DEFAULT '[]', year INTEGER, pages INTEGER,
+        isbn TEXT, cover_id INTEGER, cover_isbn TEXT, cover_file TEXT, color TEXT, description TEXT,
+        subjects TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL DEFAULT 'openlibrary',
+        user_edited INTEGER NOT NULL DEFAULT 0, details_at TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        media_type TEXT NOT NULL DEFAULT 'book', comic_format TEXT, publisher TEXT, series_name TEXT,
+        series_year INTEGER, issue_number TEXT, issues_count INTEGER, current_issue INTEGER, collects TEXT,
+        credits_json TEXT, characters TEXT NOT NULL DEFAULT '[]', universe TEXT, gcd_series_id INTEGER, gcd_issue_id INTEGER
+      );
+      CREATE TABLE shelf (
+        book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE, status TEXT, liked INTEGER NOT NULL DEFAULT 0,
+        current_page INTEGER, started_on TEXT, owned_formats TEXT NOT NULL DEFAULT '[]', demo INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        finished_on TEXT, started_on TEXT, rating INTEGER CHECK (rating BETWEEN 1 AND 10), review TEXT,
+        spoilers INTEGER NOT NULL DEFAULT 0, reread INTEGER NOT NULL DEFAULT 0, format TEXT,
+        import_key TEXT UNIQUE, demo INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE reading_guides (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT UNIQUE, title TEXT NOT NULL, subtitle TEXT, description TEXT,
+        publisher TEXT, creator TEXT, characters TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL DEFAULT 'manual',
+        demo INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE reading_guide_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guide_id INTEGER NOT NULL REFERENCES reading_guides(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL, arc TEXT, arc_order INTEGER NOT NULL DEFAULT 0, series_name TEXT NOT NULL,
+        series_year INTEGER, issue_number TEXT NOT NULL, title TEXT, collected_in TEXT, optional INTEGER NOT NULL DEFAULT 0,
+        note TEXT, book_id TEXT REFERENCES books(id) ON DELETE SET NULL, read_at TEXT,
+        rating INTEGER CHECK (rating BETWEEN 1 AND 10), gcd_series_id INTEGER, gcd_issue_id INTEGER
+      );
+      CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+      INSERT INTO books (id, title, media_type, comic_format) VALUES ('ci_1', 'FF #570', 'comic', 'issue');
+      INSERT INTO books (id, title, media_type, comic_format) VALUES ('tpb_1', 'FF TPB', 'comic', 'tpb');
+      INSERT INTO logs (book_id, finished_on, rating) VALUES ('ci_1', '2026-05-01', NULL);
+      INSERT INTO logs (book_id, finished_on, rating) VALUES ('tpb_1', '2026-05-01', NULL);
+      INSERT INTO reading_guides (id, title) VALUES (1, 'Saga');
+      INSERT INTO reading_guide_items (guide_id, position, series_name, issue_number, book_id, read_at, rating)
+        VALUES (1, 0, 'FF', '570', 'ci_1', '2026-05-01', 8);
+      INSERT INTO reading_guide_items (guide_id, position, series_name, issue_number, book_id, read_at, rating)
+        VALUES (1, 1, 'FF', '571', 'tpb_1', '2026-05-01', 6);
+      PRAGMA user_version = 5;
+    `);
+    db5.close();
+
+    execFileSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      const { db } = await import('./server/db.js');
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
+      assert.equal(db.prepare('SELECT rating FROM logs WHERE book_id = ?').get('ci_1').rating, 8);
+      assert.equal(db.prepare('SELECT rating FROM logs WHERE book_id = ?').get('tpb_1').rating, null);
+      db.close();
+    `], {
+      cwd: join(import.meta.dirname, '..'),
+      env: { ...process.env, ORELHA_DATA_DIR: migDir, ORELHA_NO_ENRICH: '1', ORELHA_NO_QUOTES: '1' },
+      stdio: 'pipe',
+    });
+  } finally {
+    rmSync(migDir, { recursive: true, force: true });
+  }
 });

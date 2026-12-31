@@ -126,8 +126,43 @@ export function Stars({ value, size }) {
 // Arraste o dedo pelas estrelas: cada metade de estrela é um passo. Tocar na mesma nota limpa.
 export function StarInput({ value, onChange, inline = false, emptyHint = 'Arraste para dar nota', ratedHint = null, disabled = false }) {
   const ref = useRef(null);
+  const dragRef = useRef(null);
+  const kbPendingRef = useRef(false);
+  const kbPreviewRef = useRef(null);
+  const kbTimerRef = useRef(null);
+  const onChangeRef = useRef(onChange);
+  const valueRef = useRef(value);
+  onChangeRef.current = onChange;
+  valueRef.current = value;
   const [preview, setPreview] = useState(null);
   const shown = preview ?? value ?? 0;
+
+  const clearKeyboardTimer = () => {
+    if (kbTimerRef.current) {
+      clearTimeout(kbTimerRef.current);
+      kbTimerRef.current = null;
+    }
+  };
+  const cancelKeyboard = () => {
+    clearKeyboardTimer();
+    if (!kbPendingRef.current) return;
+    kbPendingRef.current = false;
+    kbPreviewRef.current = null;
+    setPreview(null);
+  };
+  const commitKeyboard = () => {
+    clearKeyboardTimer();
+    if (!kbPendingRef.current) return;
+    const next = kbPreviewRef.current;
+    kbPendingRef.current = false;
+    kbPreviewRef.current = null;
+    setPreview(null);
+    if (next !== (valueRef.current ?? null)) {
+      onChangeRef.current(next);
+    }
+  };
+
+  useEffect(() => () => clearKeyboardTimer(), []);
 
   const valueAt = (clientX) => {
     const rect = ref.current.getBoundingClientRect();
@@ -136,27 +171,93 @@ export function StarInput({ value, onChange, inline = false, emptyHint = 'Arrast
   };
   const onPointerDown = (e) => {
     if (disabled) return;
-    e.preventDefault();
-    ref.current.setPointerCapture?.(e.pointerId);
+    cancelKeyboard();
+    const isInlineTouch = inline && e.pointerType === 'touch';
+    if (!isInlineTouch) {
+      e.preventDefault();
+      ref.current?.setPointerCapture?.(e.pointerId);
+    }
+    dragRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      pointerType: e.pointerType,
+      moved: false,
+      horizontal: !isInlineTouch,
+      cancelled: false,
+    };
     setPreview(valueAt(e.clientX));
-    ref.current.dataset.moved = '';
   };
   const onPointerMove = (e) => {
-    if (disabled || preview === null) return;
+    const drag = dragRef.current;
+    if (disabled || !drag || drag.cancelled) return;
+    if (inline && drag.pointerType === 'touch') {
+      const dx = Math.abs(e.clientX - drag.x);
+      const dy = Math.abs(e.clientY - drag.y);
+      if (!drag.horizontal && dy > 8 && dy > dx) {
+        drag.cancelled = true;
+        setPreview(null);
+        return;
+      }
+      if (!drag.horizontal && dx > 6 && dx >= dy) {
+        drag.horizontal = true;
+        ref.current?.setPointerCapture?.(e.pointerId);
+      }
+      if (!drag.horizontal) return;
+    }
     const v = valueAt(e.clientX);
-    if (v !== preview) { ref.current.dataset.moved = '1'; setPreview(v); }
+    if (v !== preview) {
+      drag.moved = true;
+      setPreview(v);
+    }
   };
   const onPointerUp = (e) => {
-    if (disabled || preview === null) return;
+    const drag = dragRef.current;
+    dragRef.current = null;
+    if (disabled || !drag || drag.cancelled) {
+      setPreview(null);
+      return;
+    }
     const v = valueAt(e.clientX);
-    const tappedSame = !ref.current.dataset.moved && v === value;
+    const tappedSame = !drag.moved && v === value;
     setPreview(null);
     onChange(tappedSame ? null : v);
   };
+  const onPointerCancel = () => {
+    dragRef.current = null;
+    setPreview(null);
+  };
   const onKeyDown = (e) => {
     if (disabled) return;
-    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); onChange(Math.min(10, (value || 0) + 1)); }
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); onChange(value > 1 ? value - 1 : null); }
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const base = inline && kbPendingRef.current ? (kbPreviewRef.current ?? 0) : (value || 0);
+      const next = (e.key === 'ArrowRight' || e.key === 'ArrowUp')
+        ? Math.min(10, base + 1)
+        : (base > 1 ? base - 1 : null);
+      if (!inline) {
+        onChange(next);
+        return;
+      }
+      kbPendingRef.current = true;
+      kbPreviewRef.current = next;
+      setPreview(next ?? 0);
+      clearKeyboardTimer();
+      kbTimerRef.current = setTimeout(commitKeyboard, 600);
+      return;
+    }
+    if (inline && kbPendingRef.current && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      commitKeyboard();
+      return;
+    }
+    if (inline && kbPendingRef.current && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelKeyboard();
+    }
+  };
+  const onBlur = () => {
+    if (inline && kbPendingRef.current) commitKeyboard();
   };
 
   const hint = shown
@@ -165,9 +266,9 @@ export function StarInput({ value, onChange, inline = false, emptyHint = 'Arrast
 
   return html`<div class=${`stars-input ${inline ? 'inline' : ''} ${disabled ? 'disabled' : ''}`}>
     <span ref=${ref} class="stars" role="slider" tabindex=${disabled ? -1 : 0} aria-label="Nota" aria-valuemin="0" aria-valuemax="5"
-      aria-valuenow=${(value || 0) / 2} aria-valuetext=${value ? `${ratingText(value)} estrelas` : 'sem nota'}
+      aria-valuenow=${shown / 2} aria-valuetext=${shown ? `${ratingText(shown)} estrelas` : 'sem nota'}
       aria-disabled=${disabled ? 'true' : undefined}
-      onPointerDown=${onPointerDown} onPointerMove=${onPointerMove} onPointerUp=${onPointerUp} onPointerCancel=${() => setPreview(null)} onKeyDown=${onKeyDown}>
+      onPointerDown=${onPointerDown} onPointerMove=${onPointerMove} onPointerUp=${onPointerUp} onPointerCancel=${onPointerCancel} onKeyDown=${onKeyDown} onBlur=${onBlur}>
       <span class="row">${starRow()}</span>
       <span class="fill row" style=${{ width: `${(shown / 10) * 100}%`, top: '4px' }}>${starRow()}</span>
     </span>
@@ -269,7 +370,8 @@ export function Sheet({ title, onClose, children }) {
       window.removeEventListener('keydown', onKey, true);
       sheetLockCount = Math.max(0, sheetLockCount - 1);
       if (sheetLockCount === 0) {
-        const externalStillOpen = !!document.querySelector('.peek') || hadExternalLock && !!document.querySelector('[aria-modal="true"]');
+        const otherModalOpen = [...(document.querySelectorAll?.('[aria-modal="true"]') || [])].some((el) => el !== container);
+        const externalStillOpen = !!document.querySelector('.peek') || (hadExternalLock && otherModalOpen);
         if (!externalStillOpen) document.body.classList.remove('locked');
         hadExternalLock = false;
       }
