@@ -124,7 +124,7 @@ export function Stars({ value, size }) {
 }
 
 // Arraste o dedo pelas estrelas: cada metade de estrela é um passo. Tocar na mesma nota limpa.
-export function StarInput({ value, onChange }) {
+export function StarInput({ value, onChange, inline = false, emptyHint = 'Arraste para dar nota', ratedHint = null, disabled = false }) {
   const ref = useRef(null);
   const [preview, setPreview] = useState(null);
   const shown = preview ?? value ?? 0;
@@ -135,36 +135,43 @@ export function StarInput({ value, onChange }) {
     return Math.min(10, Math.max(1, Math.ceil(ratio * 10)));
   };
   const onPointerDown = (e) => {
+    if (disabled) return;
     e.preventDefault();
     ref.current.setPointerCapture?.(e.pointerId);
     setPreview(valueAt(e.clientX));
     ref.current.dataset.moved = '';
   };
   const onPointerMove = (e) => {
-    if (preview === null) return;
+    if (disabled || preview === null) return;
     const v = valueAt(e.clientX);
     if (v !== preview) { ref.current.dataset.moved = '1'; setPreview(v); }
   };
   const onPointerUp = (e) => {
-    if (preview === null) return;
+    if (disabled || preview === null) return;
     const v = valueAt(e.clientX);
     const tappedSame = !ref.current.dataset.moved && v === value;
     setPreview(null);
     onChange(tappedSame ? null : v);
   };
   const onKeyDown = (e) => {
+    if (disabled) return;
     if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); onChange(Math.min(10, (value || 0) + 1)); }
     if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); onChange(value > 1 ? value - 1 : null); }
   };
 
-  return html`<div class="stars-input">
-    <span ref=${ref} class="stars" role="slider" tabindex="0" aria-label="Nota" aria-valuemin="0" aria-valuemax="5"
+  const hint = shown
+    ? (ratedHint ? ratedHint(shown) : (inline ? `${ratingText(shown)}, sua nota` : `${ratingText(shown)} estrelas`))
+    : emptyHint;
+
+  return html`<div class=${`stars-input ${inline ? 'inline' : ''} ${disabled ? 'disabled' : ''}`}>
+    <span ref=${ref} class="stars" role="slider" tabindex=${disabled ? -1 : 0} aria-label="Nota" aria-valuemin="0" aria-valuemax="5"
       aria-valuenow=${(value || 0) / 2} aria-valuetext=${value ? `${ratingText(value)} estrelas` : 'sem nota'}
+      aria-disabled=${disabled ? 'true' : undefined}
       onPointerDown=${onPointerDown} onPointerMove=${onPointerMove} onPointerUp=${onPointerUp} onPointerCancel=${() => setPreview(null)} onKeyDown=${onKeyDown}>
       <span class="row">${starRow()}</span>
       <span class="fill row" style=${{ width: `${(shown / 10) * 100}%`, top: '4px' }}>${starRow()}</span>
     </span>
-    <span class="stars-hint">${shown ? `${ratingText(shown)} estrelas` : 'Arraste para dar nota'}</span>
+    <span class="stars-hint">${hint}</span>
   </div>`;
 }
 

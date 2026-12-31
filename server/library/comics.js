@@ -19,6 +19,7 @@ import {
   getBookRowsMap,
   maxBookYear,
   maybePruneExpiredApiCache,
+  normalizeOwnedFormats,
   parseJsonSafe,
   presentBook,
   requireBook,
@@ -173,7 +174,7 @@ export function searchGuideIssues(rawQuery) {
       note: r.note ?? null,
       publisher: r.guide_publisher ?? null,
       read_at: r.read_at ?? null,
-      rating: r.rating ?? null,
+      rating: effectiveGuideItemRating(r, linked),
       book_id: r.book_id ?? null,
       cover: linked?.cover ?? null,
       cover_kind: linked?.cover ? 'issue' : null,
@@ -349,7 +350,7 @@ export async function getComicIssue(params, { fetchImpl = globalThis.fetch } = {
     guide_title: guideItem?.guide_title ?? null,
     guide_item_id: guideItem?.id ?? null,
     read_at: guideItem?.read_at ?? null,
-    rating: guideItem?.rating ?? null,
+    rating: guideItem ? effectiveGuideItemRating(guideItem, linkedBook) : null,
     book_id: guideItem?.book_id ?? null,
     book: linkedBook,
     cover,
@@ -551,9 +552,356 @@ export async function importFromGcd(body, { fetchImpl = globalThis.fetch } = {})
 
 // ---- Estante de quadrinhos ----
 
+function effectiveGuideItemRating(item, linkedBook = null) {
+  if (item.rating !== null && item.rating !== undefined) return item.rating;
+  if (linkedBook?.comic_format === 'issue' && linkedBook.rating != null) return linkedBook.rating;
+  return null;
+}
+
+function guideAverageRating(sum, count) {
+  if (!count) return { rating: null, exact: null };
+  const exact = sum / count;
+  // Arredonda para 1 casa decimal na escala de 5 estrelas (passo de 0,2 na escala 1–10).
+  const rating = Math.round((exact / 2) * 10) / 5;
+  return { rating, exact };
+}
+
+function pickArcCover(titleHint, itemRows, presentedBooks) {
+  const coverOf = (it) => (it.book_id ? (presentedBooks.get(it.book_id)?.cover || null) : null);
+  const cleanTitle = String(titleHint || '')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/^(?:saga|guia|ordem de leitura|fase)\s+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const needles = cleanTitle
+    ? catalog.resolveComicSearchNames(cleanTitle).map((n) => foldText(n)).filter((n) => n.length >= 3)
+    : [];
+  if (needles.length) {
+    for (const it of itemRows) {
+      const cover = coverOf(it);
+      if (!cover) continue;
+      const series = foldText(it.series_name || '');
+      if (needles.some((n) => series === n || series.includes(n) || n.includes(series))) return cover;
+    }
+  }
+  for (const it of itemRows) {
+    const cover = coverOf(it);
+    if (cover) return cover;
+  }
+  return null;
+}
+
+function pickGuideCover(guideRow, itemRows, presentedBooks) {
+  const coverOf = (it) => (it.book_id ? (presentedBooks.get(it.book_id)?.cover || null) : null);
+  const maxArcOrder = itemRows.reduce((max, it) => Math.max(max, it.arc_order ?? 0), 0);
+  const byTitle = pickArcCover(guideRow.title, itemRows, presentedBooks);
+  if (byTitle) return byTitle;
+  for (const it of itemRows) {
+    if ((it.arc_order ?? 0) !== maxArcOrder) continue;
+    const cover = coverOf(it);
+    if (cover) return cover;
+  }
+  for (const it of itemRows) {
+    const cover = coverOf(it);
+    if (cover) return cover;
+  }
+  return null;
+}
+
+function analyzeGuide(guideRow, itemRows, presentedBooks) {
+  let total = 0;
+  let read = 0;
+  let coreTotal = 0;
+  let coreRead = 0;
+  let coreFinishedOn = null;
+  let anyFinishedOn = null;
+  let ratingSum = 0;
+  let ratedCount = 0;
+  let nextItem = null;
+  let nextCoreItem = null;
+  const arcMap = new Map();
+
+  for (const item of itemRows) {
+    total++;
+    const isRead = !!item.read_at;
+    const isOpt = !!item.optional;
+    const linked = item.book_id ? presentedBooks.get(item.book_id) : null;
+    const effRating = isRead ? effectiveGuideItemRating(item, linked) : null;
+
+    if (isRead) {
+      read++;
+      if (!anyFinishedOn || item.read_at > anyFinishedOn) anyFinishedOn = item.read_at;
+      if (effRating != null) {
+        ratingSum += effRating;
+        ratedCount++;
+      }
+    }
+    if (!isOpt) {
+      coreTotal++;
+      if (isRead) {
+        coreRead++;
+        if (!coreFinishedOn || item.read_at > coreFinishedOn) coreFinishedOn = item.read_at;
+      }
+    }
+    if (!isRead && !nextItem) nextItem = item;
+    if (!isRead && !isOpt && !nextCoreItem) nextCoreItem = item;
+
+    const rawArc = item.arc ? String(item.arc).trim() : '';
+    const arcName = rawArc || 'Leitura principal';
+    let arcEntry = arcMap.get(arcName);
+    if (!arcEntry) {
+      arcEntry = {
+        name: arcName,
+        named: !!rawArc,
+        order: item.arc_order ?? 0,
+        total: 0,
+        read: 0,
+        core_total: 0,
+        core_read: 0,
+        _coreFinishedOn: null,
+        _anyFinishedOn: null,
+        _ratingSum: 0,
+        _ratedCount: 0,
+        _items: [],
+      };
+      arcMap.set(arcName, arcEntry);
+    }
+    arcEntry.total++;
+    arcEntry._items.push(item);
+    if (isRead) {
+      arcEntry.read++;
+      if (!arcEntry._anyFinishedOn || item.read_at > arcEntry._anyFinishedOn) arcEntry._anyFinishedOn = item.read_at;
+      if (effRating != null) {
+        arcEntry._ratingSum += effRating;
+        arcEntry._ratedCount++;
+      }
+    }
+    if (!isOpt) {
+      arcEntry.core_total++;
+      if (isRead) {
+        arcEntry.core_read++;
+        if (!arcEntry._coreFinishedOn || item.read_at > arcEntry._coreFinishedOn) arcEntry._coreFinishedOn = item.read_at;
+      }
+    }
+  }
+
+  const completed = total > 0 && ((coreTotal > 0 && coreRead === coreTotal) || (coreTotal === 0 && read === total));
+  const finishedOn = completed ? (coreTotal > 0 ? coreFinishedOn : anyFinishedOn) : null;
+  const avg = guideAverageRating(ratingSum, ratedCount);
+
+  const arcs = [...arcMap.values()]
+    .sort((a, b) => a.order - b.order)
+    .map((a) => {
+      const arcCompleted = a.total > 0 && ((a.core_total > 0 && a.core_read === a.core_total) || (a.core_total === 0 && a.read === a.total));
+      const arcFinishedOn = arcCompleted ? (a.core_total > 0 ? a._coreFinishedOn : a._anyFinishedOn) : null;
+      const arcAvg = guideAverageRating(a._ratingSum, a._ratedCount);
+      return {
+        name: a.name,
+        named: a.named,
+        order: a.order,
+        total: a.total,
+        read: a.read,
+        core_total: a.core_total,
+        core_read: a.core_read,
+        completed: arcCompleted,
+        finished_on: arcFinishedOn,
+        rating: arcAvg.rating,
+        rating_exact: arcAvg.exact,
+        rated_count: a._ratedCount,
+        _items: a._items,
+      };
+    });
+
+  return {
+    total,
+    read,
+    coreTotal,
+    coreRead,
+    completed,
+    finishedOn,
+    rating: avg.rating,
+    ratingExact: avg.exact,
+    ratedCount,
+    next: nextCoreItem || nextItem,
+    arcs,
+  };
+}
+
+function loadPresentedBooksMap(itemRows) {
+  const linkedIds = itemRows.map((it) => it.book_id).filter(Boolean);
+  const rawById = getBookRowsMap(linkedIds);
+  const presented = new Map();
+  for (const [id, row] of rawById) presented.set(id, presentBook(row));
+  return presented;
+}
+
+export function completedGuideSummaries({ year = null } = {}) {
+  const guides = db.prepare('SELECT * FROM reading_guides ORDER BY id DESC').all();
+  if (!guides.length) return [];
+  const allItems = db.prepare('SELECT * FROM reading_guide_items ORDER BY guide_id, position, id').all();
+  const byGuide = new Map();
+  for (const item of allItems) {
+    let arr = byGuide.get(item.guide_id);
+    if (!arr) { arr = []; byGuide.set(item.guide_id, arr); }
+    arr.push(item);
+  }
+  const presentedBooks = loadPresentedBooksMap(allItems);
+  const yearStr = year ? String(year) : null;
+
+  const out = [];
+  for (const guide of guides) {
+    const items = byGuide.get(guide.id) || [];
+    const info = analyzeGuide(guide, items, presentedBooks);
+    if (!info.completed) continue;
+    if (yearStr && info.finishedOn?.slice(0, 4) !== yearStr) continue;
+    const authors = guide.creator
+      ? guide.creator.split(/[,;]/).map((s) => s.trim()).filter(Boolean)
+      : (guide.publisher ? [guide.publisher] : []);
+    out.push({
+      id: `guide:${guide.id}`,
+      guide_id: guide.id,
+      title: guide.title,
+      authors,
+      cover: pickGuideCover(guide, items, presentedBooks),
+      rating: info.rating,
+      rating_exact: info.ratingExact,
+      rated_count: info.ratedCount,
+      finished_on: info.finishedOn,
+      last_finished: info.finishedOn,
+    });
+  }
+  return out;
+}
+
+// Cada arco concluído de um guia (ex.: S.H.I.E.L.D., Fantastic Four & FF, Secret Wars) entra nas estantes
+// com a média das edições avaliadas daquele arco; o guia inteiro não entra como bloco único.
+export function completedArcShelfEntries({
+  year = null,
+  q = null,
+  publisher = null,
+  format = null,
+  character = null,
+  includeInternal = false,
+} = {}) {
+  if (format && format !== 'all' && format !== 'arc') return [];
+  const guides = db.prepare('SELECT * FROM reading_guides ORDER BY id DESC').all();
+  if (!guides.length) return [];
+  const allItems = db.prepare('SELECT * FROM reading_guide_items ORDER BY guide_id, position, id').all();
+  const byGuide = new Map();
+  for (const item of allItems) {
+    let arr = byGuide.get(item.guide_id);
+    if (!arr) { arr = []; byGuide.set(item.guide_id, arr); }
+    arr.push(item);
+  }
+  const presentedBooks = loadPresentedBooksMap(allItems);
+  const yearStr = year ? String(year) : null;
+  const qNorm = q ? foldText(q.trim()) : '';
+  const pubNorm = publisher ? publisher.trim().toLowerCase() : '';
+  const charNorm = character ? character.trim().toLowerCase() : '';
+
+  const out = [];
+  for (const guide of guides) {
+    if (pubNorm && (guide.publisher || '').toLowerCase() !== pubNorm) continue;
+    const items = byGuide.get(guide.id) || [];
+    const info = analyzeGuide(guide, items, presentedBooks);
+    const guideCharacters = parseJsonSafe(guide.characters, []);
+    const guideAuthors = guide.creator && guide.creator !== 'Vários autores'
+      ? guide.creator.split(/[,;]/).map((s) => s.trim()).filter(Boolean)
+      : (guide.publisher ? [guide.publisher] : []);
+
+    info.arcs.forEach((arc, arcIndex) => {
+      if (!arc.completed) return;
+      if (yearStr && arc.finished_on?.slice(0, 4) !== yearStr) return;
+
+      const title = arc.named ? arc.name : guide.title;
+      const subtitle = arc.named ? guide.title : (guide.subtitle ?? null);
+
+      let pages = 0;
+      let minYear = null;
+      const seenBookIds = new Set();
+      const ownedSet = new Set();
+      const charSet = new Set(guideCharacters);
+      const authorSet = new Set();
+      for (const it of arc._items) {
+        if (it.series_year && (minYear === null || it.series_year < minYear)) minYear = it.series_year;
+        if (!it.read_at || !it.book_id || seenBookIds.has(it.book_id)) continue;
+        seenBookIds.add(it.book_id);
+        const b = presentedBooks.get(it.book_id);
+        if (!b) continue;
+        if (b.pages > 0) pages += b.pages;
+        for (const fmt of b.owned_formats || []) ownedSet.add(fmt);
+        for (const ch of b.characters || []) charSet.add(ch);
+        for (const a of b.authors || []) authorSet.add(a);
+      }
+      const characters = [...charSet];
+      if (charNorm && !characters.some((c) => c.toLowerCase() === charNorm)) return;
+      const authors = guideAuthors.length ? guideAuthors : [...authorSet].slice(0, 4);
+
+      if (qNorm) {
+        const haystack = foldText([title, subtitle, guide.publisher, ...authors, ...characters].filter(Boolean).join(' '));
+        if (!haystack.includes(qNorm)) return;
+      }
+
+      const arcSlug = foldText(arc.name).replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || String(arcIndex);
+      const entry = {
+        id: `guide:${guide.id}:arc:${arcIndex}:${arcSlug}`,
+        guide_id: guide.id,
+        guide_title: guide.title,
+        arc_name: arc.name,
+        ol_key: null,
+        media_type: 'comic',
+        comic_format: 'arc',
+        title,
+        original_title: null,
+        subtitle,
+        authors,
+        publisher: guide.publisher ?? null,
+        series_name: null,
+        series_year: null,
+        issue_number: null,
+        issues_count: arc.read,
+        total_issues: arc.core_total || arc.total,
+        current_issue: null,
+        collects: null,
+        credits: null,
+        characters,
+        universe: null,
+        gcd_series_id: null,
+        gcd_issue_id: null,
+        year: minYear ?? (arc.finished_on ? Number(arc.finished_on.slice(0, 4)) : null),
+        pages: pages || null,
+        isbn: null,
+        color: null,
+        cover: pickArcCover(title, arc._items, presentedBooks),
+        source: 'guide',
+        status: 'read',
+        liked: false,
+        current_page: null,
+        started_on: null,
+        owned_formats: ownedSet.size ? normalizeOwnedFormats([...ownedSet]) : [],
+        active_loan: null,
+        rating: arc.rating,
+        rated_count: arc.rated_count,
+        last_finished: arc.finished_on,
+        genres: ['graphic'],
+      };
+      if (includeInternal) {
+        entry.rating_exact = arc.rating_exact;
+        entry._sort_at = arc.finished_on || guide.created_at || '';
+      }
+      out.push(entry);
+    });
+  }
+  return out;
+}
+
 export function comicShelfList({ status, q, publisher, format, character } = {}) {
+  // Edições avulsas (`issue`) ficam só no Diário e nos Guias; na estante entram encadernados/volumes e arcos concluídos.
+  if (format === 'issue') return [];
+  const arcOnly = format === 'arc';
   const where = [
     `b.media_type = 'comic'`,
+    `COALESCE(b.comic_format, '') != 'issue'`,
     `(s.status IS NOT NULL OR s.owned_formats != '[]' OR ls.book_id IS NOT NULL OR al.id IS NOT NULL)`,
   ];
   const args = [];
@@ -569,7 +917,7 @@ export function comicShelfList({ status, q, publisher, format, character } = {})
     where.push('lower(b.publisher) = lower(?)');
     args.push(publisher.trim());
   }
-  if (format) {
+  if (format && format !== 'all' && format !== 'arc') {
     where.push('b.comic_format = ?');
     args.push(format);
   }
@@ -579,86 +927,67 @@ export function comicShelfList({ status, q, publisher, format, character } = {})
     args.push(like, like, like, like, like);
   }
 
-  let rows = db.prepare(`${BOOK_LOGS_CTE}
-    SELECT b.*, s.status, s.liked, s.current_page, s.started_on, s.owned_formats,
-      lr.my_rating, ls.last_finished,
-      al.id AS active_loan_id, al.borrower AS active_loan_borrower,
-      al.lent_on AS active_loan_lent_on, al.notes AS active_loan_notes
-    FROM books b
-    LEFT JOIN shelf s ON s.book_id = b.id
-    LEFT JOIN log_stats ls ON ls.book_id = b.id
-    LEFT JOIN latest_rating lr ON lr.book_id = b.id
-    LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
-    WHERE ${where.join(' AND ')}
-    ORDER BY COALESCE(ls.last_finished, s.updated_at, b.created_at) DESC`)
-    .all(...args)
-    .map((row) => ({ ...presentBook(row), genres: rec.genresOf(JSON.parse(row.subjects || '[]')) }));
+  let rows = arcOnly
+    ? []
+    : db.prepare(`${BOOK_LOGS_CTE}
+      SELECT b.*, s.status, s.liked, s.current_page, s.started_on, s.owned_formats,
+        lr.my_rating, ls.last_finished,
+        COALESCE(ls.last_finished, s.updated_at, b.created_at) AS _sort_at,
+        al.id AS active_loan_id, al.borrower AS active_loan_borrower,
+        al.lent_on AS active_loan_lent_on, al.notes AS active_loan_notes
+      FROM books b
+      LEFT JOIN shelf s ON s.book_id = b.id
+      LEFT JOIN log_stats ls ON ls.book_id = b.id
+      LEFT JOIN latest_rating lr ON lr.book_id = b.id
+      LEFT JOIN loans al ON al.book_id = b.id AND al.returned_on IS NULL
+      WHERE ${where.join(' AND ')}
+      ORDER BY _sort_at DESC`)
+      .all(...args)
+      .map((row) => ({ ...presentBook(row), genres: rec.genresOf(JSON.parse(row.subjects || '[]')), _sort_at: row._sort_at || '' }));
 
   if (character) {
     const needle = character.trim().toLowerCase();
     rows = rows.filter((b) => (b.characters || []).some((c) => c.toLowerCase() === needle));
   }
-  return rows;
+
+  const includeArcs = !status || status === 'all' || status === 'read';
+  if (includeArcs && (!format || format === 'all' || format === 'arc')) {
+    const completedArcs = completedArcShelfEntries({ q, publisher, format, character, includeInternal: true });
+    rows = [...rows, ...completedArcs].sort((a, b) => (b._sort_at || '').localeCompare(a._sort_at || ''));
+  }
+
+  return rows.map(({ _sort_at, rating_exact, ...item }) => item);
 }
 
 // ---- Guias de leitura / Sagas ----
 
-function summarizeGuide(guideRow, itemRows, { includeItems = false } = {}) {
-  let total = 0;
-  let read = 0;
-  let coreTotal = 0;
-  let coreRead = 0;
-  let nextItem = null;
-  let nextCoreItem = null;
-  const arcMap = new Map();
+function summarizeGuide(guideRow, itemRows, { includeItems = false, presentedBooks = null } = {}) {
+  const booksMap = presentedBooks || loadPresentedBooksMap(itemRows);
+  const info = analyzeGuide(guideRow, itemRows, booksMap);
 
-  for (const item of itemRows) {
-    total++;
-    const isRead = !!item.read_at;
-    const isOpt = !!item.optional;
-    if (isRead) read++;
-    if (!isOpt) {
-      coreTotal++;
-      if (isRead) coreRead++;
-    }
-    if (!isRead && !nextItem) nextItem = item;
-    if (!isRead && !isOpt && !nextCoreItem) nextCoreItem = item;
+  const formatItem = (it) => {
+    const linked = it.book_id ? booksMap.get(it.book_id) || null : null;
+    return {
+      id: it.id,
+      position: it.position,
+      arc: it.arc ?? null,
+      arc_order: it.arc_order ?? 0,
+      series_name: it.series_name,
+      series_year: it.series_year ?? null,
+      issue_number: it.issue_number,
+      title: it.title ?? null,
+      collected_in: it.collected_in ?? null,
+      optional: !!it.optional,
+      note: it.note ?? null,
+      book_id: it.book_id ?? null,
+      book: linked,
+      read_at: it.read_at ?? null,
+      rating: effectiveGuideItemRating(it, linked),
+      gcd_series_id: it.gcd_series_id ?? null,
+      gcd_issue_id: it.gcd_issue_id ?? null,
+    };
+  };
 
-    const arcName = item.arc || 'Leitura principal';
-    let arcEntry = arcMap.get(arcName);
-    if (!arcEntry) {
-      arcEntry = { name: arcName, order: item.arc_order ?? 0, total: 0, read: 0, core_total: 0, core_read: 0 };
-      arcMap.set(arcName, arcEntry);
-    }
-    arcEntry.total++;
-    if (isRead) arcEntry.read++;
-    if (!isOpt) {
-      arcEntry.core_total++;
-      if (isRead) arcEntry.core_read++;
-    }
-  }
-
-  const formatItem = (it, booksById = null) => ({
-    id: it.id,
-    position: it.position,
-    arc: it.arc ?? null,
-    arc_order: it.arc_order ?? 0,
-    series_name: it.series_name,
-    series_year: it.series_year ?? null,
-    issue_number: it.issue_number,
-    title: it.title ?? null,
-    collected_in: it.collected_in ?? null,
-    optional: !!it.optional,
-    note: it.note ?? null,
-    book_id: it.book_id ?? null,
-    book: it.book_id && booksById?.get(it.book_id) ? presentBook(booksById.get(it.book_id)) : null,
-    read_at: it.read_at ?? null,
-    rating: it.rating ?? null,
-    gcd_series_id: it.gcd_series_id ?? null,
-    gcd_issue_id: it.gcd_issue_id ?? null,
-  });
-
-  const next = nextCoreItem || nextItem;
   const out = {
     id: guideRow.id,
     slug: guideRow.slug ?? null,
@@ -670,19 +999,21 @@ function summarizeGuide(guideRow, itemRows, { includeItems = false } = {}) {
     characters: parseJsonSafe(guideRow.characters, []),
     source: guideRow.source,
     created_at: guideRow.created_at,
-    total,
-    read,
-    core_total: coreTotal,
-    core_read: coreRead,
-    optional_count: total - coreTotal,
-    arcs: [...arcMap.values()].sort((a, b) => a.order - b.order),
-    next_item: next ? formatItem(next) : null,
+    total: info.total,
+    read: info.read,
+    core_total: info.coreTotal,
+    core_read: info.coreRead,
+    optional_count: info.total - info.coreTotal,
+    completed: info.completed,
+    finished_on: info.finishedOn,
+    rating: info.rating,
+    rated_count: info.ratedCount,
+    arcs: info.arcs.map(({ _items, rating_exact, named, ...a }) => a),
+    next_item: info.next ? formatItem(info.next) : null,
   };
 
   if (includeItems) {
-    const linkedIds = itemRows.map((it) => it.book_id).filter(Boolean);
-    const booksById = getBookRowsMap(linkedIds);
-    out.items = itemRows.map((it) => formatItem(it, booksById));
+    out.items = itemRows.map((it) => formatItem(it));
   }
   return out;
 }
@@ -762,13 +1093,14 @@ export function listReadingGuides() {
   const guides = db.prepare('SELECT * FROM reading_guides ORDER BY id DESC').all();
   if (!guides.length) return [];
   const allItems = db.prepare('SELECT * FROM reading_guide_items ORDER BY guide_id, position, id').all();
+  const presentedBooks = loadPresentedBooksMap(allItems);
   const byGuide = new Map();
   for (const item of allItems) {
     let arr = byGuide.get(item.guide_id);
     if (!arr) { arr = []; byGuide.set(item.guide_id, arr); }
     arr.push(item);
   }
-  return guides.map((g) => summarizeGuide(g, byGuide.get(g.id) || []));
+  return guides.map((g) => summarizeGuide(g, byGuide.get(g.id) || [], { presentedBooks }));
 }
 
 export function getReadingGuide(id) {
@@ -996,6 +1328,24 @@ function syncLinkedIssueRead(bookId, prevReadAt, nextReadAt, rating = null) {
   }
 }
 
+function syncLinkedIssueRating(bookId, readAt, rating, sourceItemId = null) {
+  if (!bookId) return;
+  const book = getBookRow(bookId);
+  if (!book || book.media_type !== 'comic' || book.comic_format !== 'issue') return;
+  if (sourceItemId != null) {
+    db.prepare('UPDATE reading_guide_items SET rating = ? WHERE book_id = ? AND id != ?').run(rating, bookId, sourceItemId);
+  }
+  let targetLog = readAt
+    ? db.prepare('SELECT id FROM logs WHERE book_id = ? AND finished_on = ? ORDER BY id DESC LIMIT 1').get(bookId, readAt)
+    : null;
+  if (!targetLog) {
+    targetLog = db.prepare('SELECT id FROM logs WHERE book_id = ? ORDER BY COALESCE(finished_on, created_at) DESC, id DESC LIMIT 1').get(bookId);
+  }
+  if (targetLog) {
+    db.prepare('UPDATE logs SET rating = ? WHERE id = ?').run(rating, targetLog.id);
+  }
+}
+
 export function updateGuideItem(guideId, itemId, body) {
   const item = db.prepare('SELECT * FROM reading_guide_items WHERE id = ? AND guide_id = ?').get(itemId, guideId);
   if (!item) throw new HttpError(404, 'Edição não encontrada neste guia.');
@@ -1020,6 +1370,9 @@ export function updateGuideItem(guideId, itemId, body) {
         : (body.read ? today() : null);
       db.prepare('UPDATE reading_guide_items SET read_at = ? WHERE id = ?').run(nextReadAt, itemId);
       syncLinkedIssueRead(nextBookId, item.read_at ?? null, nextReadAt, nextRating);
+    }
+    if (body.rating !== undefined) {
+      syncLinkedIssueRating(nextBookId, nextReadAt, nextRating, itemId);
     }
     if (body.note !== undefined) {
       db.prepare('UPDATE reading_guide_items SET note = ? WHERE id = ?').run(clampText(body.note, 240), itemId);

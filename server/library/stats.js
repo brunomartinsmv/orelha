@@ -11,7 +11,7 @@ import {
   requireBook,
 } from './shared.js';
 import { appleCoversEnabled, comicModeEnabled, comicVineApiKey, exportSettings, homeQuoteSource, metronCredentials, readingTimerEnabled } from './settings.js';
-import { comicCounts } from './comics.js';
+import { comicCounts, completedGuideSummaries } from './comics.js';
 import { komgaStatus } from './komga.js';
 
 export function setFavorite(slot, bookId) {
@@ -43,28 +43,10 @@ const NON_VOLUME_COMIC_COND = `(b.media_type = 'comic' AND COALESCE(b.comic_form
 const bookOrVolumeSql = (includeComics) => (includeComics ? `(b.media_type = 'book' OR ${VOLUME_COMIC_COND})` : `b.media_type = 'book'`);
 const bookOrAnyComicSql = (includeComics) => (includeComics ? `b.media_type IN ('book', 'comic')` : `b.media_type = 'book'`);
 
-// Guias/sagas concluídas: todos os itens essenciais lidos (ou todos os itens se o guia só tiver opcionais).
+// Guias/sagas concluídas: todos os itens essenciais lidos (ou todos os itens se o guia só tiver opcionais),
+// com nota dada pela média das edições avaliadas.
 function completedGuides({ year = null } = {}) {
-  const rows = db.prepare(`SELECT g.id, g.title, g.creator,
-      COUNT(i.id) AS total,
-      SUM(CASE WHEN i.read_at IS NOT NULL THEN 1 ELSE 0 END) AS read,
-      SUM(CASE WHEN i.optional = 0 THEN 1 ELSE 0 END) AS core_total,
-      SUM(CASE WHEN i.optional = 0 AND i.read_at IS NOT NULL THEN 1 ELSE 0 END) AS core_read,
-      MAX(CASE WHEN i.optional = 0 THEN i.read_at END) AS core_finished_on,
-      MAX(i.read_at) AS any_finished_on
-    FROM reading_guides g
-    JOIN reading_guide_items i ON i.guide_id = g.id
-    GROUP BY g.id
-    HAVING total > 0 AND ((core_total > 0 AND core_read = core_total) OR (core_total = 0 AND read = total))`).all();
-  const out = rows.map((r) => ({
-    id: r.id,
-    title: r.title,
-    creator: r.creator || null,
-    finished_on: (r.core_total > 0 ? r.core_finished_on : r.any_finished_on) || null,
-  }));
-  if (!year) return out;
-  const yStr = String(year);
-  return out.filter((g) => g.finished_on?.slice(0, 4) === yStr);
+  return completedGuideSummaries({ year });
 }
 
 export function goal() {
@@ -275,6 +257,12 @@ export function stats({ year }) {
   }
 
   for (const g of doneGuides) {
+    if (g.rating_exact != null) {
+      const bucket = Math.min(10, Math.max(1, Math.round(g.rating_exact)));
+      ratings[bucket - 1]++;
+      ratingSum += g.rating_exact;
+      rated++;
+    }
     if (!g.finished_on) continue;
     const m = months[Number(g.finished_on.slice(5, 7)) - 1];
     if (m) m.books++;
@@ -288,12 +276,18 @@ export function stats({ year }) {
   const withPages = books.filter((b) => b.pages);
   const sortedByPages = [...withPages].sort((a, b) => b.pages - a.pages);
   // Favoritos do período usam a nota registrada dentro do próprio período, não a última nota global do livro.
-  const top = books
-    .filter((b) => periodRatings.has(b.id))
-    .map((b) => {
-      const pr = periodRatings.get(b.id);
-      return { ...b, rating: pr.rating, last_finished: pr.finished_on };
-    })
+  const guideTop = doneGuides
+    .filter((g) => g.rating != null)
+    .map(({ _sort_at, rating_exact, finished_on, ...g }) => g);
+  const top = [
+    ...books
+      .filter((b) => periodRatings.has(b.id))
+      .map((b) => {
+        const pr = periodRatings.get(b.id);
+        return { ...b, rating: pr.rating, last_finished: pr.finished_on };
+      }),
+    ...guideTop,
+  ]
     .sort((a, b) => b.rating - a.rating || (b.last_finished || '').localeCompare(a.last_finished || ''))
     .slice(0, 5);
 

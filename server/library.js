@@ -32,7 +32,7 @@ import { bookCollections } from './library/collections.js';
 import { goal, hasDemoData, readingTime } from './library/stats.js';
 import { ownDailyQuote } from './library/diary.js';
 import { homeQuoteSource, readingTimerEnabled, comicModeEnabled } from './library/settings.js';
-import { homeComics } from './library/comics.js';
+import { completedArcShelfEntries, homeComics } from './library/comics.js';
 
 export {
   OWNED_FORMATS,
@@ -384,8 +384,9 @@ function readingEstimate(book, progress, day, after) {
 export function shelfList({ status, q, media = 'book' }) {
   const where = [`(s.status IS NOT NULL OR s.owned_formats != '[]' OR ls.book_id IS NOT NULL OR al.id IS NOT NULL)`];
   const args = [];
-  if (media === 'comic') where.push(`b.media_type = 'comic'`);
-  else if (media !== 'all') where.push(`b.media_type = 'book'`);
+  if (media === 'comic') where.push(`b.media_type = 'comic' AND COALESCE(b.comic_format, '') != 'issue'`);
+  else if (media === 'all') where.push(`(b.media_type = 'book' OR COALESCE(b.comic_format, '') != 'issue')`);
+  else where.push(`b.media_type = 'book'`);
   if (status === 'lent') {
     where.push('al.id IS NOT NULL');
   } else if (status && status !== 'all') {
@@ -396,9 +397,10 @@ export function shelfList({ status, q, media = 'book' }) {
   const orderBy = status === 'lent'
     ? 'al.lent_on DESC, al.id DESC'
     : 'COALESCE(ls.last_finished, s.updated_at, b.created_at) DESC';
-  return db.prepare(`${BOOK_LOGS_CTE}
+  let rows = db.prepare(`${BOOK_LOGS_CTE}
     SELECT b.*, s.status, s.liked, s.current_page, s.started_on, s.owned_formats,
       lr.my_rating, ls.last_finished,
+      COALESCE(ls.last_finished, s.updated_at, b.created_at) AS _sort_at,
       al.id AS active_loan_id, al.borrower AS active_loan_borrower,
       al.lent_on AS active_loan_lent_on, al.notes AS active_loan_notes
     FROM books b
@@ -409,7 +411,16 @@ export function shelfList({ status, q, media = 'book' }) {
     WHERE ${where.join(' AND ')}
     ORDER BY ${orderBy}`)
     // Os gêneros escolhem a tipografia da lombada.
-    .all(...args).map((row) => ({ ...presentBook(row), genres: rec.genresOf(JSON.parse(row.subjects || '[]')) }));
+    .all(...args).map((row) => ({ ...presentBook(row), genres: rec.genresOf(JSON.parse(row.subjects || '[]')), _sort_at: row._sort_at || '' }));
+
+  const includeCompletedArcs = comicModeEnabled() && (!status || status === 'all' || status === 'read');
+  if (includeCompletedArcs) {
+    const completedArcs = completedArcShelfEntries({ q, includeInternal: true });
+    if (completedArcs.length) {
+      rows = [...rows, ...completedArcs].sort((a, b) => (b._sort_at || '').localeCompare(a._sort_at || ''));
+    }
+  }
+  return rows.map(({ _sort_at, rating_exact, ...item }) => item);
 }
 
 // ---- Início e descoberta ----

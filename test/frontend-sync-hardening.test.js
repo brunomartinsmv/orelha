@@ -731,6 +731,11 @@ test('lib.js: parseDate/formatDate, fallback de IndexedDB, expected.owned_format
     assert.equal(libMod.parseDate(null), null);
     assert.equal(libMod.formatDate('2026-04-10'), '10 de abr. de 2026');
     assert.equal(libMod.formatDate('2026-02-31'), 'sem data');
+    assert.equal(libMod.ratingText(10), '5');
+    assert.equal(libMod.ratingText(9), '4,5');
+    assert.equal(libMod.ratingText(9.4), '4,7');
+    assert.equal(libMod.ratingText(9.333333), '4,7');
+    assert.equal(libMod.ratingText(null), '');
 
     // Fallback de IndexedDB na inicialização + queueShelfUpdate inclui expected.owned_formats sem rejeitar.
     await libMod.initSync();
@@ -906,6 +911,7 @@ test('revalidateCachePaths atualiza memória sem Cache Storage ou sem cache -dat
       return [slot.value, (v) => { slot.value = typeof v === 'function' ? v(slot.value) : v; }];
     };
     export const useEffect = (fn) => { globalThis.__ORELHA_TEST_HOOKS__.effects.push(fn); };
+    export const useLayoutEffect = useEffect;
     export const useMemo = (fn) => fn();
     export const useRef = (v) => ({ current: v });
   `)}`;
@@ -1059,6 +1065,7 @@ test('useFetch limpa dados da rota anterior ao trocar path após invalidate() e 
         h.pending.push(entry);
       }
     };
+    export const useLayoutEffect = useEffect;
     export const useMemo = (fn) => fn();
     export const useRef = (v) => ({ current: v });
   `)}`;
@@ -1207,6 +1214,7 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
         h.pending.push(entry);
       }
     };
+    export const useLayoutEffect = useEffect;
     export const useMemo = (fn) => fn();
   `)}`;
 
@@ -1220,6 +1228,7 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
     export const act = async (fn) => fn();
     export const api = (...args) => c().apiImpl(...args);
     export const authorLine = (b) => (b.authors || []).join(', ');
+    export const coverUrl = (b) => b.cover || null;
     export const fold = (s) => String(s || '').toLowerCase();
     export const formatDate = (d) => d || '';
     export const goBack = () => {};
@@ -1249,6 +1258,8 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
       const pct = Math.min(99, Math.round(rawPct));
       return { known: true, rawPct, pct, ariaValue: pct, hasFill: true, width, label: pct + '%' };
     };
+    export const popOverlay = () => {};
+    export const pushOverlay = () => {};
     export const prefetchCover = () => {};
     export const prefetchCovers = () => () => {};
     export const queueShelfUpdate = async (book, patch) => {
@@ -1278,18 +1289,23 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
     export const Rail = Comp;
     export const ReadingEstimate = Comp;
     export const Sheet = Comp;
+    export const StarInput = function StarInputStub(props) { return { type: 'StarInputStub', props }; };
     export const Stars = Comp;
     export const Toggle = Comp;
     export const AddBookSheet = Comp;
     export const ListPickerSheet = Comp;
     export const LoanSheet = Comp;
-    export const LogSheet = Comp;
+    export const LogSheet = function LogSheetStub(props) { return { type: 'LogSheetStub', props }; };
     export const ProgressSheet = Comp;
     export const QuoteActions = Comp;
     export const QuoteSheet = Comp;
     export const GenrePicker = Comp;
     export const ReadingTime = Comp;
     export const TimerControl = Comp;
+    export const rateExistingLog = async (book, log, logs, nextRating) => {
+      globalThis.__ORELHA_VIEW_TEST__.rateCalls.push({ bookId: book.id, logId: log.id, nextRating });
+      return { status: 'synced' };
+    };
     export const useReadingSession = () => null;
     export const discardReadingSession = () => {};
     export const ShortcutsSheet = Comp;
@@ -1318,6 +1334,10 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
         if (specifier.startsWith('../') || specifier === './collections.js' || specifier === './diary.js') {
           return { url: dummyStubUrl, shortCircuit: true };
         }
+      }
+      if (context.parentURL?.includes('/public/app/peek.js')) {
+        if (specifier === './lib.js') return { url: libStubUrl, shortCircuit: true };
+        if (specifier === './ui.js' || specifier === './sheets.js') return { url: dummyStubUrl, shortCircuit: true };
       }
       return nextResolve(specifier, context);
     },
@@ -1580,6 +1600,130 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
     assert.match(detailText, /Livro em Andamento/);
     assert.match(detailText, /pág\. 85 de 300 · \+35 págs\./);
     assert.match(detailText, /aguardando sincronização/);
+    ctx.harness.unmount();
+
+    // 6) BookLoaded (obra já lida): estrelas inline avaliam o registro existente sem releitura; botão principal e "Lido" abrem edição.
+    ctx.rateCalls = [];
+    const readComic = {
+      book: { id: 'ci_572', title: 'Fantastic Four #572', authors: ['Jonathan Hickman'], media_type: 'comic', comic_format: 'issue', status: 'read', rating: null, owned_formats: ['pdf'] },
+      logs: [{ id: 77, book_id: 'ci_572', finished_on: '2026-12-31', rating: null, review: null, reread: false, format: 'ebook' }],
+      loans: [], progress: [], quotes: [], lists: [], collections: [], guides: [{ id: 3, title: 'Saga Guerras Secretas' }], favorite_slot: null, community: null,
+    };
+    ctx.fetchMap.set('/books/ci_572', readComic);
+    ctx.harness = makeHarness();
+    const renderReadBook = () => {
+      ctx.harness.resetRender();
+      const outer = BookView({ id: 'ci_572' });
+      return outer.type(outer.props);
+    };
+    let readTree = renderReadBook();
+    let starNode = null;
+    let primaryBtn = null;
+    let lidoBtn = null;
+    let rereadBtn = null;
+    walk(readTree, (n) => {
+      if (n.type?.name === 'StarInputStub') starNode = n;
+      if (n.type === 'button' && n.props?.class === 'btn primary') primaryBtn = n;
+      if (n.type === 'button' && n.props?.class?.includes('status-btn') && textOf(n) === 'Lido') lidoBtn = n;
+      if (n.type === 'button' && n.props?.['aria-label'] === 'Registrar releitura') rereadBtn = n;
+    });
+    assert.ok(starNode, 'exibe StarInput inline no topo da obra já lida');
+    assert.equal(starNode.props.inline, true);
+    assert.equal(textOf(primaryBtn), 'Avaliar leitura');
+    assert.ok(rereadBtn, 'mantém botão dedicado para releitura');
+
+    // Dar nota inline atualiza o log 77 sem abrir releitura.
+    await starNode.props.onChange(10);
+    assert.deepEqual(ctx.rateCalls, [{ bookId: 'ci_572', logId: 77, nextRating: 10 }]);
+
+    // Clicar em "Avaliar leitura" abre LogSheet em modo edição do log 77.
+    primaryBtn.props.onClick();
+    readTree = renderReadBook();
+    let logSheetNode = null;
+    walk(readTree, (n) => { if (n.type?.name === 'LogSheetStub') logSheetNode = n; });
+    assert.ok(logSheetNode);
+    assert.equal(logSheetNode.props.log?.id, 77);
+    logSheetNode.props.onClose();
+
+    // Clicar em "Lido" quando já está lido também abre edição do log 77, não releitura.
+    readTree = renderReadBook();
+    walk(readTree, (n) => { if (n.type === 'button' && n.props?.class?.includes('status-btn') && textOf(n) === 'Lido') lidoBtn = n; });
+    lidoBtn.props.onClick();
+    readTree = renderReadBook();
+    logSheetNode = null;
+    walk(readTree, (n) => { if (n.type?.name === 'LogSheetStub') logSheetNode = n; });
+    assert.equal(logSheetNode?.props.log?.id, 77);
+    logSheetNode.props.onClose();
+
+    // Clicar em "Registrar releitura" abre LogSheet em modo criação (sem log).
+    readTree = renderReadBook();
+    walk(readTree, (n) => { if (n.type === 'button' && n.props?.['aria-label'] === 'Registrar releitura') rereadBtn = n; });
+    rereadBtn.props.onClick();
+    readTree = renderReadBook();
+    logSheetNode = null;
+    walk(readTree, (n) => { if (n.type?.name === 'LogSheetStub') logSheetNode = n; });
+    assert.ok(logSheetNode);
+    assert.equal(logSheetNode.props.log, undefined);
+    ctx.harness.unmount();
+
+    // 7) ShelfView: arco concluído (guide_id + arc_name) aponta para /quadrinhos/guia/:id?arco=... e não abre BookPeek.
+    ctx.fetchMap.set('/shelf?status=all', [
+      { id: 'guide:9:arc:2:fantastic-four-ff', guide_id: 9, arc_name: 'Fantastic Four & FF', title: 'Fantastic Four & FF', authors: ['Jonathan Hickman'], status: 'read', rating: 9.4, issues_count: 60, owned_formats: [] },
+    ]);
+    ctx.harness = makeHarness();
+    const guideShelfTree = renderShelf('');
+    let coverGridNode = null;
+    let bookcaseNode = null;
+    walk(guideShelfTree, (n) => {
+      if (typeof n.type === 'function' && n.type.name === 'CoverGrid') coverGridNode = n;
+      if (typeof n.type === 'function' && n.type.name === 'Bookcase') bookcaseNode = n;
+    });
+    if (coverGridNode) {
+      const grid = coverGridNode.type(coverGridNode.props);
+      let guideAnchor = null;
+      walk(grid, (n) => { if (n.type === 'a' && n.props?.href === '/quadrinhos/guia/9?arco=Fantastic%20Four%20%26%20FF') guideAnchor = n; });
+      assert.ok(guideAnchor, 'CoverGrid aponta o arco concluído para o arco no guia');
+      assert.equal(guideAnchor.props.onClick, undefined);
+    } else if (bookcaseNode) {
+      assert.equal(bookcaseNode.props.books[0].guide_id, 9);
+      assert.equal(bookcaseNode.props.books[0].arc_name, 'Fantastic Four & FF');
+    }
+    ctx.harness.unmount();
+
+    // 8) BookPeek: permite avaliar direto com StarInput inline e editar registro sem sair do Diário.
+    const { BookPeek } = await import(`../public/app/peek.js?v=${tag}`);
+    ctx.rateCalls = [];
+    ctx.fetchMap.set('/books/ci_572', readComic);
+    ctx.harness = makeHarness();
+    ctx.harness.resetRender();
+    let peekTree = BookPeek({ book: readComic.book, origin: null, kind: 'cover', onClosed: () => {} });
+    let peekPageNode = null;
+    walk(peekTree, (n) => { if (typeof n.type === 'function' && n.type.name === 'PeekPage') peekPageNode = n; });
+    assert.ok(peekPageNode);
+    const prevHarness = ctx.harness;
+    ctx.harness = makeHarness();
+    ctx.harness.resetRender();
+    const peekPageTree = peekPageNode.type(peekPageNode.props);
+    let peekStars = null;
+    let peekEditBtn = null;
+    walk(peekPageTree, (n) => {
+      if (n.type?.name === 'StarInputStub') peekStars = n;
+      if (n.type === 'button' && textOf(n) === 'Editar') peekEditBtn = n;
+    });
+    assert.ok(peekStars, 'BookPeek exibe StarInput inline para registro existente');
+    assert.equal(peekStars.props.inline, true);
+    await peekStars.props.onChange(9);
+    assert.deepEqual(ctx.rateCalls, [{ bookId: 'ci_572', logId: 77, nextRating: 9 }]);
+    assert.ok(peekEditBtn, 'BookPeek exibe botão Editar na linha do diário');
+
+    // Clicar em Editar no PeekPage abre LogSheet no BookPeek em modo edição.
+    peekEditBtn.props.onClick();
+    ctx.harness = prevHarness;
+    ctx.harness.resetRender();
+    peekTree = BookPeek({ book: readComic.book, origin: null, kind: 'cover', onClosed: () => {} });
+    let peekLogSheet = null;
+    walk(peekTree, (n) => { if (n.type?.name === 'LogSheetStub') peekLogSheet = n; });
+    assert.equal(peekLogSheet?.props.log?.id, 77);
   } finally {
     ctx.harness.unmount();
     delete globalThis.__ORELHA_VIEW_TEST__;

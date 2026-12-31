@@ -17,6 +17,7 @@ import {
   ownedSummary,
   plural,
   progressMetrics,
+  ratingText,
   STATUS,
   toast,
   useFetch,
@@ -138,7 +139,7 @@ export function IssueDetailSheet({ issue, guideId = null, onClose }) {
           guide_item_id: effItemId,
         },
       }),
-      'Edição adicionada à estante de quadrinhos.',
+      'Página da edição criada.',
     );
     setBusyImport(false);
     if (created?.id) setOverrideBookId(created.id);
@@ -199,8 +200,8 @@ export function IssueDetailSheet({ issue, guideId = null, onClose }) {
 
     <div class="btn-row" style="margin-top:14px">
       ${bookId
-        ? html`<a class="btn small primary" href=${`/livro/${encodeURIComponent(bookId)}`} onClick=${onClose}><${Icon.open} /> Abrir na estante</a>`
-        : html`<button type="button" class="btn small" disabled=${offline || busyImport} onClick=${addToShelf}><${Icon.plus} /> ${busyImport ? 'Salvando…' : 'Adicionar à estante de HQs'}</button>`}
+        ? html`<a class="btn small primary" href=${`/livro/${encodeURIComponent(bookId)}`} onClick=${onClose}><${Icon.open} /> Abrir página da edição</a>`
+        : html`<button type="button" class="btn small" disabled=${offline || busyImport} onClick=${addToShelf}><${Icon.plus} /> ${busyImport ? 'Salvando…' : 'Criar página da edição'}</button>`}
       ${effGuideId && !guideId && html`<a class="btn small" href=${`/quadrinhos/guia/${effGuideId}`} onClick=${onClose}><${Icon.guide} /> Abrir guia</a>`}
       <a class="btn small" href=${`/buscar?tipo=quadrinhos&gcd=1&q=${encodeURIComponent(`${issue.series_name}${issue.series_year ? ` ${issue.series_year}` : ''}`)}`} onClick=${onClose}><${Icon.search} /> Ver série</a>
     </div>
@@ -513,7 +514,7 @@ function GuideCard({ guide, onQuickRead, busyId, offline = false }) {
   const read = guide.core_total ? guide.core_read : guide.read;
   const progress = progressMetrics(read, total);
   const next = guide.next_item;
-  const done = guide.total > 0 && !next;
+  const done = guide.completed || (guide.total > 0 && !next);
 
   return html`<article class="guide-card">
     <a class="guide-card-link" href=${`/quadrinhos/guia/${guide.id}`}>
@@ -530,7 +531,9 @@ function GuideCard({ guide, onQuickRead, busyId, offline = false }) {
       <div class="progress collection-bar"><i class=${progress.hasFill ? 'filled' : ''} style=${{ width: progress.width }}></i></div>
       <div class="collection-progress-line">
         <span>${num(read)} de ${plural(total, 'edição', 'edições')}${guide.optional_count > 0 ? ' essenciais' : ''}</span>
-        ${guide.arcs?.length > 1 && html`<span>${plural(guide.arcs.length, 'arco', 'arcos')}</span>`}
+        ${guide.rating
+          ? html`<span class="guide-avg"><${Stars} value=${guide.rating} size=${12} /> ${ratingText(guide.rating)}</span>`
+          : (guide.arcs?.length > 1 && html`<span>${plural(guide.arcs.length, 'arco', 'arcos')}</span>`)}
       </div>
     </a>
 
@@ -544,7 +547,7 @@ function GuideCard({ guide, onQuickRead, busyId, offline = false }) {
             <${Icon.check} /> ${busyId === next.id ? 'Salvando…' : 'Li'}
           </button>
         </div>`
-      : done && html`<div class="guide-card-done"><${Icon.check} /> Guia concluído</div>`}
+      : done && html`<div class="guide-card-done"><${Icon.check} /> Guia concluído${guide.rating ? ` · média ${ratingText(guide.rating)}` : ''}</div>`}
   </article>`;
 }
 
@@ -712,7 +715,8 @@ function ComicShelfTab({ initialCharacter = '' }) {
           </select>`}
           <select class="sort-select" aria-label="Filtrar por formato" value=${format} onChange=${(e) => setFormat(e.target.value)}>
             <option value="all">Formato: todos</option>
-            ${COMIC_FORMATS.map(([id, label]) => html`<option key=${id} value=${id}>${label}</option>`)}
+            <option value="arc">Arco / Fase</option>
+            ${COMIC_FORMATS.filter(([id]) => id !== 'issue').map(([id, label]) => html`<option key=${id} value=${id}>${label}</option>`)}
           </select>
         </div>
       </div>`}
@@ -727,7 +731,7 @@ function ComicShelfTab({ initialCharacter = '' }) {
 
     ${allComics && !allComics.length && html`<div class="empty" style="margin-top:18px">
       <h3>Estante de quadrinhos vazia</h3>
-      <p>Adicione encadernados, graphic novels, edições avulsas ou séries inteiras pela busca de quadrinhos.</p>
+      <p>Encadernados, graphic novels, mangás e arcos concluídos entram aqui. Edições avulsas ficam no Diário e nos Guias.</p>
       <a class="btn primary" href="/buscar?tipo=quadrinhos"><${Icon.search} /> Buscar quadrinhos</a>
     </div>`}
 
@@ -737,20 +741,28 @@ function ComicShelfTab({ initialCharacter = '' }) {
     </div>`}
 
     ${filtered.length > 0 && html`<div class="grid" style="margin-top:18px">
-      ${filtered.map((b) => html`<a key=${b.id} class="cover-link" href=${`/livro/${encodeURIComponent(b.id)}`} onClick=${opener(b)}
-        title=${`${b.title} — ${authorLine(b)}`}>
-        <${Cover} book=${b} />
-        <div class="rail-caption">
-          <div class="t">${b.title}</div>
-          <div class="a">${[b.publisher, b.comic_format ? COMIC_FORMAT_LABEL[b.comic_format] : null].filter(Boolean).join(' · ') || authorLine(b)}</div>
-        </div>
-        ${b.rating && html`<div style="margin-top:4px"><${Stars} value=${b.rating} size=${13} /></div>`}
-        <div class="cover-badges">
-          ${b.status && html`<span class="cover-badge">${STATUS[b.status]}</span>`}
-          ${b.issues_count > 1 && b.current_issue > 0 && b.status === 'reading' && html`<span class="cover-badge alert-badge">Ed. ${b.current_issue}/${b.issues_count}</span>`}
-          ${b.owned_formats?.length > 0 && html`<span class="cover-badge">${ownedSummary(b.owned_formats)}</span>`}
-        </div>
-      </a>`)}
+      ${filtered.map((b) => {
+        const isArc = !!b.guide_id;
+        const href = isArc
+          ? `/quadrinhos/guia/${b.guide_id}${b.arc_name ? `?arco=${encodeURIComponent(b.arc_name)}` : ''}`
+          : `/livro/${encodeURIComponent(b.id)}`;
+        const formatLabel = isArc ? (b.subtitle || 'Arco concluído') : (b.comic_format ? COMIC_FORMAT_LABEL[b.comic_format] : null);
+        return html`<a key=${b.id} class="cover-link" href=${href} onClick=${isArc ? undefined : opener(b)}
+          title=${`${b.title} — ${authorLine(b)}`}>
+          <${Cover} book=${b} />
+          <div class="rail-caption">
+            <div class="t">${b.title}</div>
+            <div class="a">${[b.publisher, formatLabel].filter(Boolean).join(' · ') || authorLine(b)}</div>
+          </div>
+          ${b.rating && html`<div class="comic-shelf-rating"><${Stars} value=${b.rating} size=${13} />${isArc && html`<span>${ratingText(b.rating)}</span>`}</div>`}
+          <div class="cover-badges">
+            ${b.status && html`<span class="cover-badge">${STATUS[b.status]}</span>`}
+            ${isArc && b.issues_count > 0 && html`<span class="cover-badge">${plural(b.issues_count, 'edição', 'edições')}</span>`}
+            ${!isArc && b.issues_count > 1 && b.current_issue > 0 && b.status === 'reading' && html`<span class="cover-badge alert-badge">Ed. ${b.current_issue}/${b.issues_count}</span>`}
+            ${b.owned_formats?.length > 0 && html`<span class="cover-badge">${ownedSummary(b.owned_formats)}</span>`}
+          </div>
+        </a>`;
+      })}
     </div>`}
 
     ${peek && html`<${BookPeek} key=${peek.book.id} ...${peek} onClosed=${() => setPeek(null)} />`}
@@ -901,10 +913,12 @@ export function ComicsView({ search }) {
   </main>`;
 }
 
-export function ComicGuideView({ id }) {
+export function ComicGuideView({ id, search }) {
   const { data: guide, error } = useFetch(`/comics/guides/${id}`);
   usePageTitle(guide?.title);
   const offline = useOfflineState();
+  const targetArc = search?.get?.('arco') || null;
+  const scrolledArcRef = useRef(null);
   const [filter, setFilter] = useState('all'); // all | unread | read
   const [hideOptional, setHideOptional] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -912,6 +926,8 @@ export function ComicGuideView({ id }) {
   const [selectedIssue, setSelectedIssue] = useState(null);
   const [busyIds, setBusyIds] = useState(() => new Set());
   const [busyArc, setBusyArc] = useState(null);
+
+  const arcMetaMap = useMemo(() => new Map((guide?.arcs || []).map((a) => [a.name, a])), [guide?.arcs]);
 
   const groupedArcs = useMemo(() => {
     if (!guide?.items) return [];
@@ -923,7 +939,17 @@ export function ComicGuideView({ id }) {
       const name = item.arc || 'Leitura principal';
       let entry = map.get(name);
       if (!entry) {
-        entry = { name, order: item.arc_order ?? 0, items: [], total: 0, read: 0 };
+        const meta = arcMetaMap.get(name);
+        entry = {
+          name,
+          order: item.arc_order ?? 0,
+          items: [],
+          total: 0,
+          read: 0,
+          rating: meta?.rating ?? null,
+          rated_count: meta?.rated_count ?? 0,
+          completed: !!meta?.completed,
+        };
         map.set(name, entry);
       }
       entry.items.push(item);
@@ -931,7 +957,20 @@ export function ComicGuideView({ id }) {
       if (item.read_at) entry.read++;
     }
     return [...map.values()].sort((a, b) => a.order - b.order);
-  }, [guide?.items, filter, hideOptional]);
+  }, [guide?.items, arcMetaMap, filter, hideOptional]);
+
+  useEffect(() => {
+    if (!targetArc || !groupedArcs.length || scrolledArcRef.current === `${id}:${targetArc}`) return;
+    const idx = groupedArcs.findIndex((a) => a.name === targetArc);
+    if (idx < 0) return;
+    scrolledArcRef.current = `${id}:${targetArc}`;
+    requestAnimationFrame(() => {
+      const el = document.getElementById(`arco-${idx}`);
+      if (!el) return;
+      el.open = true;
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }, [id, targetArc, groupedArcs]);
 
   if (error && !guide) {
     return html`<main class="page">
@@ -1040,6 +1079,10 @@ export function ComicGuideView({ id }) {
         </div>
         <button type="button" class="btn small" onClick=${() => setAppending(true)}><${Icon.plus} /> Adicionar edições</button>
       </div>
+      ${guide.rating && html`<div class="guide-summary-rating">
+        <${Stars} value=${guide.rating} size=${15} />
+        <span>Média <strong>${ratingText(guide.rating)}</strong> · ${plural(guide.rated_count, 'edição avaliada', 'edições avaliadas')}</span>
+      </div>`}
       <div class="progress collection-bar"><i class=${progress.hasFill ? 'filled' : ''} style=${{ width: progress.width }}></i></div>
       <div class="guide-controls">
         <div class="chips" style="margin:0;padding:0" role="group" aria-label="Filtrar edições">
@@ -1067,14 +1110,18 @@ export function ComicGuideView({ id }) {
       ${groupedArcs.map((arc, idx) => {
         const arcProgress = progressMetrics(arc.read, arc.total);
         const arcDone = arc.total > 0 && arc.read >= arc.total;
-        const defaultOpen = groupedArcs.length <= 2 || arc.name === activeArcName || filter !== 'all';
+        const defaultOpen = groupedArcs.length <= 2 || arc.name === targetArc || arc.name === activeArcName || filter !== 'all';
         return html`<details key=${`${arc.name}-${filter}-${hideOptional}`} id=${`arco-${idx}`} class="arc-card" open=${defaultOpen}>
           <summary class="arc-head">
             <div class="arc-head-main">
               <span class="arc-index">${idx + 1}</span>
               <div style="min-width:0">
                 <strong class="arc-title">${arc.name}</strong>
-                <small class="arc-sub">${arc.read} de ${plural(arc.total, 'edição', 'edições')} · ${arcProgress.label || '0%'}</small>
+                <small class="arc-sub">
+                  ${arc.read} de ${plural(arc.total, 'edição', 'edições')} · ${arcProgress.label || '0%'}
+                  ${arc.rating && html` · <span class="guide-avg"><${Stars} value=${arc.rating} size=${11} /> ${ratingText(arc.rating)}</span>`}
+                  ${arc.completed && html` · na estante`}
+                </small>
               </div>
             </div>
             <div class="arc-head-actions">

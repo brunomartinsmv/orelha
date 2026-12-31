@@ -1,7 +1,8 @@
 // O livro sai da estante: sobe da prateleira, gira para mostrar a capa e abre ao lado as suas anotações.
 import { html, useEffect, useLayoutEffect, useRef, useState } from '/vendor/htm-preact.js';
-import { authorLine, coverUrl, formatDate, num, ownedSummary, popOverlay, pushOverlay, ratingText, toneOf, onColor, useFetch } from './lib.js';
-import { Cover, Icon, Stars } from './ui.js';
+import { authorLine, coverUrl, formatDate, num, ownedSummary, popOverlay, pushOverlay, ratingText, toast, toneOf, onColor, useFetch } from './lib.js';
+import { Cover, Icon, StarInput, Stars } from './ui.js';
+import { LogSheet, rateExistingLog } from './sheets.js';
 
 const PERSPECTIVE = 'perspective(1400px)';
 // A página que abre é larga: com perspectiva curta, a ponta dela sairia da tela.
@@ -51,6 +52,7 @@ function focusTargetFor(trigger, origin, opener) {
 
 export function BookPeek({ book, origin, trigger = null, kind, onClosed }) {
   const { data, error } = useFetch(`/books/${encodeURIComponent(book.id)}`);
+  const [editLog, setEditLog] = useState(null);
   const peekRef = useRef(null);
   const bookRef = useRef(null);
   const pageRef = useRef(null);
@@ -164,10 +166,11 @@ export function BookPeek({ book, origin, trigger = null, kind, onClosed }) {
         </div>
       </div>
       <article class="peek-page" ref=${pageRef}>
-        <${PeekPage} book=${book} data=${data} error=${error} />
+        <${PeekPage} book=${book} data=${data} error=${error} onEditLog=${setEditLog} />
       </article>
     </div>
-  </div>`;
+  </div>
+  ${editLog && html`<${LogSheet} book=${data?.book || book} log=${editLog} logs=${data?.logs || []} onClose=${() => setEditLog(null)} />`}`;
 }
 
 // A capa média costuma já estar no cache; a grande entra por cima quando chegar.
@@ -191,15 +194,36 @@ function statusLine(book) {
   return 'Ainda sem registro no diário.';
 }
 
-function PeekPage({ book, data, error }) {
+function PeekPage({ book, data, error, onEditLog }) {
   const b = data?.book || book;
   const logs = data?.logs || [];
   const quotes = data?.quotes || [];
+  const [savingRating, setSavingRating] = useState(false);
+  const latestLog = logs[0] || null;
+  const canQuickRate = !!(latestLog && !latestLog.pending);
+  const isComic = b.media_type === 'comic';
   const meta = [
     b.year,
     b.pages ? `${num(b.pages)} páginas` : (b.status === 'want' ? 'sem páginas' : null),
     b.owned_formats?.length ? ownedSummary(b.owned_formats) : (b.status === 'want' ? 'ainda não tenho' : null),
   ].filter(Boolean).join(' · ');
+
+  const quickRate = async (nextRating) => {
+    if (!canQuickRate || savingRating || nextRating === (latestLog.rating ?? null)) return;
+    setSavingRating(true);
+    const res = await rateExistingLog(b, latestLog, logs, nextRating);
+    setSavingRating(false);
+    if (res.status === 'synced') {
+      toast(nextRating ? `Nota ${ratingText(nextRating)} salva.` : 'Nota removida.');
+    } else if (res.status === 'queued') {
+      toast('Nota salva na fila de sincronização.');
+    } else {
+      toast(res.error?.code === 'log_deleted'
+        ? 'Este registro foi apagado em outro aparelho. Abra a fila para descartar a edição.'
+        : (res.error?.message || 'Não foi possível salvar a nota.'), 'err');
+    }
+  };
+
   return html`
     <h2 class="peek-title" id="peek-title">${b.title}</h2>
     <p class="peek-author">${authorLine(b)}</p>
@@ -208,10 +232,19 @@ function PeekPage({ book, data, error }) {
       <${Icon.loan} />
       <span>Emprestado para <strong>${b.active_loan.borrower}</strong> desde ${formatDate(b.active_loan.lent_on)}${b.active_loan.notes ? ` · ${b.active_loan.notes}` : ''}</span>
     </p>`}
-    ${b.rating && html`<div class="peek-rating">
-      <${Stars} value=${b.rating} size=${18} />
-      <span>${ratingText(b.rating)}, sua nota</span>
-    </div>`}
+    ${canQuickRate
+      ? html`<div class="peek-rating">
+          <${StarInput}
+            inline=${true}
+            value=${latestLog.rating ?? null}
+            disabled=${savingRating}
+            emptyHint=${b.rating ? `Nota anterior: ${ratingText(b.rating)} · dar nota` : 'Toque para dar nota'}
+            onChange=${quickRate} />
+        </div>`
+      : b.rating && html`<div class="peek-rating">
+          <${Stars} value=${b.rating} size=${18} />
+          <span>${ratingText(b.rating)}, sua nota</span>
+        </div>`}
 
     ${!data && !error && html`<div aria-hidden="true" style="margin-top:18px;display:grid;gap:8px">
       <div class="skel" style="height:14px"></div><div class="skel" style="height:14px"></div><div class="skel" style="height:14px;width:62%"></div>
@@ -225,8 +258,11 @@ function PeekPage({ book, data, error }) {
       ${logs.length === 0 && html`<p class="muted peek-empty">${statusLine(b)}</p>`}
       ${logs.map((log) => html`<div key=${log.id} class="peek-log">
         <div class="peek-log-top">
-          <span>${log.reread ? 'Releu' : 'Leu'} em ${formatDate(log.finished_on)}${log.format ? ` · ${LOG_FORMAT[log.format]}` : ''}</span>
-          <${Stars} value=${log.rating} size=${13} />
+          <span>${log.reread ? 'Releu' : 'Leu'} em ${formatDate(log.finished_on)}${log.format ? ` · ${LOG_FORMAT[log.format]}` : ''}${log.pending ? ' · aguardando sincronização' : ''}</span>
+          <span class="peek-log-right">
+            <${Stars} value=${log.rating} size=${13} />
+            ${!log.pending && html`<button type="button" class="link-btn" onClick=${() => onEditLog(log)}>Editar</button>`}
+          </span>
         </div>
         ${log.review && (log.spoilers
           ? html`<p class="muted peek-empty">Resenha com spoiler: está na página do livro.</p>`
@@ -240,6 +276,6 @@ function PeekPage({ book, data, error }) {
       `}
     `}
 
-    <a class="btn primary block peek-go" href=${`/livro/${encodeURIComponent(book.id)}`}>Ir para a página do livro <${Icon.chevron} /></a>
+    <a class="btn primary block peek-go" href=${`/livro/${encodeURIComponent(book.id)}`}>${isComic ? 'Ir para a página da HQ' : 'Ir para a página do livro'} <${Icon.chevron} /></a>
   `;
 }

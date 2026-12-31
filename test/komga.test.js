@@ -118,17 +118,16 @@ test('marca nos guias a edição do nome do arquivo, não a posição que o Komg
     ['Avengers 2012 #34.1', day],
   ]));
   const shelf = (await call('GET', '/comics/shelf?status=read')).json;
-  assert.equal(shelf.length, 7, 'edições de guia vão para a estante de HQs com capa, páginas e posse');
-  for (const comic of shelf) {
-    assert.equal(comic.pages, 24);
-    assert.deepEqual(comic.owned_formats, ['pdf']);
-    assert.match(comic.cover, /^\/covers\/file\/ci-[0-9a-f]{16}\.jpg$/);
-  }
+  assert.equal(shelf.length, 0, 'edições avulsas de guia não entram na estante de HQs');
+  assert.equal((await call('GET', '/shelf?status=all')).json.length, 0, 'edições avulsas não entram na estante de livros');
   const diary = (await call('GET', '/diary')).json;
   assert.equal(diary.entries.length, 7, 'cada edição aparece uma vez no Diário');
   for (const entry of diary.entries) {
     assert.equal(entry.guide_id, undefined);
     assert.deepEqual(entry.guides.map((g) => g.title), ['Saga Guerras Secretas (Jonathan Hickman)']);
+    assert.equal(entry.book.pages, 24);
+    assert.deepEqual(entry.book.owned_formats, ['pdf']);
+    assert.match(entry.book.cover, /^\/covers\/file\/ci-[0-9a-f]{16}\.jpg$/);
   }
   assert.equal((await call('GET', '/profile')).json.counts.pages, 7 * 24);
   assert.equal((await call('GET', '/profile')).json.counts.books, 0);
@@ -159,16 +158,7 @@ test('edição fora dos guias vira HQ avulsa com capa e não mexe em livros nem 
   })];
   assert.equal((await sync()).added, 1);
 
-  const shelf = (await call('GET', '/comics/shelf?status=read')).json;
-  assert.equal(shelf.length, 1);
-  assert.equal(shelf[0].title, 'Saga (2012) #5: Capítulo Cinco');
-  assert.equal(shelf[0].comic_format, 'issue');
-  assert.deepEqual(shelf[0].authors, ['Brian K. Vaughan', 'Fiona Staples']);
-  assert.equal(shelf[0].pages, 30);
-  assert.deepEqual(shelf[0].owned_formats, ['cbz']);
-  assert.match(shelf[0].cover, /^\/covers\/file\/ci-[0-9a-f]{16}\.jpg$/);
-  assert.ok(existsSync(join(dir, 'covers', shelf[0].cover.split('/').at(-1))));
-
+  assert.equal((await call('GET', '/comics/shelf?status=all')).json.length, 0, 'edição avulsa não entra na estante de HQs');
   assert.equal((await call('GET', '/shelf')).json.length, 0);
   const profile = (await call('GET', '/profile')).json;
   assert.equal(profile.counts.books, 0);
@@ -176,6 +166,14 @@ test('edição fora dos guias vira HQ avulsa com capa e não mexe em livros nem 
   assert.equal(profile.goal.done, 0);
   const { entries } = (await call('GET', '/diary')).json;
   assert.deepEqual(entries.map((e) => [e.finished_on, e.format]), [[`${YEAR}-02-10`, 'ebook']]);
+  const issueBook = entries[0].book;
+  assert.equal(issueBook.title, 'Saga (2012) #5: Capítulo Cinco');
+  assert.equal(issueBook.comic_format, 'issue');
+  assert.deepEqual(issueBook.authors, ['Brian K. Vaughan', 'Fiona Staples']);
+  assert.equal(issueBook.pages, 30);
+  assert.deepEqual(issueBook.owned_formats, ['cbz']);
+  assert.match(issueBook.cover, /^\/covers\/file\/ci-[0-9a-f]{16}\.jpg$/);
+  assert.ok(existsSync(join(dir, 'covers', issueBook.cover.split('/').at(-1))));
 });
 
 test('edição que já estava em Quero ler é concluída e conta uma vez no Diário e nos Números', async () => {
@@ -254,10 +252,14 @@ test('sincronização completa edições de guia já marcadas antes e preenche p
   ];
 
   assert.equal((await sync()).added, 2);
-  const shelf = (await call('GET', '/comics/shelf?status=read')).json;
-  assert.equal(shelf.length, 2);
+  assert.equal((await call('GET', '/comics/shelf?status=all')).json.length, 0, 'edições avulsas não entram na estante de HQs');
 
-  const book0 = shelf.find((b) => b.issue_number === '0');
+  const diary = (await call('GET', '/diary')).json;
+  assert.equal(diary.entries.length, 2);
+  assert.ok(diary.entries.every((e) => e.finished_on === `${YEAR}-12-26`));
+  assert.ok(diary.entries.every((e) => e.guides?.[0]?.title === guide.title));
+
+  const book0 = diary.entries.map((e) => e.book).find((b) => b.issue_number === '0');
   assert.equal(book0.pages, 16);
   assert.deepEqual(book0.owned_formats, ['pdf']);
   assert.match(book0.cover, /^\/covers\/file\/ci-[0-9a-f]{16}\.jpg$/);
@@ -267,10 +269,6 @@ test('sincronização completa edições de guia já marcadas antes e preenche p
   assert.deepEqual(book2.owned_formats, ['cbz']);
   assert.equal(book2.cover, '/covers/file/capa-existente.jpg', 'capa já salva não é trocada');
 
-  const diary = (await call('GET', '/diary')).json;
-  assert.equal(diary.entries.length, 2);
-  assert.ok(diary.entries.every((e) => e.finished_on === `${YEAR}-12-26`));
-  assert.ok(diary.entries.every((e) => e.guides?.[0]?.title === guide.title));
   assert.equal((await call('GET', '/profile')).json.counts.pages, 54);
 
   // Desmarcar PDF ou alterar páginas depois não é desfeito na próxima rodada.

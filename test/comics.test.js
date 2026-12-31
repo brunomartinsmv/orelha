@@ -721,11 +721,16 @@ test('projeção offline soma encadernados em livros lidos/meta e mantém ediç�
   const homeLoggedIssue = sync.applyPendingToPath('/home', home0, [issueLogOp]);
   assert.equal(homeLoggedIssue.goal.done, 2);
 
-  // Estante de livros ignora HQ; estante de HQs projeta HQ.
+  // Estante de livros ignora HQ; estante de HQs projeta encadernado mas mantém edição avulsa fora.
   assert.equal(sync.applyPendingToPath('/shelf?status=all', [], [shelfOp]).length, 0);
   const comicShelf = sync.applyPendingToPath('/comics/shelf?status=all', [], [shelfOp]);
   assert.equal(comicShelf.length, 1);
   assert.equal(comicShelf[0].status, 'reading');
+  assert.equal(sync.applyPendingToPath('/comics/shelf?status=all', [], [issueLogOp]).length, 0);
+  assert.equal(
+    sync.patchDataWithConfirmed('/comics/shelf?status=all', [], issueLogOp, { id: 10, finished_on: '2026-06-16', book: { ...issue, status: 'read' } }).length,
+    0,
+  );
 
   // Diário e calendário projetam quadrinhos lidos no histórico.
   const diary0 = { years: [2026], entries: [] };
@@ -797,6 +802,8 @@ test('projeção offline soma encadernados em livros lidos/meta e mantém ediç�
   assert.ok(sync.affectedPathsForOp(logOp).includes('/stats?year=2026'));
   assert.ok(sync.affectedPathsForOp(issueLogOp).includes('/stats'));
   assert.ok(sync.affectedPathsForOp(issueLogOp).includes('/stats?year=2026'));
+  assert.ok(sync.affectedPathsForOp(issueLogOp).includes('/shelf?status=all'));
+  assert.ok(sync.affectedPathsForOp(issueLogOp).includes('/comics/guides'));
 });
 
 test('restauração JSON não mescla HQ em livro homônimo e preserva colunas de HQ sobre cache (#4)', async () => {
@@ -1588,4 +1595,156 @@ test('progresso anotado em quadrinhos aparece no Diário e Calendário quando o 
   assert.equal(diaryOff.entries.some((e) => e.book.id === comic.id), false);
   const calOff = (await call('GET', '/diary/calendar?month=2025-04')).json;
   assert.equal(calOff.progress.some((p) => p.book.id === comic.id), false);
+});
+
+test('edições avulsas ficam fora das estantes, sincronizam nota com o guia e cada arco concluído entra nas duas estantes com sua média (sem o guia inteiro)', async () => {
+  await call('PUT', '/settings', { comic_mode: true });
+  const year = new Date().getFullYear();
+
+  const guide = (await call('POST', '/comics/guides', {
+    title: 'Saga Guerras Secretas',
+    publisher: 'Marvel',
+    creator: 'Jonathan Hickman',
+    characters: ['Doutor Destino', 'Quarteto Fantástico'],
+    items: [
+      { arc: 'Fantastic Four & FF', arc_order: 0, series_name: 'Fantastic Four', series_year: 1998, issue_number: '570', optional: false },
+      { arc: 'Fantastic Four & FF', arc_order: 0, series_name: 'Fantastic Four', series_year: 1998, issue_number: '571', optional: false },
+      { arc: 'Fantastic Four & FF', arc_order: 0, series_name: 'FF', series_year: 2011, issue_number: '1', optional: true },
+      { arc: 'Secret Wars', arc_order: 1, series_name: 'Secret Wars', series_year: 2015, issue_number: '1', optional: false },
+      { arc: 'Secret Wars', arc_order: 1, series_name: 'Secret Wars', series_year: 2015, issue_number: '2', optional: false },
+    ],
+  })).json;
+
+  const mkIssue = async (series, seriesYear, num, pages, coverFile) => {
+    const created = (await call('POST', '/books', {
+      title: `${series} (${seriesYear}) #${num}`,
+      media_type: 'comic',
+      comic_format: 'issue',
+      publisher: 'Marvel',
+      series_name: series,
+      series_year: seriesYear,
+      issue_number: num,
+      pages,
+      owned_formats: ['pdf'],
+    })).json;
+    if (coverFile) db.prepare('UPDATE books SET cover_file = ? WHERE id = ?').run(coverFile, created.id);
+    return created;
+  };
+
+  const ff570 = await mkIssue('Fantastic Four', 1998, '570', 24, 'ci-0000000000000001.jpg');
+  const ff571 = await mkIssue('Fantastic Four', 1998, '571', 26, 'ci-0000000000000002.jpg');
+  const ffOpt = await mkIssue('FF', 2011, '1', 20, null);
+  const sw1 = await mkIssue('Secret Wars', 2015, '1', 42, 'ci-0000000000000003.jpg');
+  const sw2 = await mkIssue('Secret Wars', 2015, '2', 32, 'ci-0000000000000004.jpg');
+
+  // Marca apenas 1 de 2 essenciais de Fantastic Four & FF e dá nota 5 estrelas pelo log (sem releitura).
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[0].id}`, { book_id: ff570.id, read_at: `${year}-05-01` });
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[1].id}`, { book_id: ff571.id });
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[2].id}`, { book_id: ffOpt.id, read_at: `${year}-05-02` });
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[3].id}`, { book_id: sw1.id });
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[4].id}`, { book_id: sw2.id });
+
+  const ff570Log = (await call('GET', `/books/${ff570.id}`)).json.logs[0];
+  const patchRes = await call('PATCH', `/logs/${ff570Log.id}`, { rating: 10 });
+  assert.equal(patchRes.status, 200);
+  assert.equal(patchRes.json.reread, false);
+  assert.equal((await call('GET', `/books/${ff570.id}`)).json.logs.length, 1);
+
+  const ffOptLog = (await call('GET', `/books/${ffOpt.id}`)).json.logs[0];
+  await call('PATCH', `/logs/${ffOptLog.id}`, { rating: 10 });
+
+  // Enquanto nenhum arco foi finalizado, nem as issues nota 5 nem o guia entram em nenhuma estante.
+  assert.equal((await call('GET', '/shelf?status=all')).json.length, 0);
+  assert.equal((await call('GET', '/comics/shelf?status=all')).json.length, 0);
+  assert.equal((await call('GET', '/comics/shelf?format=issue')).json.length, 0);
+
+  // Finaliza o arco 1 (Fantastic Four & FF) e dá nota 4 estrelas em ff571 pelo guia -> sincroniza no log/Diário.
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[1].id}`, { read_at: `${year}-05-05`, rating: 8 });
+  assert.equal((await call('GET', `/books/${ff571.id}`)).json.book.rating, 8);
+  assert.equal((await call('GET', `/books/${ff571.id}`)).json.logs[0].rating, 8);
+
+  // Arco 1 entra nas DUAS estantes imediatamente com média (10 + 8 + 10) / 3 = 9,4 (4,7★), mesmo com o guia incompleto!
+  // O guia inteiro ("Saga Guerras Secretas") NÃO entra na estante.
+  let mainShelf = (await call('GET', '/shelf?status=all')).json;
+  assert.equal(mainShelf.length, 1);
+  assert.equal(mainShelf[0].guide_id, guide.id);
+  assert.equal(mainShelf[0].arc_name, 'Fantastic Four & FF');
+  assert.equal(mainShelf[0].title, 'Fantastic Four & FF');
+  assert.equal(mainShelf[0].subtitle, 'Saga Guerras Secretas');
+  assert.equal(mainShelf[0].comic_format, 'arc');
+  assert.equal(mainShelf[0].rating, 9.4);
+  assert.equal(mainShelf[0].rated_count, 3);
+  assert.equal(mainShelf[0].pages, 24 + 26 + 20);
+  assert.equal(mainShelf[0].cover, '/covers/file/ci-0000000000000001.jpg');
+  assert.deepEqual(mainShelf[0].owned_formats, ['pdf']);
+  assert.deepEqual(mainShelf[0].genres, ['graphic']);
+
+  let comicShelf = (await call('GET', '/comics/shelf?status=all&format=arc')).json;
+  assert.equal(comicShelf.length, 1);
+  assert.equal(comicShelf[0].title, 'Fantastic Four & FF');
+  assert.equal(comicShelf[0].rating, 9.4);
+
+  // Guia retorna média e conclusão por arco.
+  let guideState = (await call('GET', `/comics/guides/${guide.id}`)).json;
+  assert.equal(guideState.completed, false);
+  assert.equal(guideState.arcs[0].name, 'Fantastic Four & FF');
+  assert.equal(guideState.arcs[0].completed, true);
+  assert.equal(guideState.arcs[0].rating, 9.4);
+  assert.equal(guideState.arcs[1].name, 'Secret Wars');
+  assert.equal(guideState.arcs[1].completed, false);
+
+  // Finaliza o arco 2 (Secret Wars): sw1 com nota 9 (4,5★) e sw2 sem nota (não derruba a média).
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[3].id}`, { read_at: `${year}-05-10`, rating: 9 });
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[4].id}`, { read_at: `${year}-05-12` });
+
+  // Agora os DOIS arcos aparecem nas duas estantes, cada um com sua própria média; o guia inteiro NÃO entra.
+  mainShelf = (await call('GET', '/shelf?status=all')).json;
+  assert.deepEqual(mainShelf.map((b) => [b.title, b.rating]), [
+    ['Secret Wars', 9],
+    ['Fantastic Four & FF', 9.4],
+  ]);
+  assert.equal(mainShelf.some((b) => b.title === 'Saga Guerras Secretas'), false, 'o guia inteiro não entra na estante');
+  assert.equal(mainShelf[0].cover, '/covers/file/ci-0000000000000003.jpg');
+  assert.equal(mainShelf[0].pages, 42 + 32);
+
+  comicShelf = (await call('GET', '/comics/shelf?status=read')).json;
+  assert.deepEqual(comicShelf.map((b) => [b.title, b.rating]), [
+    ['Secret Wars', 9],
+    ['Fantastic Four & FF', 9.4],
+  ]);
+
+  // Alterar nota de ff571 para 5 estrelas (10) atualiza a média de Fantastic Four & FF nas duas estantes para 10 (5★).
+  await call('PATCH', `/logs/${(await call('GET', `/books/${ff571.id}`)).json.logs[0].id}`, { rating: 10 });
+  assert.equal((await call('GET', '/shelf?status=read')).json.find((b) => b.title === 'Fantastic Four & FF').rating, 10);
+  assert.equal((await call('GET', '/comics/shelf?status=read')).json.find((b) => b.title === 'Fantastic Four & FF').rating, 10);
+
+  // Limpar a nota de ff571 sincroniza null nos dois lados.
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[1].id}`, { rating: null });
+  assert.equal((await call('GET', `/books/${ff571.id}`)).json.book.rating, null);
+  assert.equal((await call('GET', `/comics/guides/${guide.id}`)).json.arcs[0].rated_count, 2);
+
+  // Desmarcar uma edição essencial de Secret Wars remove só Secret Wars das estantes, mantendo Fantastic Four & FF.
+  await call('PATCH', `/comics/guides/${guide.id}/items/${guide.items[4].id}`, { read: false });
+  assert.deepEqual((await call('GET', '/shelf?status=all')).json.map((b) => b.title), ['Fantastic Four & FF']);
+  assert.deepEqual((await call('GET', '/comics/shelf?status=all')).json.map((b) => b.title), ['Fantastic Four & FF']);
+
+  // Desligar modo quadrinhos tira o arco concluído da estante de livros.
+  await call('PUT', '/settings', { comic_mode: false });
+  assert.equal((await call('GET', '/shelf?status=all')).json.length, 0);
+
+  // Encadernado (TPB) ligado a um item de guia não tem a própria nota sobrescrita pela nota da edição.
+  await call('PUT', '/settings', { comic_mode: true });
+  const tpb = (await call('POST', '/books', {
+    title: 'Secret Wars TPB',
+    media_type: 'comic',
+    comic_format: 'tpb',
+    publisher: 'Marvel',
+  })).json;
+  await call('POST', `/books/${tpb.id}/logs`, { finished_on: `${year}-06-01`, rating: 9 });
+  const tpbGuide = (await call('POST', '/comics/guides', {
+    title: 'Guia TPB',
+    items: [{ series_name: 'Secret Wars', issue_number: '1', book_id: tpb.id }],
+  })).json;
+  await call('PATCH', `/comics/guides/${tpbGuide.id}/items/${tpbGuide.items[0].id}`, { rating: 4 });
+  assert.equal((await call('GET', `/books/${tpb.id}`)).json.book.rating, 9);
 });

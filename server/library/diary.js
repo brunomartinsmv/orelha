@@ -46,6 +46,15 @@ function logFields(body, existing = null) {
   return { finished_on, started_on, rating, format, review, spoilers, reread };
 }
 
+function syncSingleIssueGuideRatings(bookId) {
+  const book = getBookRow(bookId);
+  if (!book || book.media_type !== 'comic' || book.comic_format !== 'issue') return;
+  const latest = db.prepare(`SELECT rating FROM logs WHERE book_id = ? AND rating IS NOT NULL
+    ORDER BY COALESCE(finished_on, created_at) DESC, id DESC LIMIT 1`).get(bookId);
+  db.prepare('UPDATE reading_guide_items SET rating = ? WHERE book_id = ?')
+    .run(latest?.rating ?? null, bookId);
+}
+
 export function createLog(bookId, body) {
   const opId = parseOpId(body.op_id);
   const f = logFields(body);
@@ -67,6 +76,7 @@ export function createLog(bookId, body) {
     db.prepare(`UPDATE shelf SET status = 'read', current_page = NULL, started_on = NULL, liked = COALESCE(?, liked), demo = 0, updated_at = datetime('now') WHERE book_id = ?`)
       .run(body.liked === undefined ? null : (body.liked ? 1 : 0), bookId);
     db.prepare('UPDATE books SET current_issue = NULL WHERE id = ? AND current_issue IS NOT NULL').run(bookId);
+    if (f.rating !== null) syncSingleIssueGuideRatings(bookId);
     const result = presentLog(db.prepare('SELECT * FROM logs WHERE id = ?').get(lastInsertRowid));
     saveSyncOp(opId, 'log', bookId, result);
     return result;
@@ -88,6 +98,9 @@ export function updateLog(id, body) {
     if (body.liked !== undefined) {
       ensureShelf(existing.book_id);
       db.prepare('UPDATE shelf SET liked = ?, demo = 0 WHERE book_id = ?').run(body.liked ? 1 : 0, existing.book_id);
+    }
+    if (f.rating !== existing.rating || f.finished_on !== existing.finished_on) {
+      syncSingleIssueGuideRatings(existing.book_id);
     }
     const result = presentLog(db.prepare('SELECT * FROM logs WHERE id = ?').get(id));
     saveSyncOp(opId, 'update_log', scope, result);
@@ -117,6 +130,7 @@ export function deleteLog(id, rawOpId = null) {
           .run(existing.book_id, existing.finished_on);
       }
     }
+    if (existing.rating != null) syncSingleIssueGuideRatings(existing.book_id);
     const left = db.prepare('SELECT COUNT(*) AS n FROM logs WHERE book_id = ?').get(existing.book_id).n;
     if (!left) db.prepare(`UPDATE shelf SET status = NULL WHERE book_id = ? AND status = 'read'`).run(existing.book_id);
     const result = { ok: true, id, book_id: existing.book_id, has_log: left > 0, book: presentBook(getBookRow(existing.book_id)) };

@@ -47,6 +47,7 @@ const noopStub = stubModule(`
   export const Rail = () => null;
   export const ReadingEstimate = () => null;
   export const Sheet = () => null;
+  export const StarInput = () => null;
   export const Stars = () => null;
   export const AddBookSheet = () => null;
   export const ListPickerSheet = () => null;
@@ -58,6 +59,7 @@ const noopStub = stubModule(`
   export const GenrePicker = () => null;
   export const ReadingTime = () => null;
   export const TimerControl = () => null;
+  export const rateExistingLog = async () => ({ status: 'synced' });
   export const useReadingSession = () => null;
 `);
 

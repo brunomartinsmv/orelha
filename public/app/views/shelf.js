@@ -1,5 +1,5 @@
 import { html, useEffect, useMemo, useRef, useState } from '/vendor/htm-preact.js';
-import { authorLine, fold, formatDate, hash, hexToHsl, invalidate, num, onColor, OWNED_FORMATS, ownedSummary, plural, prefetchCover, prefetchCovers, toneOf, useBookTone, useFetch } from '../lib.js';
+import { authorLine, fold, formatDate, hash, hexToHsl, invalidate, num, onColor, OWNED_FORMATS, ownedSummary, plural, prefetchCover, prefetchCovers, ratingText, toneOf, useBookTone, useFetch } from '../lib.js';
 import { computeForecast, formatCalendarSpan, formatDailyPace, formatFinishDate, formatMinutesPerPage, formatReadingTime } from '../forecast.js';
 import { spineLayout, surname, useSpineFonts } from '../spine.js';
 import { Cover, ErrorBox, Icon, PageHeader, Stars } from '../ui.js';
@@ -78,19 +78,25 @@ const opener = (book, onOpen, kind) => (e) => {
   onOpen(book, el, kind, trigger);
 };
 
+function guideHref(book) {
+  return `/quadrinhos/guia/${book.guide_id}${book.arc_name ? `?arco=${encodeURIComponent(book.arc_name)}` : ''}`;
+}
+
 function Spine({ book, layout, lean, onOpen }) {
   const tone = useBookTone(book);
   const deco = hash(book.id) % 5;
   const loan = book.active_loan;
+  const isGuide = !!book.guide_id;
+  const href = isGuide ? guideHref(book) : `/livro/${encodeURIComponent(book.id)}`;
   const label = [
     book.title,
     book.authors?.[0],
-    book.rating ? `${book.rating / 2} estrelas` : null,
+    book.rating ? `${ratingText(book.rating)} estrelas` : null,
     loan ? `Emprestado para ${loan.borrower} desde ${formatDate(loan.lent_on)}` : null,
   ].filter(Boolean).join(', ');
   const { style, width, height, size, lines, author } = layout;
-  return html`<a class=${`spine ${lean ? 'lean' : ''} ${loan ? 'lent' : ''}`} href=${`/livro/${encodeURIComponent(book.id)}`} aria-label=${label} title=${label}
-    onClick=${opener(book, onOpen, 'spine')} onPointerEnter=${() => prefetchCover(book)}
+  return html`<a class=${`spine ${lean ? 'lean' : ''} ${loan ? 'lent' : ''}`} href=${href} aria-label=${label} title=${label}
+    onClick=${isGuide ? undefined : opener(book, onOpen, 'spine')} onPointerEnter=${() => prefetchCover(book)}
     style=${{
       '--tone': tone, '--on': onColor(tone), '--w': `${width}px`, '--h': `${height}px`, '--fs': `${size.toFixed(2)}px`,
       '--ff': `"${style.ff}"`, '--fw': style.fw, '--fst': style.fst, '--ls': `${style.ls}em`,
@@ -148,17 +154,20 @@ function Bookcase({ books, onOpen }) {
 function CoverGrid({ books, onOpen, isQueue = false, isLent = false }) {
   return html`<div class="grid" style="margin-top:20px">
     ${books.map((b) => {
+      const isGuide = !!b.guide_id;
+      const href = isGuide ? guideHref(b) : `/livro/${encodeURIComponent(b.id)}`;
       const hasOwned = b.owned_formats?.length > 0;
       const loan = b.active_loan;
       const missingPages = isQueue && (!b.pages || b.pages <= 0);
       const loanTitle = loan ? `Emprestado para ${loan.borrower} desde ${formatDate(loan.lent_on)}` : '';
-      return html`<a key=${b.id} class="cover-link" href=${`/livro/${encodeURIComponent(b.id)}`}
+      return html`<a key=${b.id} class="cover-link" href=${href}
         title=${`${b.title} — ${authorLine(b)}${loanTitle ? ` · ${loanTitle}` : ''}`}
         aria-label=${`${b.title}, ${authorLine(b)}${loanTitle ? `, ${loanTitle}` : ''}`}
-        onClick=${opener(b, onOpen, 'cover')}>
+        onClick=${isGuide ? undefined : opener(b, onOpen, 'cover')}>
         <${Cover} book=${b} />
-        ${b.rating && html`<div style="margin-top:6px"><${Stars} value=${b.rating} size=${13} /></div>`}
-        ${(isQueue || hasOwned || !!loan) && html`<div class="cover-badges">
+        ${b.rating && html`<div class="comic-shelf-rating"><${Stars} value=${b.rating} size=${13} />${isGuide && html`<span>${ratingText(b.rating)}</span>`}</div>`}
+        ${(isGuide || isQueue || hasOwned || !!loan) && html`<div class="cover-badges">
+          ${isGuide && html`<span class="cover-badge">HQ · ${plural(b.issues_count, 'edição', 'edições')}</span>`}
           ${loan && html`<span class="cover-badge loan-badge" title=${loanTitle}><${Icon.loan} /><span>${isLent ? loan.borrower : 'Emprestado'}</span></span>`}
           ${isLent && loan && html`<span class="cover-badge muted-badge">${formatDate(loan.lent_on)}</span>`}
           ${!isLent && (hasOwned

@@ -112,6 +112,12 @@ function isVolumeComicOp(op, serverResult = null) {
   return VOLUME_COMIC_FORMATS.has(fmt);
 }
 
+function isIssueComicOp(op, serverResult = null) {
+  if (!isComicOp(op, serverResult)) return false;
+  const fmt = serverResult?.comic_format ?? serverResult?.book?.comic_format ?? op?.book_snapshot?.comic_format;
+  return fmt === 'issue';
+}
+
 export function bookSnapshot(book) {
   if (!book) return null;
   return {
@@ -1168,7 +1174,7 @@ export function applyPendingToPath(path, data, items) {
         });
       }
     } else if (parsed.route === 'comic_shelf') {
-      if (!comic) continue;
+      if (!comic || isIssueComicOp(op)) continue;
       if (op.kind === 'progress' || op.kind === 'shelf' || op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {
         next = applyBookToShelf(next, op.book_id, parsed.status, parsed.q, (cur) => {
           const base = cur || op.book_snapshot;
@@ -1296,7 +1302,7 @@ export function patchDataWithConfirmed(path, data, op, serverResult) {
   }
   if (parsed.route === 'shelf' || parsed.route === 'comic_shelf') {
     if (parsed.route === 'shelf' && comic) return data;
-    if (parsed.route === 'comic_shelf' && !comic) return data;
+    if (parsed.route === 'comic_shelf' && (!comic || isIssueComicOp(op, serverResult))) return data;
     if (op.kind === 'progress' || op.kind === 'shelf') {
       return applyBookToShelf(data, op.book_id, parsed.status, parsed.q, (cur) => mergeConfirmedBook(cur || op.book_snapshot, result));
     }
@@ -1360,7 +1366,7 @@ export function affectedPathsForOp(op) {
       }
     }
     if (op.kind === 'log' || op.kind === 'update_log' || op.kind === 'delete_log') {
-      paths.push('/diary', '/stats');
+      paths.push('/diary', '/stats', '/shelf?status=all', '/comics/guides');
       const dates = [op.payload?.finished_on, op.meta?.prev_finished_on, op.meta?.finished_on].filter(Boolean);
       for (const day of new Set(dates)) {
         paths.push(`/diary?year=${day.slice(0, 4)}`, `/diary/calendar?month=${day.slice(0, 7)}`, `/comics/stats?year=${day.slice(0, 4)}`, `/stats?year=${day.slice(0, 4)}`);

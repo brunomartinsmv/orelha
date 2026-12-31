@@ -243,7 +243,7 @@ function applyReadings(books) {
   const markItem = db.prepare('UPDATE reading_guide_items SET read_at = ? WHERE id = ? AND read_at IS NULL');
   const linkItem = db.prepare('UPDATE reading_guide_items SET book_id = ? WHERE id = ? AND book_id IS NULL');
   const guideItems = db.prepare(`SELECT i.id, i.series_name, i.series_year, i.issue_number, i.title, i.collected_in,
-      i.book_id, i.read_at, g.publisher AS guide_publisher
+      i.book_id, i.read_at, i.rating, g.publisher AS guide_publisher
     FROM reading_guide_items i JOIN reading_guides g ON g.id = i.guide_id`).all()
     .map((i) => ({ ...i, key: seriesKey(i.series_name), number: cleanNumber(i.issue_number) }));
 
@@ -301,7 +301,8 @@ function applyReadings(books) {
       const hasLog = !!db.prepare('SELECT 1 FROM logs WHERE book_id = ? LIMIT 1').get(issue.id);
       const restarted = issue.started_on && issue.started_on > readOn;
       if (!done.has(target) && !hasLog && !restarted && issue.status !== 'dropped') {
-        createLog(issue.id, { finished_on: readOn, format: 'ebook' });
+        const itemRating = items.find((i) => i.rating != null)?.rating ?? null;
+        createLog(issue.id, { finished_on: readOn, format: 'ebook', ...(itemRating != null ? { rating: itemRating } : {}) });
         changed = true;
       }
       remember.run(book.id, target);
