@@ -1,8 +1,8 @@
 import { html, useEffect, useRef, useState } from '/vendor/htm-preact.js';
 import { act, api, authorLine, COMIC_FORMAT_LABEL, COMIC_FORMATS, COMIC_OWNED_FORMATS, formatDate, goBack, invalidate, localDate, navigate, num, OWNED_FORMATS, plural, progressMetrics, queueShelfUpdate, ratingText, refreshLoanCaches, toast, useBookTone, useFetch, usePageTitle } from '../lib.js';
 import { durationText } from '../timer.js';
-import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, Stars } from '../ui.js';
-import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteActions, QuoteSheet, GenrePicker, ReadingTime, TimerControl, useReadingSession } from '../sheets.js';
+import { Cover, ErrorBox, Icon, Rail, ReadingEstimate, Sheet, StarInput, Stars } from '../ui.js';
+import { AddBookSheet, ListPickerSheet, LoanSheet, LogSheet, ProgressSheet, QuoteActions, QuoteSheet, GenrePicker, ReadingTime, TimerControl, rateExistingLog, useReadingSession } from '../sheets.js';
 
 const FORMAT_LABEL = { paper: 'papel', ebook: 'e-book', audio: 'áudio' };
 
@@ -340,8 +340,12 @@ function BookLoaded({ data, sheet, setSheet }) {
   const [editLog, setEditLog] = useState(null);
   const [editLoan, setEditLoan] = useState(null);
   const [savingStatus, setSavingStatus] = useState(false);
+  const [savingRating, setSavingRating] = useState(false);
   const [savingIssue, setSavingIssue] = useState(false);
   const [returningLoan, setReturningLoan] = useState(false);
+  const latestLog = logs[0] || null;
+  const latestEditableLog = latestLog && !latestLog.pending ? latestLog : null;
+  const hasPendingRead = book.status === 'read' && !latestEditableLog && !!latestLog?.pending;
   const ownedKey = (book.owned_formats || []).join(',');
   const [ownedLocal, setOwnedLocal] = useState(() => [...(book.owned_formats || [])]);
   const ownedRef = useRef(ownedLocal);
@@ -355,7 +359,12 @@ function BookLoaded({ data, sheet, setSheet }) {
   }, [book.id, ownedKey]);
 
   const setStatus = async (status) => {
-    if (status === 'read') { setSheet('log'); return; }
+    if (status === 'read') {
+      if (book.status === 'read' && latestEditableLog) setEditLog(latestEditableLog);
+      else if (hasPendingRead) toast('Aguarde a sincronização do registro para editar esta leitura.');
+      else setSheet('log');
+      return;
+    }
     if (savingStatus) return;
     const next = book.status === status ? null : status;
     setSavingStatus(true);
@@ -414,6 +423,22 @@ function BookLoaded({ data, sheet, setSheet }) {
     if (nextIssue >= book.issues_count) setSheet('log');
   };
 
+  const quickRate = async (nextRating) => {
+    if (!latestEditableLog || savingRating || nextRating === (latestEditableLog.rating ?? null)) return;
+    setSavingRating(true);
+    const res = await rateExistingLog(book, latestEditableLog, logs, nextRating);
+    setSavingRating(false);
+    if (res.status === 'synced') {
+      toast(nextRating ? `Nota ${ratingText(nextRating)} salva.` : 'Nota removida.');
+    } else if (res.status === 'queued') {
+      toast('Nota salva na fila de sincronização.');
+    } else {
+      toast(res.error?.code === 'log_deleted'
+        ? 'Este registro foi apagado em outro aparelho. Abra a fila para descartar a edição.'
+        : (res.error?.message || 'Não foi possível salvar a nota.'), 'err');
+    }
+  };
+
   const pageProgress = progressMetrics(book.current_page, book.pages);
   const issueProgress = progressMetrics(book.current_issue, isComic && book.issues_count > 1 ? book.issues_count : 0);
   const ownedSet = new Set(ownedLocal);
@@ -457,11 +482,27 @@ function BookLoaded({ data, sheet, setSheet }) {
               ${!book.pages && html`${metaParts.length ? ' · ' : ''}<button type="button" class="meta-alert-btn" onClick=${() => setSheet('edit')}><${Icon.alert} /> sem páginas</button>`}
             </p>`;
           })()}
-          ${book.rating && html`<div class="my-rating"><${Stars} value=${book.rating} size=${20} /><span class="muted" style="font-size:14px">${ratingText(book.rating)}, sua nota</span></div>`}
+          ${latestEditableLog
+            ? html`<div class="my-rating">
+                <${StarInput}
+                  inline=${true}
+                  value=${latestEditableLog.rating ?? null}
+                  disabled=${savingRating}
+                  emptyHint=${book.rating ? `Nota anterior: ${ratingText(book.rating)} · dar nota` : 'Toque para dar nota'}
+                  onChange=${quickRate} />
+              </div>`
+            : book.rating && html`<div class="my-rating"><${Stars} value=${book.rating} size=${20} /><span class="muted" style="font-size:14px">${ratingText(book.rating)}, sua nota</span></div>`}
 
           <div class="book-actions">
             <div class="action-row">
-              <button class="btn primary" onClick=${() => setSheet('log')}>${logs.length ? 'Registrar releitura' : 'Registrar leitura'}</button>
+              ${book.status === 'read' && latestEditableLog
+                ? html`
+                    <button class="btn primary" onClick=${() => setEditLog(latestEditableLog)}>${latestEditableLog.rating || latestEditableLog.review ? 'Editar leitura' : 'Avaliar leitura'}</button>
+                    <button class="ear-btn" onClick=${() => setSheet('log')} aria-label="Registrar releitura" title="Registrar releitura"><${Icon.reread} /></button>
+                  `
+                : hasPendingRead
+                  ? html`<button class="btn primary" disabled>Aguardando sincronização</button>`
+                  : html`<button class="btn primary" onClick=${() => setSheet('log')}>${logs.length ? 'Registrar releitura' : 'Registrar leitura'}</button>`}
               <button class="ear-btn" onClick=${() => setSheet('add')} aria-label="Posse e coleção" title="Posse e coleção"><${Icon.collection} /></button>
               <button class="ear-btn" onClick=${() => setSheet('list')} aria-label="Adicionar à lista" title="Adicionar à lista"><${Icon.list} /></button>
             </div>
@@ -562,7 +603,10 @@ function BookLoaded({ data, sheet, setSheet }) {
         <${About} book=${book} />
 
         ${logs.length > 0 && html`<section class="section">
-          <h2 class="section-title">Seu diário</h2>
+          <div class="section-head">
+            <h2 class="section-title">Seu diário</h2>
+            <button class="section-link" onClick=${() => setSheet('log')}>+ Registrar releitura</button>
+          </div>
           ${logs.map((log) => html`<article key=${log.id} class=${`entry ${log.pending ? 'pending' : ''}`}>
             <div class="entry-top">
               <span>${log.reread ? 'Releu' : 'Leu'} em ${formatDate(log.finished_on)}${log.format ? ` · ${FORMAT_LABEL[log.format]}` : ''}${log.pending ? ' · aguardando sincronização' : ''}</span>

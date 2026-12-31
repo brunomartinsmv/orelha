@@ -731,6 +731,11 @@ test('lib.js: parseDate/formatDate, fallback de IndexedDB, expected.owned_format
     assert.equal(libMod.parseDate(null), null);
     assert.equal(libMod.formatDate('2026-04-10'), '10 de abr. de 2026');
     assert.equal(libMod.formatDate('2026-02-31'), 'sem data');
+    assert.equal(libMod.ratingText(10), '5');
+    assert.equal(libMod.ratingText(9), '4,5');
+    assert.equal(libMod.ratingText(9.4), '4,7');
+    assert.equal(libMod.ratingText(9.333333), '4,7');
+    assert.equal(libMod.ratingText(null), '');
 
     // Fallback de IndexedDB na inicialização + queueShelfUpdate inclui expected.owned_formats sem rejeitar.
     await libMod.initSync();
@@ -906,6 +911,7 @@ test('revalidateCachePaths atualiza memória sem Cache Storage ou sem cache -dat
       return [slot.value, (v) => { slot.value = typeof v === 'function' ? v(slot.value) : v; }];
     };
     export const useEffect = (fn) => { globalThis.__ORELHA_TEST_HOOKS__.effects.push(fn); };
+    export const useLayoutEffect = useEffect;
     export const useMemo = (fn) => fn();
     export const useRef = (v) => ({ current: v });
   `)}`;
@@ -1059,6 +1065,7 @@ test('useFetch limpa dados da rota anterior ao trocar path após invalidate() e 
         h.pending.push(entry);
       }
     };
+    export const useLayoutEffect = useEffect;
     export const useMemo = (fn) => fn();
     export const useRef = (v) => ({ current: v });
   `)}`;
@@ -1176,6 +1183,8 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
     fetchMap: new Map(),
     fetchedPaths: [],
     queuedShelfCalls: [],
+    toasts: [],
+    overlays: [],
     apiImpl: async () => null,
   };
   globalThis.__ORELHA_VIEW_TEST__ = ctx;
@@ -1207,6 +1216,7 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
         h.pending.push(entry);
       }
     };
+    export const useLayoutEffect = useEffect;
     export const useMemo = (fn) => fn();
   `)}`;
 
@@ -1220,6 +1230,7 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
     export const act = async (fn) => fn();
     export const api = (...args) => c().apiImpl(...args);
     export const authorLine = (b) => (b.authors || []).join(', ');
+    export const coverUrl = (b) => b.cover || null;
     export const fold = (s) => String(s || '').toLowerCase();
     export const formatDate = (d) => d || '';
     export const goBack = () => {};
@@ -1249,6 +1260,8 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
       const pct = Math.min(99, Math.round(rawPct));
       return { known: true, rawPct, pct, ariaValue: pct, hasFill: true, width, label: pct + '%' };
     };
+    export const popOverlay = () => { c().popCount = (c().popCount || 0) + 1; };
+    export const pushOverlay = (fn) => { c().overlays.push(fn); };
     export const prefetchCover = () => {};
     export const prefetchCovers = () => () => {};
     export const queueShelfUpdate = async (book, patch) => {
@@ -1259,7 +1272,7 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
     export const refreshLoanCaches = () => {};
     export const savedTheme = () => null;
     export const setTheme = () => {};
-    export const toast = () => {};
+    export const toast = (msg, kind = 'ok') => { c().toasts.push({ msg, kind }); };
     export const toneOf = () => '#223344';
     export const useBookTone = () => '#223344';
     export const useFetch = (path) => {
@@ -1278,18 +1291,23 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
     export const Rail = Comp;
     export const ReadingEstimate = Comp;
     export const Sheet = Comp;
+    export const StarInput = function StarInputStub(props) { return { type: 'StarInputStub', props }; };
     export const Stars = Comp;
     export const Toggle = Comp;
     export const AddBookSheet = Comp;
     export const ListPickerSheet = Comp;
     export const LoanSheet = Comp;
-    export const LogSheet = Comp;
+    export const LogSheet = function LogSheetStub(props) { return { type: 'LogSheetStub', props }; };
     export const ProgressSheet = Comp;
     export const QuoteActions = Comp;
     export const QuoteSheet = Comp;
     export const GenrePicker = Comp;
     export const ReadingTime = Comp;
     export const TimerControl = Comp;
+    export const rateExistingLog = async (book, log, logs, nextRating) => {
+      globalThis.__ORELHA_VIEW_TEST__.rateCalls.push({ bookId: book.id, logId: log.id, nextRating });
+      return { status: 'synced' };
+    };
     export const useReadingSession = () => null;
     export const discardReadingSession = () => {};
     export const ShortcutsSheet = Comp;
@@ -1318,6 +1336,10 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
         if (specifier.startsWith('../') || specifier === './collections.js' || specifier === './diary.js') {
           return { url: dummyStubUrl, shortCircuit: true };
         }
+      }
+      if (context.parentURL?.includes('/public/app/peek.js')) {
+        if (specifier === './lib.js') return { url: libStubUrl, shortCircuit: true };
+        if (specifier === './ui.js' || specifier === './sheets.js') return { url: dummyStubUrl, shortCircuit: true };
       }
       return nextResolve(specifier, context);
     },
@@ -1580,6 +1602,235 @@ test('views: BookLoaded encadeia posse e limita progresso a 100%, Settings limpa
     assert.match(detailText, /Livro em Andamento/);
     assert.match(detailText, /pág\. 85 de 300 · \+35 págs\./);
     assert.match(detailText, /aguardando sincronização/);
+    ctx.harness.unmount();
+
+    // 6) BookLoaded (obra já lida): estrelas inline avaliam o registro existente sem releitura; botão principal e "Lido" abrem edição.
+    ctx.rateCalls = [];
+    const readComic = {
+      book: { id: 'ci_572', title: 'Fantastic Four #572', authors: ['Jonathan Hickman'], media_type: 'comic', comic_format: 'issue', status: 'read', rating: null, owned_formats: ['pdf'] },
+      logs: [{ id: 77, book_id: 'ci_572', finished_on: '2026-12-31', rating: null, review: null, reread: false, format: 'ebook' }],
+      loans: [], progress: [], quotes: [], lists: [], collections: [], guides: [{ id: 3, title: 'Saga Guerras Secretas' }], favorite_slot: null, community: null,
+    };
+    ctx.fetchMap.set('/books/ci_572', readComic);
+    ctx.harness = makeHarness();
+    const renderReadBook = () => {
+      ctx.harness.resetRender();
+      const outer = BookView({ id: 'ci_572' });
+      return outer.type(outer.props);
+    };
+    let readTree = renderReadBook();
+    let starNode = null;
+    let primaryBtn = null;
+    let lidoBtn = null;
+    let rereadBtn = null;
+    walk(readTree, (n) => {
+      if (n.type?.name === 'StarInputStub') starNode = n;
+      if (n.type === 'button' && n.props?.class === 'btn primary') primaryBtn = n;
+      if (n.type === 'button' && n.props?.class?.includes('status-btn') && textOf(n) === 'Lido') lidoBtn = n;
+      if (n.type === 'button' && n.props?.['aria-label'] === 'Registrar releitura') rereadBtn = n;
+    });
+    assert.ok(starNode, 'exibe StarInput inline no topo da obra já lida');
+    assert.equal(starNode.props.inline, true);
+    assert.equal(textOf(primaryBtn), 'Avaliar leitura');
+    assert.ok(rereadBtn, 'mantém botão dedicado para releitura');
+
+    // Dar nota inline atualiza o log 77 sem abrir releitura.
+    await starNode.props.onChange(10);
+    assert.deepEqual(ctx.rateCalls, [{ bookId: 'ci_572', logId: 77, nextRating: 10 }]);
+
+    // Clicar em "Avaliar leitura" abre LogSheet em modo edição do log 77.
+    primaryBtn.props.onClick();
+    readTree = renderReadBook();
+    let logSheetNode = null;
+    walk(readTree, (n) => { if (n.type?.name === 'LogSheetStub') logSheetNode = n; });
+    assert.ok(logSheetNode);
+    assert.equal(logSheetNode.props.log?.id, 77);
+    logSheetNode.props.onClose();
+
+    // Clicar em "Lido" quando já está lido também abre edição do log 77, não releitura.
+    readTree = renderReadBook();
+    walk(readTree, (n) => { if (n.type === 'button' && n.props?.class?.includes('status-btn') && textOf(n) === 'Lido') lidoBtn = n; });
+    lidoBtn.props.onClick();
+    readTree = renderReadBook();
+    logSheetNode = null;
+    walk(readTree, (n) => { if (n.type?.name === 'LogSheetStub') logSheetNode = n; });
+    assert.equal(logSheetNode?.props.log?.id, 77);
+    logSheetNode.props.onClose();
+
+    // Clicar em "Registrar releitura" abre LogSheet em modo criação (sem log).
+    readTree = renderReadBook();
+    walk(readTree, (n) => { if (n.type === 'button' && n.props?.['aria-label'] === 'Registrar releitura') rereadBtn = n; });
+    rereadBtn.props.onClick();
+    readTree = renderReadBook();
+    logSheetNode = null;
+    walk(readTree, (n) => { if (n.type?.name === 'LogSheetStub') logSheetNode = n; });
+    assert.ok(logSheetNode);
+    assert.equal(logSheetNode.props.log, undefined);
+    ctx.harness.unmount();
+
+    // 6b) BookLoaded com leitura pendente (offline) desabilita o botão principal e não abre releitura ao tocar em "Lido".
+    ctx.toasts.length = 0;
+    ctx.fetchMap.set('/books/ci_pending', {
+      book: { id: 'ci_pending', title: 'Fantastic Four #573', authors: ['Jonathan Hickman'], media_type: 'comic', comic_format: 'issue', status: 'read', rating: null, owned_formats: [] },
+      logs: [{ id: 'pending:1', book_id: 'ci_pending', finished_on: '2026-12-31', rating: null, review: null, reread: false, pending: true }],
+      loans: [], progress: [], quotes: [], lists: [], collections: [], guides: [], favorite_slot: null, community: null,
+    });
+    ctx.harness = makeHarness();
+    const renderPendingBook = () => {
+      ctx.harness.resetRender();
+      const outer = BookView({ id: 'ci_pending' });
+      return outer.type(outer.props);
+    };
+    let pendingTree = renderPendingBook();
+    let pendingPrimary = null;
+    let pendingLido = null;
+    walk(pendingTree, (n) => {
+      if (n.type === 'button' && n.props?.class === 'btn primary') pendingPrimary = n;
+      if (n.type === 'button' && n.props?.class?.includes('status-btn') && textOf(n) === 'Lido') pendingLido = n;
+    });
+    assert.equal(textOf(pendingPrimary), 'Aguardando sincronização');
+    assert.equal(pendingPrimary.props.disabled, true);
+    pendingLido.props.onClick();
+    pendingTree = renderPendingBook();
+    let pendingSheet = null;
+    walk(pendingTree, (n) => { if (n.type?.name === 'LogSheetStub') pendingSheet = n; });
+    assert.equal(pendingSheet, null, 'tocar em Lido com registro pendente não abre releitura');
+    assert.ok(ctx.toasts.some((t) => /sincronização/i.test(t.msg)));
+    ctx.harness.unmount();
+
+    // 7) ShelfView: arco concluído (guide_id + arc_name) aponta para /quadrinhos/guia/:id?arco=... e não abre BookPeek em lombadas e capas.
+    const prevStorage = globalThis.localStorage;
+    const prevResizeObserver = globalThis.ResizeObserver;
+    const prevRaf = globalThis.requestAnimationFrame;
+    const memStorage = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (memStorage.has(k) ? memStorage.get(k) : null),
+      setItem: (k, v) => { memStorage.set(k, String(v)); },
+    };
+    globalThis.requestAnimationFrame = (fn) => fn();
+    globalThis.ResizeObserver = class {
+      constructor(cb) { this.cb = cb; }
+      observe() { this.cb([{ contentRect: { width: 800 } }]); }
+      disconnect() {}
+    };
+    try {
+      ctx.fetchMap.set('/shelf?status=all', [
+        { id: 'guide:9:arc:2:fantastic-four-ff', guide_id: 9, arc_name: 'Fantastic Four & FF', title: 'Fantastic Four & FF', authors: ['Jonathan Hickman'], status: 'read', rating: 9.4, issues_count: 60, owned_formats: [] },
+      ]);
+      ctx.harness = makeHarness();
+      let guideShelfTree = renderShelf('');
+      let bookcaseNode = null;
+      let coversToggle = null;
+      walk(guideShelfTree, (n) => {
+        if (typeof n.type === 'function' && n.type.name === 'Bookcase') bookcaseNode = n;
+        if (n.type === 'button' && n.props?.['aria-label'] === 'Capas') coversToggle = n;
+      });
+      assert.ok(bookcaseNode, 'visão padrão em lombadas renderiza Bookcase');
+      const shelfHarness = ctx.harness;
+      ctx.harness = makeHarness();
+      ctx.harness.resetRender();
+      bookcaseNode.type(bookcaseNode.props);
+      ctx.harness.flushEffects();
+      ctx.harness.resetRender();
+      const bookcaseTree = bookcaseNode.type(bookcaseNode.props);
+      let spineNode = null;
+      walk(bookcaseTree, (n) => { if (typeof n.type === 'function' && n.type.name === 'Spine') spineNode = n; });
+      assert.ok(spineNode, 'Bookcase renderiza Spine para o arco concluído');
+      const spineEl = spineNode.type(spineNode.props);
+      assert.equal(spineEl.props.href, '/quadrinhos/guia/9?arco=Fantastic%20Four%20%26%20FF');
+      assert.equal(spineEl.props.onClick, undefined);
+      ctx.harness.unmount();
+
+      // Alterna para visão Capas e valida CoverGrid também.
+      ctx.harness = shelfHarness;
+      assert.ok(coversToggle);
+      coversToggle.props.onClick();
+      guideShelfTree = renderShelf('');
+      let coverGridNode = null;
+      walk(guideShelfTree, (n) => { if (typeof n.type === 'function' && n.type.name === 'CoverGrid') coverGridNode = n; });
+      assert.ok(coverGridNode, 'alternar para Capas renderiza CoverGrid');
+      const grid = coverGridNode.type(coverGridNode.props);
+      let guideAnchor = null;
+      walk(grid, (n) => { if (n.type === 'a' && n.props?.href === '/quadrinhos/guia/9?arco=Fantastic%20Four%20%26%20FF') guideAnchor = n; });
+      assert.ok(guideAnchor, 'CoverGrid aponta o arco concluído para o arco no guia');
+      assert.equal(guideAnchor.props.onClick, undefined);
+      ctx.harness.unmount();
+    } finally {
+      globalThis.localStorage = prevStorage;
+      globalThis.ResizeObserver = prevResizeObserver;
+      globalThis.requestAnimationFrame = prevRaf;
+    }
+
+    // 8) BookPeek: permite avaliar direto com StarInput inline, editar registro e voltar fecha só a folha antes do peek.
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevMM = globalThis.matchMedia;
+    const bodyClasses = new Set();
+    globalThis.document = {
+      activeElement: null,
+      body: { classList: { add: (c) => bodyClasses.add(c), remove: (c) => bodyClasses.delete(c), contains: (c) => bodyClasses.has(c) } },
+      querySelector: () => null,
+    };
+    globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+    globalThis.matchMedia = () => ({ matches: true });
+    try {
+      const { BookPeek } = await import(`../public/app/peek.js?v=${tag}`);
+      ctx.rateCalls = [];
+      ctx.overlays = [];
+      let peekClosed = 0;
+      ctx.fetchMap.set('/books/ci_572', readComic);
+      ctx.harness = makeHarness();
+      ctx.harness.resetRender();
+      let peekTree = BookPeek({ book: readComic.book, origin: null, kind: 'cover', onClosed: () => { peekClosed += 1; } });
+      ctx.harness.flushEffects();
+      assert.equal(ctx.overlays.length, 1, 'BookPeek registra entrada de voltar no histórico');
+      let peekPageNode = null;
+      walk(peekTree, (n) => { if (typeof n.type === 'function' && n.type.name === 'PeekPage') peekPageNode = n; });
+      assert.ok(peekPageNode);
+      const prevHarness = ctx.harness;
+      ctx.harness = makeHarness();
+      ctx.harness.resetRender();
+      const peekPageTree = peekPageNode.type(peekPageNode.props);
+      let peekStars = null;
+      let peekEditBtn = null;
+      walk(peekPageTree, (n) => {
+        if (n.type?.name === 'StarInputStub') peekStars = n;
+        if (n.type === 'button' && textOf(n) === 'Editar') peekEditBtn = n;
+      });
+      assert.ok(peekStars, 'BookPeek exibe StarInput inline para registro existente');
+      assert.equal(peekStars.props.inline, true);
+      await peekStars.props.onChange(9);
+      assert.deepEqual(ctx.rateCalls, [{ bookId: 'ci_572', logId: 77, nextRating: 9 }]);
+      assert.ok(peekEditBtn, 'BookPeek exibe botão Editar na linha do diário');
+
+      // Clicar em Editar no PeekPage abre LogSheet no BookPeek em modo edição.
+      peekEditBtn.props.onClick();
+      ctx.harness = prevHarness;
+      ctx.harness.resetRender();
+      peekTree = BookPeek({ book: readComic.book, origin: null, kind: 'cover', onClosed: () => { peekClosed += 1; } });
+      let peekLogSheet = null;
+      walk(peekTree, (n) => { if (n.type?.name === 'LogSheetStub') peekLogSheet = n; });
+      assert.equal(peekLogSheet?.props.log?.id, 77);
+
+      // Primeiro "voltar" com LogSheet aberto fecha apenas a folha e re registra overlay do BookPeek.
+      ctx.overlays.at(-1)();
+      ctx.harness.resetRender();
+      peekTree = BookPeek({ book: readComic.book, origin: null, kind: 'cover', onClosed: () => { peekClosed += 1; } });
+      peekLogSheet = null;
+      walk(peekTree, (n) => { if (n.type?.name === 'LogSheetStub') peekLogSheet = n; });
+      assert.equal(peekLogSheet, null, 'voltar fecha a folha de edição mantendo o BookPeek aberto');
+      assert.equal(peekClosed, 0);
+      assert.equal(ctx.overlays.length, 2, 'BookPeek re-registra overlay para o próximo voltar');
+
+      // Segundo "voltar" fecha o BookPeek.
+      await ctx.overlays.at(-1)();
+      assert.equal(peekClosed, 1);
+      ctx.harness.unmount();
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+      globalThis.matchMedia = prevMM;
+    }
   } finally {
     ctx.harness.unmount();
     delete globalThis.__ORELHA_VIEW_TEST__;
@@ -1765,6 +2016,220 @@ test('ProgressSheet salva total de páginas opcional sem duplicar progresso e at
     assert.equal(ctx.queuedProgress[0].payload.page, 195);
   } finally {
     delete globalThis.__ORELHA_PROGRESS_TEST__;
+    hooks.deregister();
+  }
+});
+
+test('ui.js: Sheet ignora próprio container ao liberar body.locked e StarInput inline protege rolagem vertical e agrupa setas no teclado', async () => {
+  const makeHarness = () => ({
+    idx: 0,
+    states: [],
+    refs: [],
+    effects: [],
+    pending: [],
+    resetRender() { this.idx = 0; },
+    flushEffects() {
+      const batch = this.pending.splice(0);
+      for (const entry of batch) {
+        if (typeof entry.cleanup === 'function') entry.cleanup();
+        entry.cleanup = entry.fn() || null;
+      }
+    },
+    unmount() {
+      for (const entry of this.effects) {
+        if (typeof entry?.cleanup === 'function') entry.cleanup();
+      }
+      this.states = [];
+      this.refs = [];
+      this.effects = [];
+      this.pending = [];
+    },
+  });
+
+  const ctx = { harness: makeHarness() };
+  globalThis.__ORELHA_UI_TEST__ = ctx;
+
+  const preactUrl = `data:text/javascript,${encodeURIComponent(`
+    export { html } from ${JSON.stringify(VENDOR_URL)};
+    export const useState = (init) => {
+      const h = globalThis.__ORELHA_UI_TEST__.harness;
+      const i = h.idx++;
+      if (!(i in h.states)) h.states[i] = typeof init === 'function' ? init() : init;
+      return [h.states[i], (v) => { h.states[i] = typeof v === 'function' ? v(h.states[i]) : v; }];
+    };
+    export const useRef = (init) => {
+      const h = globalThis.__ORELHA_UI_TEST__.harness;
+      const i = h.idx++;
+      if (!(i in h.refs)) h.refs[i] = { current: init };
+      return h.refs[i];
+    };
+    export const useEffect = (fn, deps) => {
+      const h = globalThis.__ORELHA_UI_TEST__.harness;
+      const i = h.idx++;
+      const prev = h.effects[i];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, j) => !Object.is(d, prev.deps[j]));
+      if (changed) {
+        const entry = prev || { cleanup: null };
+        entry.fn = fn;
+        entry.deps = deps;
+        h.effects[i] = entry;
+        h.pending.push(entry);
+      }
+    };
+    export const useLayoutEffect = useEffect;
+    export const useMemo = (fn) => fn();
+  `)}`;
+
+  const libStubUrl = `data:text/javascript,${encodeURIComponent(`
+    export const authorLine = () => '';
+    export const coverUrl = () => null;
+    export const effectiveTheme = () => 'dark';
+    export const fallbackTone = () => '#223344';
+    export const goBack = () => {};
+    export const localDate = () => '2026-12-31';
+    export const onColor = () => '#fff';
+    export const onTheme = () => () => {};
+    export const onToast = () => () => {};
+    export const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+    export const ratingText = (r) => (r ? String(Math.round((r / 2) * 10) / 10).replace('.', ',') : '');
+    export const setTheme = () => {};
+    export const toneOf = () => '#223344';
+    export const useBookTone = () => '#223344';
+  `)}`;
+
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '/vendor/htm-preact.js') return { url: preactUrl, shortCircuit: true };
+      if (context.parentURL?.includes('/public/app/ui.js') && specifier === './lib.js') {
+        return { url: libStubUrl, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const bodyClasses = new Set(['locked']);
+  const sheetContainer = {
+    querySelector: () => null,
+    focus: () => {},
+  };
+  let modalsInDom = [sheetContainer];
+  globalThis.document = {
+    activeElement: null,
+    body: {
+      classList: {
+        add: (c) => bodyClasses.add(c),
+        remove: (c) => bodyClasses.delete(c),
+        contains: (c) => bodyClasses.has(c),
+      },
+    },
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel === '[aria-modal="true"]' ? modalsInDom : []),
+  };
+  globalThis.window = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+
+  try {
+    const { Sheet, StarInput } = await import(`../public/app/ui.js?ui=${Date.now()}`);
+
+    // A1: Sheet montado com body já travado (.peek aberto); se .peek saiu e só o próprio container ainda está no DOM, remove locked.
+    ctx.harness = makeHarness();
+    ctx.harness.resetRender();
+    Sheet({ title: 'Editar leitura', onClose: () => {}, children: null });
+    ctx.harness.refs[0].current = sheetContainer;
+    ctx.harness.flushEffects();
+    assert.equal(bodyClasses.has('locked'), true);
+    ctx.harness.unmount();
+    assert.equal(bodyClasses.has('locked'), false, 'cleanup da Sheet não confunde o próprio container com outro modal externo');
+
+    // Se houver outro [aria-modal="true"] distinto no DOM, mantém locked.
+    bodyClasses.add('locked');
+    const otherModal = { id: 'other-modal' };
+    modalsInDom = [sheetContainer, otherModal];
+    ctx.harness = makeHarness();
+    ctx.harness.resetRender();
+    Sheet({ title: 'Editar leitura', onClose: () => {}, children: null });
+    ctx.harness.refs[0].current = sheetContainer;
+    ctx.harness.flushEffects();
+    ctx.harness.unmount();
+    assert.equal(bodyClasses.has('locked'), true, 'mantém locked quando outro modal distinto segue aberto');
+
+    // A2: StarInput inline cancela gesto vertical por toque sem gravar nota, mas aceita toque simples.
+    const starChanges = [];
+    ctx.harness = makeHarness();
+    const renderStars = (props) => {
+      ctx.harness.resetRender();
+      const tree = StarInput(props);
+      const slider = tree.props.children.find((c) => c?.props?.role === 'slider');
+      ctx.harness.refs[0].current = {
+        getBoundingClientRect: () => ({ left: 0, width: 100 }),
+        setPointerCapture: () => {},
+      };
+      return slider;
+    };
+
+    let slider = renderStars({ value: 6, inline: true, onChange: (v) => starChanges.push(v) });
+    slider.props.onPointerDown({ pointerType: 'touch', clientX: 80, clientY: 100, preventDefault() {} });
+    slider = renderStars({ value: 6, inline: true, onChange: (v) => starChanges.push(v) });
+    slider.props.onPointerMove({ pointerType: 'touch', clientX: 82, clientY: 145 });
+    slider = renderStars({ value: 6, inline: true, onChange: (v) => starChanges.push(v) });
+    slider.props.onPointerUp({ pointerType: 'touch', clientX: 82, clientY: 145 });
+    assert.deepEqual(starChanges, [], 'arrasto vertical por toque não deve disparar onChange');
+
+    slider = renderStars({ value: 6, inline: true, onChange: (v) => starChanges.push(v) });
+    slider.props.onPointerDown({ pointerType: 'touch', clientX: 90, clientY: 100, preventDefault() {} });
+    slider = renderStars({ value: 6, inline: true, onChange: (v) => starChanges.push(v) });
+    slider.props.onPointerUp({ pointerType: 'touch', clientX: 90, clientY: 100 });
+    assert.deepEqual(starChanges, [9], 'toque simples em estrela continua salvando a nota');
+
+    // M4: StarInput inline agrupa 8 setas em uma única gravação (Enter / blur / Escape).
+    starChanges.length = 0;
+    ctx.harness.unmount();
+    ctx.harness = makeHarness();
+    for (let i = 0; i < 8; i++) {
+      slider = renderStars({ value: null, inline: true, onChange: (v) => starChanges.push(v) });
+      slider.props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
+    }
+    slider = renderStars({ value: null, inline: true, onChange: (v) => starChanges.push(v) });
+    assert.deepEqual(starChanges, [], 'setas no modo inline ficam em prévia sem disparar PATCH a cada tecla');
+    assert.equal(slider.props['aria-valuenow'], 4);
+    slider.props.onKeyDown({ key: 'Enter', preventDefault() {} });
+    assert.deepEqual(starChanges, [8], 'Enter grava a nota acumulada uma única vez');
+
+    // Escape cancela a prévia sem disparar onChange.
+    starChanges.length = 0;
+    slider = renderStars({ value: 8, inline: true, onChange: (v) => starChanges.push(v) });
+    slider.props.onKeyDown({ key: 'ArrowLeft', preventDefault() {} });
+    slider = renderStars({ value: 8, inline: true, onChange: (v) => starChanges.push(v) });
+    slider.props.onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    assert.deepEqual(starChanges, []);
+
+    // Diminuir até zero e sair do foco (blur) grava null uma vez.
+    slider = renderStars({ value: 1, inline: true, onChange: (v) => starChanges.push(v) });
+    slider.props.onKeyDown({ key: 'ArrowLeft', preventDefault() {} });
+    slider = renderStars({ value: 1, inline: true, onChange: (v) => starChanges.push(v) });
+    assert.equal(slider.props['aria-valuenow'], 0);
+    assert.equal(slider.props['aria-valuetext'], 'sem nota');
+    slider.props.onBlur();
+    assert.deepEqual(starChanges, [null]);
+
+    // Sem Enter nem blur, o temporizador de debounce (~600ms) grava uma única vez.
+    starChanges.length = 0;
+    slider = renderStars({ value: null, inline: true, onChange: (v) => starChanges.push(v) });
+    slider.props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
+    slider = renderStars({ value: null, inline: true, onChange: (v) => starChanges.push(v) });
+    slider.props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
+    assert.deepEqual(starChanges, []);
+    await new Promise((r) => setTimeout(r, 650));
+    assert.deepEqual(starChanges, [2]);
+    ctx.harness.unmount();
+  } finally {
+    delete globalThis.__ORELHA_UI_TEST__;
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
     hooks.deregister();
   }
 });

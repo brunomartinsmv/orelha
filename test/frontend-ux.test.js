@@ -284,6 +284,7 @@ test('ReadingCard preenche barra para pág. 1 de 503, oculta barra vazia sem tot
   const css = read('public', 'styles.css');
   assert.match(css, /\.progress > i\.filled\s*\{\s*min-width:\s*6px;\s*\}/, 'barra preenchida garante largura mínima visível');
   assert.match(css, /\.goal-bar > i\.filled\s*\{\s*min-width:\s*4px;\s*\}/, 'barra fina da meta garante largura mínima visível');
+  assert.match(css, /\.stars-input\.inline\s*\{[^}]*touch-action:\s*pan-y;/, 'estrelas inline permitem rolagem vertical no toque');
 });
 
 test('ProgressSheet exibe campo opcional de total de páginas quando o livro não tem total e barra preenchida quando tem', () => {

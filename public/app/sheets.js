@@ -72,6 +72,34 @@ function suggestedLogFormat(book) {
   return null;
 }
 
+export function buildUpdateLogMeta(log, logs, finishedOn = log?.finished_on ?? null) {
+  if (!log || !Array.isArray(logs)) return {};
+  const otherLogs = logs.filter((l) => l.id !== log.id);
+  const otherRated = otherLogs.find((l) => l.rating != null) || null;
+  const editedKey = finishedOn || log.created_at || '';
+  const otherKey = otherRated ? (otherRated.finished_on || otherRated.created_at || '') : '';
+  const isLatestRated = !otherRated || editedKey > otherKey || (editedKey === otherKey && Number(log.id) >= Number(otherRated.id));
+  const wasLatestRated = logs.find((l) => l.rating != null)?.id === log.id;
+  const otherLastFinished = otherLogs.reduce((max, l) => (l.finished_on && (!max || l.finished_on > max) ? l.finished_on : max), null);
+  return { isLatestRated, wasLatestRated, fallbackRating: otherRated?.rating ?? null, otherLastFinished };
+}
+
+export async function rateExistingLog(book, log, logs, nextRating) {
+  if (!log || log.pending) {
+    return { status: 'error', error: { message: 'Aguarde a sincronização deste registro para dar nota.' } };
+  }
+  const payload = {
+    rating: nextRating,
+    finished_on: log.finished_on ?? null,
+    started_on: log.started_on ?? null,
+    review: log.review ?? '',
+    spoilers: !!log.spoilers,
+    reread: !!log.reread,
+    format: log.format ?? null,
+  };
+  return queueUpdateLog(book, log, payload, buildUpdateLogMeta(log, logs, log.finished_on ?? null));
+}
+
 export function LogSheet({ book, log, logs = null, onClose, onSaved }) {
   const editing = !!log;
   const [rating, setRating] = useState(log?.rating ?? null);
@@ -79,7 +107,9 @@ export function LogSheet({ book, log, logs = null, onClose, onSaved }) {
   const [started, setStarted] = useState(log?.started_on ?? book.started_on ?? null);
   const [review, setReview] = useState(log?.review ?? '');
   const [spoilers, setSpoilers] = useState(!!log?.spoilers);
-  const [reread, setReread] = useState(log ? !!log.reread : book.status === 'read');
+  const [reread, setReread] = useState(
+    log ? !!log.reread : (Array.isArray(logs) ? logs.length > 0 : (book.status === 'read' || book.last_finished != null)),
+  );
   const [format, setFormat] = useState(editing ? (log?.format ?? null) : suggestedLogFormat(book));
   const [saving, setSaving] = useState(false);
 
@@ -95,17 +125,7 @@ export function LogSheet({ book, log, logs = null, onClose, onSaved }) {
     }
     setSaving(true);
     const body = { rating, finished_on: finished, started_on: started, review, spoilers, reread, format };
-    let updateMeta = {};
-    if (editing && Array.isArray(logs)) {
-      const otherLogs = logs.filter((l) => l.id !== log.id);
-      const otherRated = otherLogs.find((l) => l.rating != null) || null;
-      const editedKey = finished || log.created_at || '';
-      const otherKey = otherRated ? (otherRated.finished_on || otherRated.created_at || '') : '';
-      const isLatestRated = !otherRated || editedKey > otherKey || (editedKey === otherKey && Number(log.id) >= Number(otherRated.id));
-      const wasLatestRated = logs.find((l) => l.rating != null)?.id === log.id;
-      const otherLastFinished = otherLogs.reduce((max, l) => (l.finished_on && (!max || l.finished_on > max) ? l.finished_on : max), null);
-      updateMeta = { isLatestRated, wasLatestRated, fallbackRating: otherRated?.rating ?? null, otherLastFinished };
-    }
+    const updateMeta = editing ? buildUpdateLogMeta(log, logs, finished) : {};
     const hadLog = Array.isArray(logs) ? logs.length > 0 : (book.status === 'read' || book.last_finished != null);
     const res = editing
       ? await queueUpdateLog(book, log, body, updateMeta)
@@ -747,8 +767,9 @@ export function BookPickerSheet({ title, onPick, onClose }) {
   }, [q]);
   const { data: mine, error: mineError } = useFetch(`/shelf?status=all${debounced ? `&q=${encodeURIComponent(debounced)}` : ''}`);
   const { data: remote, loading, error: remoteError } = useFetch(debounced.length >= 2 ? `/search?q=${encodeURIComponent(debounced)}` : null);
-  const mineIds = new Set((mine || []).map((b) => b.id));
-  const rows = [...(mine || []).slice(0, 30), ...(remote || []).filter((b) => !mineIds.has(b.id))];
+  const mineBooks = (mine || []).filter((b) => !b.guide_id);
+  const mineIds = new Set(mineBooks.map((b) => b.id));
+  const rows = [...mineBooks.slice(0, 30), ...(remote || []).filter((b) => !mineIds.has(b.id))];
   const pickerError = (debounced.length >= 2 && remoteError && !remote) ? remoteError : (mineError && !mine ? mineError : null);
 
   return html`<${Sheet} title=${title} onClose=${onClose}>

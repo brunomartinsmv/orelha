@@ -8,7 +8,7 @@ mkdirSync(COVERS_DIR, { recursive: true });
 
 export const db = new DatabaseSync(join(DATA_DIR, 'orelha.sqlite'));
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 db.exec(`
 PRAGMA busy_timeout = 5000;
@@ -364,6 +364,37 @@ CREATE TABLE IF NOT EXISTS komga_reads (
     SELECT s.book_id, NULL, s.demo, NULL FROM shelf s
     WHERE s.status = 'dropped'
       AND NOT EXISTS (SELECT 1 FROM drops d WHERE d.book_id = s.book_id)`);
+
+  // Copia notas antigas dadas no guia de leitura para o log sem nota da mesma data em edições avulsas.
+  db.exec(`UPDATE logs
+    SET rating = (
+      SELECT i.rating FROM reading_guide_items i
+      JOIN books b ON b.id = i.book_id
+      WHERE i.book_id = logs.book_id
+        AND b.media_type = 'comic' AND b.comic_format = 'issue'
+        AND i.rating IS NOT NULL
+        AND i.read_at IS NOT NULL AND i.read_at = logs.finished_on
+      ORDER BY i.id DESC
+      LIMIT 1
+    )
+    WHERE rating IS NULL
+      AND logs.id = (
+        SELECT l3.id FROM logs l3
+        WHERE l3.book_id = logs.book_id AND l3.finished_on = logs.finished_on
+        ORDER BY l3.id DESC
+        LIMIT 1
+      )
+      AND EXISTS (
+        SELECT 1 FROM reading_guide_items i
+        JOIN books b ON b.id = i.book_id
+        WHERE i.book_id = logs.book_id
+          AND b.media_type = 'comic' AND b.comic_format = 'issue'
+          AND i.rating IS NOT NULL
+          AND i.read_at IS NOT NULL AND i.read_at = logs.finished_on
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM logs l2 WHERE l2.book_id = logs.book_id AND l2.rating IS NOT NULL
+      )`);
 
   migrateEmCasaOwnership();
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);

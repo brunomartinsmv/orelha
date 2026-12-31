@@ -9,15 +9,19 @@ e o projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ### Adicionado
 
+- Estrelas interativas e atalho *Editar* direto no preview aberto pelo Diário/Estante (`BookPeek`) e no topo da página do livro/HQ, permitindo dar nota ou editar a leitura concluída sem marcar como releitura.
+- Cada arco/edição concluída de um guia de quadrinhos (como *S.H.I.E.L.D.*, *Fantastic Four & FF* ou *Secret Wars*) agora entra nas duas estantes (Livros e Quadrinhos > Estante) com a média das edições avaliadas daquele arco, em vez de colocar edições avulsas nem o guia inteiro como bloco único.
 - `changeWebhook` no `config.json` (opcional) avisa outro serviço por `POST` quando algo é gravado no Orelha.
 - Páginas anotadas manualmente (e sessões cronometradas) agora aparecem na Lista do Diário agrupadas por livro e dia, com página final, avanço e filtro rápido para ver só leituras concluídas, sem somar nos contadores de livros lidos, meta anual ou estatísticas.
 - No Calendário do Diário, tocar em um dia com progresso ou conclusão abre o resumo daquele dia com os livros e a página em que você parou.
 
 ### Modificado
 
+- Edições avulsas de quadrinhos (`issue`) podem receber nota (sincronizada nos dois sentidos entre Diário, página da HQ e Guia) e continuam no Diário, nos Guias e nos Números, sem entrar na Estante de livros nem em Quadrinhos > Estante.
+- Na página de uma obra já lida, o botão principal e o botão de status *Lido* passam a abrir a edição da leitura atual (*Avaliar leitura* / *Editar leitura*), mantendo *Registrar releitura* em botão dedicado ao lado e no cabeçalho de *Seu diário*.
 - Busca interativa de livros (`/api/search`) deixa de pedir o bloco pesado de edições na consulta geral da Open Library e usa prazo total curto entre tentativas (inclusive para ISBN e buscas de quadrinhos na Open Library), mantendo o modo completo e o prazo por tentativa no enriquecimento em segundo plano.
 - `GET /api/export.csv` agora sai comprimido em gzip quando o cliente aceita e o arquivo passa de 1 KB.
-- Service Worker atualizado para `orelha-v30`.
+- Service Worker atualizado para `orelha-v32`.
 
 ### Corrigido
 

@@ -217,7 +217,7 @@ function YearRecap({ data, onBack }) {
       <h2 class="chart-title">Favoritos de ${data.year}</h2>
       <p class="chart-readout">As maiores notas registradas no seu diário neste ano.</p>
       <div class="recap-top">
-        ${data.top.map((b) => html`<a key=${b.id} class="cover-link recap-book" href=${`/livro/${encodeURIComponent(b.id)}`}>
+        ${data.top.map((b) => html`<a key=${b.id} class="cover-link recap-book" href=${b.guide_id ? `/quadrinhos/guia/${b.guide_id}` : `/livro/${encodeURIComponent(b.id)}`}>
           <${Cover} book=${b} />
           <div class="recap-book-meta">
             <${Stars} value=${b.rating} />

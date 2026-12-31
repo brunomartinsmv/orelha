@@ -2322,7 +2322,7 @@ test('migração v3 adiciona progress.created_at em banco da 1.4.0 e banco antig
       import assert from 'node:assert/strict';
       const { db } = await import('./server/db.js');
       const { addProgress, bookPage } = await import('./server/library.js');
-      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
       const cols = db.prepare('PRAGMA table_info(progress)').all();
       const createdCol = cols.find((c) => c.name === 'created_at');
       assert.ok(createdCol && createdCol.notnull === 0, 'created_at deve existir e aceitar NULL');
@@ -2378,7 +2378,7 @@ test('migração v3 adiciona progress.created_at em banco da 1.4.0 e banco antig
     execFileSync(process.execPath, ['--input-type=module', '-e', `
       import assert from 'node:assert/strict';
       const { db } = await import('./server/db.js');
-      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM progress WHERE book_id = ?').get('b1').n, 3);
       db.close();
     `], {
@@ -2432,7 +2432,7 @@ test('migração v3 adiciona progress.created_at em banco da 1.4.0 e banco antig
     const openOnce = () => execFileAsync(process.execPath, ['--input-type=module', '-e', `
       import assert from 'node:assert/strict';
       const { db } = await import('./server/db.js');
-      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
+      assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
       db.close();
     `], {
       cwd: join(import.meta.dirname, '..'),

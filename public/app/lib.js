@@ -210,11 +210,12 @@ async function invalidateDataCacheForMutation(path, body) {
       includeComics = true;
     }
   } else if (pathname.startsWith('/comics')) {
-    basePaths.push('/comics/guides', '/comics/presets', '/comics/shelf?status=all', '/comics/stats?year=all', '/diary');
+    basePaths.push('/comics/guides', '/comics/presets', '/comics/shelf?status=all', '/comics/stats?year=all', '/shelf?status=all', '/diary');
     const guideMatch = pathname.match(/^\/comics\/guides\/(\d+)/);
     if (guideMatch) basePaths.push(`/comics/guides/${guideMatch[1]}`);
     includeBooks = true;
     includeComics = true;
+    includeShelf = true;
     includeDiaryOrStats = true;
   } else if (pathname.startsWith('/loans/')) {
     includeShelf = true;
@@ -895,7 +896,7 @@ export function formatDate(iso) {
 
 export const authorLine = (book) => (book.authors || []).join(', ') || 'Autoria desconhecida';
 export const coverUrl = (book, size = 'M') => (book.cover ? `${book.cover}${size === 'L' && !book.cover.startsWith('/covers/file') ? '?s=L' : ''}` : null);
-export const ratingText = (r) => (r ? `${String(r / 2).replace('.', ',')}` : '');
+export const ratingText = (r) => (r ? String(Math.round((r / 2) * 10) / 10).replace('.', ',') : '');
 
 export const STATUS = {
   want: 'Quero ler',
@@ -1021,7 +1022,7 @@ function pump() {
         colorMemo.set(key, color || null);
         if (color) {
           colorSubs.forEach((fn) => fn(key));
-          if (!isOffline && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+          if (!book.guide_id && !isOffline && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
             fetch(`/api/books/${encodeURIComponent(book.id)}`, {
               method: 'PATCH',
               signal: AbortSignal.timeout(8_000),
